@@ -349,6 +349,217 @@ impl ModularAblationEvaluator {
     }
 }
 
+/// Dataset split role for strict group-level mutual exclusion (D18A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GroupSplitRole {
+    Train,
+    Dev,
+    Protected,
+    BlindHoldout,
+}
+
+/// Group/template/trajectory-keyed paired evaluation record across seeds (D18A/D18B).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupEvalSample {
+    pub group_id: String,
+    pub template_family: String,
+    pub trajectory_id: String,
+    pub seed: u64,
+    pub role: GroupSplitRole,
+    pub is_protected_domain: bool,
+    pub baseline_score: f64,
+    pub candidate_score: f64,
+}
+
+/// Outcome of group-disjoint paired bootstrap generalization verification (D18A/D18B).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairedGeneralizationVerdict {
+    DecidedGain,
+    UndecidedInsufficientOrCrossing,
+    RejectedProtectedRegression,
+}
+
+/// Structured paired bootstrap report over independent blind holdout groups (D18B).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupPairedBootstrapReport {
+    pub group_count: usize,
+    pub seed_count: usize,
+    pub mean_delta: f64,
+    pub ci_lower: f64,
+    pub ci_upper: f64,
+    pub worst_protected_delta: f64,
+    pub delivered_bytes: u64,
+    pub verdict: PairedGeneralizationVerdict,
+}
+
+/// Validates group/template/trajectory mutual exclusion across `Train`, `Dev`, `Protected`, and
+/// `BlindHoldout`, checks seed pairing completeness and blind-selection isolation, and computes a
+/// deterministic paired bootstrap confidence interval over `BlindHoldout` groups (D18A/D18B).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_group_disjoint_paired_bootstrap(
+    all_split_registry: &[GroupEvalSample],
+    blind_used_for_selection: bool,
+    target_min_gain: f64,
+    protected_non_inferiority_margin: f64,
+    min_blind_groups: usize,
+    bootstrap_resamples: usize,
+    delivered_bytes: u64,
+) -> CoreResult<GroupPairedBootstrapReport> {
+    if blind_used_for_selection {
+        return Err(CoreError::Config(
+            "D18 violation: blind holdout participated in candidate selection",
+        ));
+    }
+    if !target_min_gain.is_finite()
+        || !protected_non_inferiority_margin.is_finite()
+        || protected_non_inferiority_margin < 0.0
+    {
+        return Err(CoreError::Config("D18 thresholds must be finite"));
+    }
+
+    // 1. Enforce strict mutual exclusion of group_id, template_family, AND trajectory_id across
+    //    distinct split roles (catches renamed duplicates and adjacent-frame cross-split leaks!).
+    let mut group_role: BTreeMap<&str, GroupSplitRole> = BTreeMap::new();
+    let mut template_role: BTreeMap<&str, GroupSplitRole> = BTreeMap::new();
+    let mut traj_role: BTreeMap<&str, GroupSplitRole> = BTreeMap::new();
+    let mut blind_by_group_seed: BTreeMap<(&str, u64), &GroupEvalSample> = BTreeMap::new();
+    let mut blind_groups: BTreeSet<&str> = BTreeSet::new();
+    let mut blind_seeds: BTreeSet<u64> = BTreeSet::new();
+
+    for s in all_split_registry {
+        if s.group_id.trim().is_empty()
+            || s.template_family.trim().is_empty()
+            || s.trajectory_id.trim().is_empty()
+        {
+            return Err(CoreError::Config(
+                "D18 sample missing group_id, template_family, or trajectory_id",
+            ));
+        }
+        if !s.baseline_score.is_finite() || !s.candidate_score.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "D18 sample contains non-finite score",
+            ));
+        }
+        if let Some(&prev) = group_role.get(s.group_id.as_str())
+            && prev != s.role
+        {
+            return Err(CoreError::Config(
+                "D18 cross-split leakage: same group_id appears in multiple splits",
+            ));
+        }
+        group_role.insert(s.group_id.as_str(), s.role);
+
+        if let Some(&prev) = template_role.get(s.template_family.as_str())
+            && prev != s.role
+        {
+            return Err(CoreError::Config(
+                "D18 cross-split leakage: renamed duplicate shares template_family across splits",
+            ));
+        }
+        template_role.insert(s.template_family.as_str(), s.role);
+
+        if let Some(&prev) = traj_role.get(s.trajectory_id.as_str())
+            && prev != s.role
+        {
+            return Err(CoreError::Config(
+                "D18 cross-split leakage: same trajectory_id spans multiple splits",
+            ));
+        }
+        traj_role.insert(s.trajectory_id.as_str(), s.role);
+
+        if s.role == GroupSplitRole::BlindHoldout {
+            if blind_by_group_seed
+                .insert((s.group_id.as_str(), s.seed), s)
+                .is_some()
+            {
+                return Err(CoreError::Config(
+                    "D18 duplicate (group_id, seed) pair in blind holdout",
+                ));
+            }
+            blind_groups.insert(s.group_id.as_str());
+            blind_seeds.insert(s.seed);
+        }
+    }
+
+    if blind_groups.is_empty() || blind_seeds.is_empty() {
+        return Err(CoreError::Config(
+            "D18 requires non-empty BlindHoldout samples",
+        ));
+    }
+
+    // 2. Verify complete rectangular seed pairing across all blind groups (rejects seed mismatch).
+    let mut group_deltas: Vec<f64> = Vec::with_capacity(blind_groups.len());
+    let mut worst_protected_delta = f64::INFINITY;
+    for &gid in &blind_groups {
+        let mut sum_d = 0.0_f64;
+        let mut is_prot = false;
+        for &seed in &blind_seeds {
+            let Some(sample) = blind_by_group_seed.get(&(gid, seed)) else {
+                return Err(CoreError::Config(
+                    "D18 seed mismatch: missing paired (group_id, seed) entry in blind holdout",
+                ));
+            };
+            sum_d += sample.candidate_score - sample.baseline_score;
+            is_prot |= sample.is_protected_domain;
+        }
+        let g_delta = sum_d / (blind_seeds.len() as f64);
+        group_deltas.push(g_delta);
+        if is_prot {
+            worst_protected_delta = worst_protected_delta.min(g_delta);
+        }
+    }
+    if !worst_protected_delta.is_finite() {
+        worst_protected_delta = 0.0;
+    }
+
+    let n = group_deltas.len();
+    let mean_delta = group_deltas.iter().sum::<f64>() / (n as f64);
+
+    // 3. Deterministic paired bootstrap (SplitMix64) over groups for 95% percentile CI.
+    let resamples = bootstrap_resamples.max(100);
+    let mut means = Vec::with_capacity(resamples);
+    let mut state: u64 = 0xD180_5EED_CAFE_BABEu64;
+    let next_u64 = |st: &mut u64| -> u64 {
+        *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *st;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    for _ in 0..resamples {
+        let mut acc = 0.0_f64;
+        for _ in 0..n {
+            let idx = (next_u64(&mut state) as usize) % n;
+            acc += group_deltas[idx];
+        }
+        means.push(acc / (n as f64));
+    }
+    means.sort_by(f64::total_cmp);
+    let lo_idx = ((resamples as f64) * 0.025).floor() as usize;
+    let hi_idx = (((resamples as f64) * 0.975).ceil() as usize).min(resamples - 1);
+    let ci_lower = means[lo_idx];
+    let ci_upper = means[hi_idx];
+
+    let verdict = if worst_protected_delta < -protected_non_inferiority_margin {
+        PairedGeneralizationVerdict::RejectedProtectedRegression
+    } else if n < min_blind_groups || ci_lower <= target_min_gain {
+        PairedGeneralizationVerdict::UndecidedInsufficientOrCrossing
+    } else {
+        PairedGeneralizationVerdict::DecidedGain
+    };
+
+    Ok(GroupPairedBootstrapReport {
+        group_count: n,
+        seed_count: blind_seeds.len(),
+        mean_delta,
+        ci_lower,
+        ci_upper,
+        worst_protected_delta,
+        delivered_bytes,
+        verdict,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -704,4 +915,251 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn d18_group_disjoint_leakage_seed_mismatch_protected_regression_and_bootstrap() {
+        let mk = |g: &str, tf: &str, tr: &str, seed: u64, role, prot: bool, b: f64, c: f64| {
+            GroupEvalSample {
+                group_id: g.to_string(),
+                template_family: tf.to_string(),
+                trajectory_id: tr.to_string(),
+                seed,
+                role,
+                is_protected_domain: prot,
+                baseline_score: b,
+                candidate_score: c,
+            }
+        };
+
+        // 1. Clean disjoint blind holdout with consistent positive gain -> DecidedGain
+        let mut clean = vec![mk(
+            "tr1",
+            "fam_train",
+            "traj_train",
+            1,
+            GroupSplitRole::Train,
+            false,
+            0.5,
+            0.6,
+        )];
+        for i in 0..6 {
+            for seed in [1, 2] {
+                clean.push(mk(
+                    &format!("b{i}"),
+                    &format!("fam_b{i}"),
+                    &format!("traj_b{i}"),
+                    seed,
+                    GroupSplitRole::BlindHoldout,
+                    i == 0,
+                    0.70,
+                    0.82,
+                ));
+            }
+        }
+        let ok = evaluate_group_disjoint_paired_bootstrap(&clean, false, 0.05, 0.02, 4, 400, 1024)
+            .unwrap();
+        assert_eq!(ok.verdict, PairedGeneralizationVerdict::DecidedGain);
+        assert!(ok.ci_lower > 0.05);
+
+        // 2. Blind holdout used for selection -> Err
+        assert!(
+            evaluate_group_disjoint_paired_bootstrap(&clean, true, 0.05, 0.02, 4, 400, 1024)
+                .is_err()
+        );
+
+        // 3. Renamed duplicate sharing template_family across Train and BlindHoldout -> Err
+        let mut leak_tpl = clean.clone();
+        leak_tpl.push(mk(
+            "b_renamed",
+            "fam_train",
+            "traj_new",
+            1,
+            GroupSplitRole::BlindHoldout,
+            false,
+            0.7,
+            0.9,
+        ));
+        assert!(
+            evaluate_group_disjoint_paired_bootstrap(&leak_tpl, false, 0.05, 0.02, 4, 400, 1024)
+                .is_err()
+        );
+
+        // 4. Same trajectory spanning Dev and BlindHoldout -> Err
+        let mut leak_traj = clean.clone();
+        leak_traj.push(mk(
+            "dev_adj",
+            "fam_dev",
+            "traj_b0",
+            1,
+            GroupSplitRole::Dev,
+            false,
+            0.7,
+            0.8,
+        ));
+        assert!(
+            evaluate_group_disjoint_paired_bootstrap(&leak_traj, false, 0.05, 0.02, 4, 400, 1024)
+                .is_err()
+        );
+
+        // 5. Missing seed pairing -> Err
+        let mut seed_miss = clean.clone();
+        seed_miss.pop();
+        assert!(
+            evaluate_group_disjoint_paired_bootstrap(&seed_miss, false, 0.05, 0.02, 4, 400, 1024)
+                .is_err()
+        );
+
+        // 6. Majority improves, but protected domain drops beyond margin -> RejectedProtectedRegression
+        let mut prot_drop = clean.clone();
+        for s in &mut prot_drop {
+            if s.is_protected_domain {
+                s.candidate_score = 0.60; // -0.10 drop > 0.02 margin
+            }
+        }
+        let r_prot =
+            evaluate_group_disjoint_paired_bootstrap(&prot_drop, false, 0.05, 0.02, 4, 400, 1024)
+                .unwrap();
+        assert_eq!(
+            r_prot.verdict,
+            PairedGeneralizationVerdict::RejectedProtectedRegression
+        );
+    }
+
+    #[test]
+    fn x03_recipe_lineage_verifies_inkling2_jev_and_ds41_and_blocks_leaks_and_stale_state() {
+        let valid = vec![
+            RecipeStageRecord {
+                stage_id: "s0_reassemble".to_string(),
+                model_family: "inkling2_jev_fused".to_string(),
+                stage_kind: RecipeStageKind::LosslessReassembly,
+                parent_artifact_sha256: "sha256:base".to_string(),
+                output_artifact_sha256: "sha256:s0".to_string(),
+                kv_generation: 1,
+                ssd_paged: true,
+                hot_reload_verified: true,
+                rollback_target_sha256: "sha256:base".to_string(),
+                missing_components: Vec::new(),
+                reused_stale_state: false,
+                eval_leakage_detected: false,
+                first_diff_layer: None,
+            },
+            RecipeStageRecord {
+                stage_id: "s1_quant_jev".to_string(),
+                model_family: "inkling2_jev_fused".to_string(),
+                stage_kind: RecipeStageKind::JevFusionEmbed,
+                parent_artifact_sha256: "sha256:s0".to_string(),
+                output_artifact_sha256: "sha256:s1".to_string(),
+                kv_generation: 2,
+                ssd_paged: true,
+                hot_reload_verified: true,
+                rollback_target_sha256: "sha256:s0".to_string(),
+                missing_components: Vec::new(),
+                reused_stale_state: false,
+                eval_leakage_detected: false,
+                first_diff_layer: Some(17),
+            },
+        ];
+        assert_eq!(verify_recipe_lineage(&valid).unwrap().len(), 2);
+
+        let mut stale = valid.clone();
+        stale[1].reused_stale_state = true;
+        assert!(verify_recipe_lineage(&stale).is_err());
+
+        let mut leak = valid.clone();
+        leak[1].eval_leakage_detected = true;
+        assert!(verify_recipe_lineage(&leak).is_err());
+
+        let mut missing = valid;
+        missing[1]
+            .missing_components
+            .push("jev.head.weight".to_string());
+        assert!(verify_recipe_lineage(&missing).is_err());
+    }
+}
+
+/// Model-processing lineage stage connecting disassembly, compression, recovery, and fusion (X03).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecipeStageKind {
+    LosslessReassembly,
+    StructuredPrune,
+    Quantize,
+    LowRankCompensate,
+    RecoveryReload,
+    JevFusionEmbed,
+}
+
+/// Single reversible stage entry inside `recipe-lineage.json` (X03).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipeStageRecord {
+    pub stage_id: String,
+    pub model_family: String,
+    pub stage_kind: RecipeStageKind,
+    pub parent_artifact_sha256: String,
+    pub output_artifact_sha256: String,
+    pub kv_generation: u64,
+    pub ssd_paged: bool,
+    pub hot_reload_verified: bool,
+    pub rollback_target_sha256: String,
+    pub missing_components: Vec<String>,
+    pub reused_stale_state: bool,
+    pub eval_leakage_detected: bool,
+    pub first_diff_layer: Option<usize>,
+}
+
+/// Verifies single-variable reversible lineage across stages (Inkling-2+JEV & DS41), blocking
+/// broken parent chains, missing tensors/components, stale state reuse, or evaluation leakage (X03).
+pub fn verify_recipe_lineage(stages: &[RecipeStageRecord]) -> CoreResult<Vec<String>> {
+    if stages.is_empty() {
+        return Err(CoreError::Config("X03 recipe lineage cannot be empty"));
+    }
+    let mut verified_ids = Vec::with_capacity(stages.len());
+    let mut prev_output: Option<&str> = None;
+    let mut prev_kv_gen = 0_u64;
+    for st in stages {
+        if st.stage_id.trim().is_empty()
+            || st.parent_artifact_sha256.trim().is_empty()
+            || st.output_artifact_sha256.trim().is_empty()
+            || st.rollback_target_sha256.trim().is_empty()
+        {
+            return Err(CoreError::Config(
+                "X03 stage missing digest or rollback provenance",
+            ));
+        }
+        if !st.missing_components.is_empty() {
+            return Err(CoreError::InvalidLayout(
+                "X03 blocked: missing component in recipe stage",
+            ));
+        }
+        if st.reused_stale_state {
+            return Err(CoreError::InvalidLayout(
+                "X03 blocked: stale state reused across hot-reload or splice",
+            ));
+        }
+        if st.eval_leakage_detected {
+            return Err(CoreError::Config(
+                "X03 blocked: evaluation leakage detected in recipe stage",
+            ));
+        }
+        if st.rollback_target_sha256 != st.parent_artifact_sha256 {
+            return Err(CoreError::Config(
+                "X03 blocked: stage must be single-variable reversible to its parent artifact",
+            ));
+        }
+        if let Some(prev) = prev_output {
+            if st.parent_artifact_sha256 != prev {
+                return Err(CoreError::InvalidLayout(
+                    "X03 blocked: broken parent->output lineage chain",
+                ));
+            }
+            if st.kv_generation <= prev_kv_gen {
+                return Err(CoreError::InvalidLayout(
+                    "X03 blocked: KV generation must advance monotonically across stages",
+                ));
+            }
+        }
+        prev_output = Some(st.output_artifact_sha256.as_str());
+        prev_kv_gen = st.kv_generation;
+        verified_ids.push(st.stage_id.clone());
+    }
+    Ok(verified_ids)
 }

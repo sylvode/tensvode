@@ -1,0 +1,11 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D18",
+  "spec": "spec/math/D18.json",
+  "production_symbols": [
+    "trainer/trainer-eval/src/modular_ablation.rs::evaluate_group_disjoint_paired_bootstrap",
+    "trainer/trainer-eval/src/modular_ablation.rs::ModularAblationEvaluator::evaluate_causal_pair"
+  ],
+  "oracle": "tests/math/D18/verify_d18.py",
+  "cases": "tests/math/D18/D18-cases.json"
+}

@@ -1,0 +1,10 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D18",
+  "cases": [
+    {"id": "clean_disjoint_6_groups_decided_gain", "expected_verdict": "DecidedGain"},
+    {"id": "renamed_duplicate_template_leak", "expect_error": true},
+    {"id": "trajectory_adjacent_frame_cross_split_leak", "expect_error": true},
+    {"id": "protected_domain_regression_blocked", "expected_verdict": "RejectedProtectedRegression"}
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D20",
+  "cases": [
+    {
+      "id": "shard_0_and_4_plus_replicated_2_threshold_3",
+      "rank0_shard": 0.0,
+      "rank1_shard": 4.0,
+      "replicated": 2.0,
+      "max_norm": 3.0,
+      "expected_global_norm": 4.47213595499958,
+      "expected_clipped_replicated": 1.3416407864998738
+    }
+  ]
+}

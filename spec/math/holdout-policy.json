@@ -1,0 +1,14 @@
+{
+  "schema": "tv.math.holdout_policy.v1",
+  "task": "X05",
+  "primary_source": "cli/cli-bench/src/tune_verifier.rs",
+  "frozen_candidates": ["baseline", "io8", "dflash_k4"],
+  "clock_definition": "monotonic_wall_ns_device_synced",
+  "min_holdout_samples": 8,
+  "min_gain_threshold": 0.03,
+  "auto_activate": false,
+  "candidate_can_mutate_rules": false,
+  "evidence_partitions": ["Replay", "Estimate", "RealHardware"],
+  "production_gate_requires_partition": "RealHardware",
+  "prx_isolation_contract": "verifier reads trusted external manifest read-only in isolated child process"
+}

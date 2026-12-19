@@ -1,0 +1,4 @@
+{"request_id":7,"branch":"Normal","event":"Commit","layer":0,"pos":0,"slot":0,"committed_len":1,"kv_generation":1,"weight_generation":1,"token_id":42,"top1_logit":8.5}
+{"request_id":7,"branch":"MtpSpeculative","event":"RejectRollback","layer":12,"pos":1,"slot":2,"committed_len":1,"kv_generation":1,"weight_generation":1,"token_id":99,"top1_logit":7.25}
+{"request_id":7,"branch":"Ds41","event":"WeightHotswap","layer":0,"pos":1,"slot":0,"committed_len":1,"kv_generation":2,"weight_generation":2,"token_id":42,"top1_logit":8.5}
+{"request_id":7,"branch":"Inkling2","event":"Eos","layer":17,"pos":2,"slot":0,"committed_len":2,"kv_generation":2,"weight_generation":2,"token_id":2,"top1_logit":9.1}

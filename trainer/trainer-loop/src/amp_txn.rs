@@ -219,6 +219,8 @@ impl ActiveStepAdamW {
         }
         // Pre-check frozen drift and finiteness of ALL active grads before ANY mutation!
         tracker.verify_no_frozen_drift(params, &self.moments)?;
+        // Stage ALL active parameter candidates via shared D15A logic before mutating ANY state!
+        let mut staged = Vec::with_capacity(active_set.len());
         for &pid in active_set {
             if tracker.is_frozen(pid) {
                 return Err(CoreError::NumericalFault(
@@ -231,56 +233,34 @@ impl ActiveStepAdamW {
             let g = grads
                 .get(&pid)
                 .ok_or(CoreError::InvalidLayout("missing active parameter grad"))?;
-            if w.len() != g.len() {
-                return Err(CoreError::InvalidLayout(
-                    "active weight/grad length mismatch",
-                ));
-            }
-            if g.iter().any(|x| !x.is_finite()) {
-                return Err(CoreError::NumericalFault(
-                    "non-finite gradient reached ActiveStepAdamW commit",
-                ));
-            }
+            let next_t =
+                tracker
+                    .active_step(pid)
+                    .checked_add(1)
+                    .ok_or(CoreError::NumericalFault(
+                        "ActiveStepAdamW per-parameter step_t u64 overflow",
+                    ))?;
+            let apply_wd = weight_decay_flags.get(&pid).copied().unwrap_or(true);
+            let prev = self.moments.get(&pid);
+            let upd = tensvode_optimizer_adamw::compute_adamw_param_candidate(
+                &self.config,
+                pid,
+                w,
+                g,
+                prev,
+                next_t,
+                lr,
+                apply_wd,
+            )?;
+            staged.push(upd);
         }
 
-        let b1 = self.config.beta1;
-        let b2 = self.config.beta2;
-        let mut committed = 0_usize;
-
-        for &pid in active_set {
-            let next_t = tracker.active_step(pid) + 1;
-            let t_i32 = i32::try_from(next_t).unwrap_or(i32::MAX);
-            let bias_corr1 = 1.0 - b1.powi(t_i32);
-            let bias_corr2 = 1.0 - b2.powi(t_i32);
-            let apply_wd = weight_decay_flags.get(&pid).copied().unwrap_or(true);
-
-            let w = params
-                .get_mut(&pid)
-                .ok_or(CoreError::InvalidLayout("missing active weight"))?;
-            let g = grads
-                .get(&pid)
-                .ok_or(CoreError::InvalidLayout("missing active grad"))?;
-            let st = self.moments.entry(pid).or_insert_with(|| AdamWMoments {
-                m: vec![0.0_f32; w.len()],
-                v: vec![0.0_f32; w.len()],
-            });
-            for i in 0..w.len() {
-                let gv = f64::from(g[i]);
-                let wv = f64::from(w[i]);
-                let m_new = b1 * f64::from(st.m[i]) + (1.0 - b1) * gv;
-                let v_new = b2 * f64::from(st.v[i]) + (1.0 - b2) * gv * gv;
-                st.m[i] = m_new as f32;
-                st.v[i] = v_new as f32;
-                let m_hat = m_new / bias_corr1;
-                let v_hat = v_new / bias_corr2;
-                let decayed = if apply_wd {
-                    wv * (1.0 - lr * self.config.weight_decay)
-                } else {
-                    wv
-                };
-                w[i] = (decayed - lr * m_hat / (v_hat.sqrt() + self.config.eps)) as f32;
+        let committed = staged.len();
+        for upd in staged {
+            if let Some(w) = params.get_mut(&upd.param_id) {
+                *w = upd.next_weights;
             }
-            committed += 1;
+            self.moments.insert(upd.param_id, upd.next_moments);
         }
 
         tracker.advance_active_steps(active_set);

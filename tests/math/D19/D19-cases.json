@@ -1,0 +1,20 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D19",
+  "cases": [
+    {
+      "id": "rows_5_width_4_ranks_3",
+      "num_rows": 5,
+      "row_width": 4,
+      "cp_size": 3,
+      "expected_scalar_counts": [8, 8, 4]
+    },
+    {
+      "id": "ranks_exceed_rows_empty_slices",
+      "num_rows": 2,
+      "row_width": 4,
+      "cp_size": 4,
+      "expected_scalar_counts": [4, 4, 0, 0]
+    }
+  ]
+}

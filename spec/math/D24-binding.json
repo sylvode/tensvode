@@ -1,0 +1,13 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D24",
+  "spec": "spec/math/D24.json",
+  "production_symbols": [
+    "engine/engine-builder/src/vision_image.rs::DecodedRgbImage::resize_bilinear_checked",
+    "engine/engine-builder/src/vision_image.rs::DecodedRgbImage::to_normalized_chw_checked",
+    "engine/engine-builder/src/multimodal_av.rs::compute_log_mel",
+    "engine/engine-builder/src/multimodal_av_stream.rs::StreamingAudioMelFrontend"
+  ],
+  "oracle": "tests/math/D24/verify_d24.py",
+  "cases": "tests/math/D24/D24-cases.json"
+}

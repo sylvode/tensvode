@@ -1,0 +1,34 @@
+{
+  "schema": "tv.math.recipe_lineage.v1",
+  "task": "X03",
+  "primary_source": "trainer/trainer-eval/src/modular_ablation.rs",
+  "model_families": [
+    {
+      "family": "inkling2_jev_fused",
+      "context_baseline": 1048576,
+      "stages": [
+        {"stage_id": "s0_lossless_reassembly", "kind": "LosslessReassembly", "reversible_to_parent": true, "kv_generation": 1, "ssd_paged": true, "hot_reload_verified": true},
+        {"stage_id": "s1_loop_safe_ortho", "kind": "StructuredPrune", "reversible_to_parent": true, "kv_generation": 2, "ssd_paged": true, "hot_reload_verified": true},
+        {"stage_id": "s2_jev_mor_embed_layer17_pass2", "kind": "JevFusionEmbed", "reversible_to_parent": true, "kv_generation": 3, "ssd_paged": true, "hot_reload_verified": true},
+        {"stage_id": "s3_lora_dpo_merge", "kind": "LowRankCompensate", "reversible_to_parent": true, "kv_generation": 4, "ssd_paged": true, "hot_reload_verified": true},
+        {"stage_id": "s4_2bit_tvqpack_qat_reload", "kind": "RecoveryReload", "reversible_to_parent": true, "kv_generation": 5, "ssd_paged": true, "hot_reload_verified": true}
+      ]
+    },
+    {
+      "family": "ds41_384e",
+      "context_baseline": 1048576,
+      "stages": [
+        {"stage_id": "d0_lossless_reassembly", "kind": "LosslessReassembly", "reversible_to_parent": true, "kv_generation": 1, "ssd_paged": true, "hot_reload_verified": true},
+        {"stage_id": "d1_planned_expert_prune", "kind": "StructuredPrune", "reversible_to_parent": true, "kv_generation": 2, "ssd_paged": true, "hot_reload_verified": true},
+        {"stage_id": "d2_gptq_ldlq_quantize", "kind": "Quantize", "reversible_to_parent": true, "kv_generation": 3, "ssd_paged": true, "hot_reload_verified": true},
+        {"stage_id": "d3_svd_lowrank_recover", "kind": "RecoveryReload", "reversible_to_parent": true, "kv_generation": 4, "ssd_paged": true, "hot_reload_verified": true}
+      ]
+    }
+  ],
+  "blocking_guards": [
+    "missing_component_rejected",
+    "stale_state_reuse_rejected",
+    "eval_leakage_rejected",
+    "non_monotonic_kv_generation_rejected"
+  ]
+}

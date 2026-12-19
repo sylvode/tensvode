@@ -1,0 +1,12 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D20",
+  "spec": "spec/math/D20.json",
+  "production_symbols": [
+    "optimizer/optimizer-clip/src/lib.rs::compute_orthogonal_global_grad_norm",
+    "optimizer/optimizer-clip/src/lib.rs::clip_grad_norm_orthogonal",
+    "optimizer/optimizer-clip/src/lib.rs::clip_grad_norm_orthogonal_recorded"
+  ],
+  "oracle": "tests/math/D20/verify_d20.py",
+  "cases": "tests/math/D20/D20-cases.json"
+}

@@ -157,6 +157,51 @@ impl DecodedRgbImage {
         }
         chw
     }
+
+    /// Checked bilinear resize validating positive non-overflowing output dimensions and exact
+    /// source RGB buffer length (D24A).
+    pub fn resize_bilinear_checked(&self, new_w: usize, new_h: usize) -> CoreResult<Self> {
+        if self.width == 0 || self.height == 0 || new_w == 0 || new_h == 0 {
+            return Err(CoreError::InvalidLayout(
+                "vision bilinear resize requires positive source and target dimensions",
+            ));
+        }
+        let expected_src = self
+            .width
+            .checked_mul(self.height)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or(CoreError::InvalidLayout("source image size overflow"))?;
+        if self.rgb.len() != expected_src {
+            return Err(CoreError::InvalidLayout(
+                "source RGB buffer length does not match width * height * 3",
+            ));
+        }
+        let _expected_dst = new_w
+            .checked_mul(new_h)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or(CoreError::InvalidLayout("target image size overflow"))?;
+        Ok(self.resize_bilinear(new_w, new_h))
+    }
+
+    /// Checked CHW normalization rejecting non-finite mean/std or non-positive std (D24A).
+    pub fn to_normalized_chw_checked(&self, mean: [f32; 3], std: [f32; 3]) -> CoreResult<Vec<f32>> {
+        if !mean.iter().all(|v| v.is_finite()) || !std.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return Err(CoreError::Config(
+                "vision CHW normalization requires finite mean and finite positive std",
+            ));
+        }
+        let expected = self
+            .width
+            .checked_mul(self.height)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or(CoreError::InvalidLayout("vision CHW size overflow"))?;
+        if self.rgb.len() != expected {
+            return Err(CoreError::InvalidLayout(
+                "vision RGB buffer length mismatch",
+            ));
+        }
+        Ok(self.to_normalized_chw(mean, std))
+    }
 }
 
 fn round_to_multiple(val: usize, align: usize, max_side: usize) -> usize {

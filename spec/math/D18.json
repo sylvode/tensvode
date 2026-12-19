@@ -1,0 +1,23 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D18",
+  "op": "eval.group_disjoint_paired_bootstrap",
+  "version": "v1",
+  "primary_source": "trainer/trainer-eval/src/modular_ablation.rs",
+  "symbols": [
+    "GroupSplitRole",
+    "GroupEvalSample",
+    "PairedGeneralizationVerdict",
+    "GroupPairedBootstrapReport",
+    "evaluate_group_disjoint_paired_bootstrap",
+    "ModularAblationEvaluator::evaluate_causal_pair"
+  ],
+  "invariants": [
+    "strict_group_template_trajectory_mutual_exclusion_across_train_dev_protected_blind",
+    "renamed_duplicates_and_adjacent_trajectory_cross_split_leaks_rejected",
+    "blind_holdout_used_for_selection_rejected",
+    "incomplete_seed_pairing_rejected",
+    "protected_domain_regression_blocks_gain_claim_even_if_mean_improves",
+    "insufficient_groups_or_crossing_ci_returns_undecided"
+  ]
+}

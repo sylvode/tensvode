@@ -1,0 +1,11 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D17",
+  "spec": "spec/math/D17.json",
+  "production_symbols": [
+    "model/model-ir/src/graph_verify.rs::verify_graph_spec",
+    "model/model-ir/src/graph_verify.rs::verify_splice_execution_manifest"
+  ],
+  "oracle": "tests/math/D17/verify_d17.py",
+  "cases": "tests/math/D17/D17-cases.json"
+}

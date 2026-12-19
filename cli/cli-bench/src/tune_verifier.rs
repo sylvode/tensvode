@@ -364,6 +364,97 @@ mod tests {
         fs::write(&bad_tm_path, serde_json::to_vec_pretty(&wrong_tm).unwrap()).unwrap();
         assert!(run_isolated_verifier_in_process(&dir, "io8", &bad_tm_path, true).is_err());
 
+        // X05 holdout policy isolation checks
+        let pol = HoldoutVerificationPolicy {
+            schema: "tv.math.holdout_policy.v1".to_string(),
+            frozen_candidates: vec!["io8".to_string()],
+            clock_definition: "monotonic_wall_ns_device_synced".to_string(),
+            min_holdout_samples: 8,
+            min_gain_threshold: 0.03,
+            auto_activate: false,
+            candidate_can_mutate_rules: false,
+        };
+        assert!(
+            pol.evaluate_evidence_gate(EvidencePartitionKind::RealHardware, 0.05, 8)
+                .unwrap()
+        );
+        assert!(
+            !pol.evaluate_evidence_gate(EvidencePartitionKind::Replay, 0.20, 16)
+                .unwrap()
+        );
+        assert!(
+            !pol.evaluate_evidence_gate(EvidencePartitionKind::Estimate, 0.20, 16)
+                .unwrap()
+        );
+        let mut bad_mut = pol.clone();
+        bad_mut.candidate_can_mutate_rules = true;
+        assert!(
+            bad_mut
+                .evaluate_evidence_gate(EvidencePartitionKind::RealHardware, 0.1, 16)
+                .is_err()
+        );
+        let mut bad_auto = pol;
+        bad_auto.auto_activate = true;
+        assert!(
+            bad_auto
+                .evaluate_evidence_gate(EvidencePartitionKind::RealHardware, 0.1, 16)
+                .is_err()
+        );
+
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Strictly separated evidence partitions preventing replay/estimates from claiming hardware speedups (X05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EvidencePartitionKind {
+    Replay,
+    Estimate,
+    RealHardware,
+}
+
+/// Frozen holdout verifier policy isolating tuning candidates from PRX/bench audit rules (X05).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoldoutVerificationPolicy {
+    pub schema: String,
+    pub frozen_candidates: Vec<String>,
+    pub clock_definition: String,
+    pub min_holdout_samples: usize,
+    pub min_gain_threshold: f64,
+    pub auto_activate: bool,
+    pub candidate_can_mutate_rules: bool,
+}
+
+impl HoldoutVerificationPolicy {
+    /// Evaluates whether observed holdout evidence satisfies production gate without permitting
+    /// rule mutation, auto-activation, or non-hardware partitions (X05).
+    pub fn evaluate_evidence_gate(
+        &self,
+        partition: EvidencePartitionKind,
+        observed_gain: f64,
+        holdout_samples: usize,
+    ) -> CoreResult<bool> {
+        if self.candidate_can_mutate_rules {
+            return Err(CoreError::ArtifactVerify(
+                "X05 violation: tuning candidate cannot mutate verifier rules",
+            ));
+        }
+        if self.auto_activate {
+            return Err(CoreError::ArtifactVerify(
+                "X05 violation: auto_activate must remain false in verifier policy",
+            ));
+        }
+        if self.frozen_candidates.is_empty()
+            || self.clock_definition.trim().is_empty()
+            || !self.min_gain_threshold.is_finite()
+            || !observed_gain.is_finite()
+        {
+            return Err(CoreError::Config(
+                "X05 holdout policy missing frozen candidates, clock definition, or finite threshold",
+            ));
+        }
+        Ok(partition == EvidencePartitionKind::RealHardware
+            && holdout_samples >= self.min_holdout_samples
+            && observed_gain >= self.min_gain_threshold)
     }
 }

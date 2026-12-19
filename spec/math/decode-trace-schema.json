@@ -1,0 +1,9 @@
+{
+  "schema": "tv.math.decode_trace_schema.v1",
+  "task": "X02",
+  "primary_source": "runtime/runtime-executor/src/lib.rs",
+  "branches": ["Normal", "MtpSpeculative", "Ds41", "Inkling2"],
+  "events": ["Commit", "RejectRollback", "Eos", "Cancel", "WeightHotswap", "Retry"],
+  "divergence_locator": ["layer", "pos", "slot"],
+  "sample_trace": "tests/math/X02/decode-trace.jsonl"
+}

@@ -1,0 +1,22 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D17",
+  "op": "graph.splice_execution_manifest",
+  "version": "v1",
+  "primary_source": "model/model-ir/src/graph_verify.rs",
+  "symbols": [
+    "verify_graph_spec",
+    "validate_topological_order",
+    "SpliceTransformMode",
+    "SpliceExecutionManifest",
+    "SpliceExecutionReport",
+    "verify_splice_execution_manifest"
+  ],
+  "invariants": [
+    "duplicate_transform_application_rejected_no_stacking",
+    "port_orientation_and_quant_scale_mismatches_rejected",
+    "stale_kv_generation_reuse_across_splice_rejected",
+    "unexpected_side_branch_mutation_rejected",
+    "approximate_replacement_requires_explicit_positive_error_budget"
+  ]
+}

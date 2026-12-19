@@ -373,4 +373,91 @@ impl OpCatalog {
         cancel.check(id.as_str())?;
         op.run_reference(call, cancel)
     }
+
+    /// Resolves a versioned quantization op name strictly fail-closed: unknown names return `Err` (X01).
+    pub fn resolve_op_name_strict(&self, op_name: &str) -> CoreResult<OpId> {
+        for &op_id in &ALL_OP_IDS {
+            if op_id.as_str() == op_name {
+                let _ = self.get(op_id)?;
+                return Ok(op_id);
+            }
+        }
+        Err(CoreError::quant(
+            QuantErrorCode::UnknownFormat,
+            "OpCatalog::resolve_op_name_strict",
+            format!("unknown quantization operator `{op_name}`"),
+        ))
+    }
+
+    /// Exports the full 68-entry Quant-68 coverage report separating reference/compat entries from
+    /// native hardware kernels (X01).
+    #[must_use]
+    pub fn export_quant68_coverage(&self) -> Vec<QuantCoverageRow> {
+        ALL_OP_IDS
+            .iter()
+            .enumerate()
+            .map(|(idx, &op_id)| {
+                let meta = op_id.meta();
+                let registered = self.ops.contains_key(&op_id);
+                let compat_only = matches!(
+                    op_id,
+                    OpId::FormatResolveV1
+                        | OpId::PackageSealV1
+                        | OpId::PackageVerifyV1
+                        | OpId::PackageStreamVerifyV1
+                );
+                QuantCoverageRow {
+                    seq: idx + 1,
+                    op_id_name: format!("{op_id:?}"),
+                    versioned_op_name: meta.name.to_string(),
+                    owner_crate: meta.owner_crate.to_string(),
+                    acceptance: format!("{:?}", meta.acceptance),
+                    primary_ticket: meta.primary_ticket.to_string(),
+                    compat_only,
+                    native_hardware_ready: registered && !compat_only,
+                    registered_in_catalog: registered,
+                }
+            })
+            .collect()
+    }
+}
+
+/// One row of the 68-entry Quant-68 operator coverage table (X01).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuantCoverageRow {
+    pub seq: usize,
+    pub op_id_name: String,
+    pub versioned_op_name: String,
+    pub owner_crate: String,
+    pub acceptance: String,
+    pub primary_ticket: String,
+    pub compat_only: bool,
+    pub native_hardware_ready: bool,
+    pub registered_in_catalog: bool,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod x01_tests {
+    use super::*;
+
+    #[test]
+    fn x01_quant68_coverage_complete_and_unknown_op_rejected() {
+        let catalog = OpCatalog::builtin();
+        catalog.validate_complete().unwrap();
+        let rows = catalog.export_quant68_coverage();
+        assert_eq!(rows.len(), 68);
+        assert!(rows.iter().all(|r| r.registered_in_catalog));
+        assert!(rows.iter().any(|r| r.compat_only));
+        assert!(rows.iter().any(|r| r.native_hardware_ready));
+        assert_eq!(
+            catalog.resolve_op_name_strict("format.resolve.v1").unwrap(),
+            OpId::FormatResolveV1
+        );
+        assert!(
+            catalog
+                .resolve_op_name_strict("quant.nonexistent.v99")
+                .is_err()
+        );
+    }
 }

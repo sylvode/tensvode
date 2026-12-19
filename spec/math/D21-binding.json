@@ -1,0 +1,12 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D21",
+  "spec": "spec/math/D21.json",
+  "production_symbols": [
+    "runtime/runtime-scheduler/src/lib.rs::SchedulerTraceEvent",
+    "runtime/runtime-scheduler/src/lib.rs::ContinuousScheduler::build_mixed_continuous_step",
+    "runtime/runtime-scheduler/src/lib.rs::ContinuousScheduler::event_log"
+  ],
+  "oracle": "tests/math/D21/verify_d21.py",
+  "cases": "tests/math/D21/D21-cases.json"
+}

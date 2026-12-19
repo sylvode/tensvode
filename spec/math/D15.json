@@ -1,0 +1,24 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D15",
+  "op": "optimizer.adamw_atomic_commit",
+  "version": "v1",
+  "primary_source": "optimizer/optimizer-adamw/src/lib.rs",
+  "secondary_source": "trainer/trainer-loop/src/amp_txn.rs",
+  "symbols": [
+    "AdamWConfig::validate",
+    "StagedParamUpdate",
+    "AdamWStepCommitReceipt",
+    "compute_adamw_param_candidate",
+    "AdamWOptimizer::step",
+    "AdamWOptimizer::step_with_collective_gate",
+    "ActiveStepAdamW::commit_active_step"
+  ],
+  "invariants": [
+    "all_candidates_staged_and_fp32_verified_before_any_live_mutation",
+    "last_param_1e20_grad_fp32_v_overflow_leaves_earlier_params_and_step_t_bit_identical",
+    "step_t_uses_u64_checked_add_and_powf_no_i32_narrowing_wrap",
+    "collective_abort_commits_zero_params_and_records_rejection_reason",
+    "active_step_adamw_shares_identical_candidate_logic_and_preserves_frozen_params"
+  ]
+}

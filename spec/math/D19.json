@@ -1,0 +1,20 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D19",
+  "op": "cp.row_partition_and_ring_causal_attn",
+  "version": "v1",
+  "primary_source": "distributed/distributed-cp/src/lib.rs",
+  "symbols": [
+    "CpRowPartition",
+    "cp_row_partition_checked",
+    "slice_rows_for_cp_checked",
+    "ring_attention_causal_forward",
+    "reduce_cp_valid_denominator"
+  ],
+  "invariants": [
+    "balanced_row_boundary_b_r_equals_r_floor_n_p_plus_min_r_n_mod_p",
+    "5x4_over_3_produces_exact_scalar_counts_8_8_4_and_contiguous_stitch",
+    "empty_trailing_slices_when_cp_size_gt_num_rows_supported_cleanly",
+    "ring_causal_attention_matches_single_rank_within_1e_6_and_is_future_invariant"
+  ]
+}

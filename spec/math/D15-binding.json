@@ -1,0 +1,13 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D15",
+  "spec": "spec/math/D15.json",
+  "production_symbols": [
+    "optimizer/optimizer-adamw/src/lib.rs::compute_adamw_param_candidate",
+    "optimizer/optimizer-adamw/src/lib.rs::AdamWOptimizer::step",
+    "optimizer/optimizer-adamw/src/lib.rs::AdamWOptimizer::step_with_collective_gate",
+    "trainer/trainer-loop/src/amp_txn.rs::ActiveStepAdamW::commit_active_step"
+  ],
+  "oracle": "tests/math/D15/verify_d15.py",
+  "cases": "tests/math/D15/D15-cases.json"
+}

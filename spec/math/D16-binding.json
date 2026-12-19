@@ -1,0 +1,12 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D16",
+  "spec": "spec/math/D16.json",
+  "production_symbols": [
+    "distillation/distillation-feature/src/repr_health.rs::centered_rank_cap",
+    "distillation/distillation-feature/src/repr_health.rs::evaluate_paired_repr_health",
+    "distillation/distillation-feature/src/repr_health.rs::audit_jepa_projection_and_controls"
+  ],
+  "oracle": "tests/math/D16/verify_d16.py",
+  "cases": "tests/math/D16/D16-cases.json"
+}

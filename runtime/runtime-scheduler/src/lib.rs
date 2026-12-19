@@ -34,6 +34,48 @@ pub enum ScheduledTaskKind {
     Rerank,
 }
 
+/// Replayable scheduler transition event recorded for D21A/D21B verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchedulerTraceEvent {
+    Admitted {
+        seq_id: SeqId,
+        reserved_bytes: usize,
+        used_bytes_after: usize,
+    },
+    Preempted {
+        seq_id: SeqId,
+    },
+    Resumed {
+        seq_id: SeqId,
+    },
+    Completed {
+        seq_id: SeqId,
+        used_bytes_after: usize,
+    },
+    Cancelled {
+        seq_id: SeqId,
+        used_bytes_after: usize,
+    },
+    StepCommitted {
+        batch_epoch: u64,
+        decode_tokens: usize,
+        prefill_tokens: usize,
+        budget: usize,
+    },
+    StepPackRejected {
+        batch_epoch: u64,
+    },
+}
+
+/// Fairness policy summary when `max_step_tokens == 1` vs `>= 2` (D21A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleTokenBudgetPolicy {
+    /// When `budget == 1`, runnable Decode retains strict priority while waiting Prefill waits
+    /// until budget >= 2 or decode completes; when `budget >= 2`, anti-starvation reserves >= 1
+    /// token for waiting Prefill on step 5 after 4 consecutive saturated decode steps.
+    DecodeFirstUntilBudgetGe2,
+}
+
 /// Point-in-time accounting snapshot of `ContinuousBatchScheduler`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedulerSnapshot {
@@ -98,6 +140,9 @@ pub struct ContinuousScheduler {
     batch_epoch: u64,
     decode_rr_cursor: usize,
     prefill_starved_steps: usize,
+    event_log: Vec<SchedulerTraceEvent>,
+    peak_used_memory_bytes: usize,
+    rejected_pack_batches: u64,
 }
 
 /// Canonical alias for the continuous batching scheduler integrated into `InferenceRuntime`.
@@ -126,7 +171,30 @@ impl ContinuousScheduler {
             batch_epoch: 1,
             decode_rr_cursor: 0,
             prefill_starved_steps: 0,
+            event_log: Vec::new(),
+            peak_used_memory_bytes: 0,
+            rejected_pack_batches: 0,
         }
+    }
+
+    #[must_use]
+    pub fn event_log(&self) -> &[SchedulerTraceEvent] {
+        &self.event_log
+    }
+
+    #[must_use]
+    pub const fn peak_used_memory_bytes(&self) -> usize {
+        self.peak_used_memory_bytes
+    }
+
+    #[must_use]
+    pub const fn rejected_pack_batches(&self) -> u64 {
+        self.rejected_pack_batches
+    }
+
+    #[must_use]
+    pub const fn single_token_budget_policy(&self) -> SingleTokenBudgetPolicy {
+        SingleTokenBudgetPolicy::DecodeFirstUntilBudgetGe2
     }
 
     #[must_use]
@@ -204,6 +272,13 @@ impl ContinuousScheduler {
             },
         );
         self.admitted_total = self.admitted_total.saturating_add(1);
+        let used = self.ledger.used_unique_bytes().0;
+        self.peak_used_memory_bytes = self.peak_used_memory_bytes.max(used);
+        self.event_log.push(SchedulerTraceEvent::Admitted {
+            seq_id,
+            reserved_bytes: reserved_bytes.0,
+            used_bytes_after: used,
+        });
         Ok(seq_id)
     }
 
@@ -248,6 +323,13 @@ impl ContinuousScheduler {
             },
         );
         self.admitted_total = self.admitted_total.saturating_add(1);
+        let used = self.ledger.used_unique_bytes().0;
+        self.peak_used_memory_bytes = self.peak_used_memory_bytes.max(used);
+        self.event_log.push(SchedulerTraceEvent::Admitted {
+            seq_id,
+            reserved_bytes: reserved_bytes.0,
+            used_bytes_after: used,
+        });
         Ok(seq_id)
     }
 
@@ -276,6 +358,10 @@ impl ContinuousScheduler {
         if let Some(lease) = self.active_leases.remove(&seq_id) {
             self.ledger.release_reference(lease.alloc_id);
             self.completed_total = self.completed_total.saturating_add(1);
+            self.event_log.push(SchedulerTraceEvent::Completed {
+                seq_id,
+                used_bytes_after: self.ledger.used_unique_bytes().0,
+            });
             true
         } else {
             false
@@ -289,6 +375,10 @@ impl ContinuousScheduler {
         if let Some(lease) = self.active_leases.remove(&seq_id) {
             self.ledger.release_reference(lease.alloc_id);
             self.cancelled_total = self.cancelled_total.saturating_add(1);
+            self.event_log.push(SchedulerTraceEvent::Cancelled {
+                seq_id,
+                used_bytes_after: self.ledger.used_unique_bytes().0,
+            });
             true
         } else {
             false
@@ -366,6 +456,9 @@ impl ContinuousScheduler {
         }
         let removed = self.active_pool.remove(worst_idx)?;
         self.preempted_pool.push_front(removed.clone());
+        self.event_log.push(SchedulerTraceEvent::Preempted {
+            seq_id: removed.seq_id,
+        });
         Some(removed)
     }
 
@@ -477,11 +570,23 @@ impl ContinuousScheduler {
 
         // Validate packed batch BEFORE mutating scheduler state (`TV-03`).
         let ver = self.batch_epoch;
-        let batch = PackedIterationBatch::pack(ver, &packed_items, max_context_window)?;
+        let batch = match PackedIterationBatch::pack(ver, &packed_items, max_context_window) {
+            Ok(b) => b,
+            Err(err) => {
+                self.rejected_pack_batches = self.rejected_pack_batches.saturating_add(1);
+                self.event_log
+                    .push(SchedulerTraceEvent::StepPackRejected { batch_epoch: ver });
+                return Err(err);
+            }
+        };
 
         // Atomic commit after pack validation succeeds.
         if resumed_from_preempted {
-            let _ = self.preempted_pool.pop_front();
+            if let Some(resumed) = self.preempted_pool.pop_front() {
+                self.event_log.push(SchedulerTraceEvent::Resumed {
+                    seq_id: resumed.seq_id,
+                });
+            }
         }
         cand_active.retain(|s| s.remaining_decode_budget > 0 || s.is_prefill_pending());
         self.active_pool = cand_active;
@@ -496,6 +601,12 @@ impl ContinuousScheduler {
         } else {
             self.prefill_starved_steps = 0;
         }
+        self.event_log.push(SchedulerTraceEvent::StepCommitted {
+            batch_epoch: ver,
+            decode_tokens: decode_scheduled,
+            prefill_tokens: prefill_scheduled_tokens,
+            budget,
+        });
         Ok(Some(batch))
     }
 }
@@ -662,5 +773,46 @@ mod tests {
         assert_eq!(sched.active_pool.len(), 1);
         assert_eq!(sched.active_pool[0].materialized_pos, before_pos);
         assert_eq!(sched.active_pool[0].remaining_decode_budget, before_budget);
+        assert_eq!(sched.rejected_pack_batches(), 1);
+    }
+
+    #[test]
+    fn d21_fairness_budget_ge_2_anti_starvation_step5_and_memory_conservation_replay() {
+        let mut sched =
+            ContinuousScheduler::new(AdmissionConfig::default(), ByteSize(64 * 1024 * 1024));
+        // 2 saturated decode sequences + 1 waiting prefill sequence with budget=2.
+        for id in [1_u64, 2] {
+            let sid = sched
+                .admit_and_register_generate(0, vec![TokenId(id as u32)], 10)
+                .unwrap();
+            assert_eq!(sid, SeqId(id));
+        }
+        let prefill_sid = sched
+            .admit_and_register_generate(1, (10..20).map(TokenId).collect(), 2)
+            .unwrap();
+        assert_eq!(prefill_sid, SeqId(3));
+
+        // Steps 1..=4: 2 decodes saturate budget=2; prefill gets 0 tokens
+        for step in 1..=4 {
+            let b = sched.schedule_step(2, 4, 1024).unwrap().unwrap();
+            assert_eq!(b.ragged_desc.total_tokens, 2, "step {step} token budget");
+            assert!(
+                !b.seq_ids.contains(&prefill_sid),
+                "step {step} should still prioritize saturated decodes"
+            );
+        }
+        // Step 5 (after 4 consecutive starved steps, budget >= 2): prefill MUST receive >= 1 token!
+        let step5 = sched.schedule_step(2, 4, 1024).unwrap().unwrap();
+        assert!(step5.seq_ids.contains(&prefill_sid));
+        assert!(step5.ragged_desc.total_tokens <= 2);
+
+        // Complete/cancel all sequences -> exact memory conservation (used_memory_bytes == 0)!
+        assert!(sched.complete_sequence(SeqId(1)));
+        assert!(sched.complete_sequence(SeqId(2)));
+        assert!(sched.cancel_sequence(prefill_sid));
+        let final_snap = sched.snapshot();
+        assert_eq!(final_snap.used_memory_bytes, 0);
+        assert!(sched.peak_used_memory_bytes() > 0);
+        assert!(sched.event_log().len() >= 10);
     }
 }

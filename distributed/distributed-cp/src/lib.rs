@@ -16,6 +16,86 @@ pub fn slice_sequence_for_cp<T: Clone>(seq: &[T], cp_rank: usize, cp_size: usize
     seq[start..end].to_vec()
 }
 
+/// Row-wise Context-Parallel partition metadata (D19A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpRowPartition {
+    pub total_rows: usize,
+    pub row_width: usize,
+    pub cp_rank: usize,
+    pub cp_size: usize,
+    pub row_start: usize,
+    pub row_end: usize,
+    pub scalar_start: usize,
+    pub scalar_end: usize,
+}
+
+/// Computes exact balanced row-wise boundary `b(r) = r * (n / p) + min(r, n % p)` and scalar
+/// offsets for rank `cp_rank` of `cp_size` ranks, allowing empty slices when `cp_size > num_rows`
+/// and checking all bounds & multiplications for overflow (D19A).
+pub fn cp_row_partition_checked(
+    num_rows: usize,
+    row_width: usize,
+    cp_rank: usize,
+    cp_size: usize,
+) -> CoreResult<CpRowPartition> {
+    if cp_size == 0 || row_width == 0 {
+        return Err(CoreError::InvalidLayout(
+            "cp_row_partition_checked requires cp_size > 0 and row_width > 0",
+        ));
+    }
+    if cp_rank >= cp_size {
+        return Err(CoreError::InvalidLayout(
+            "cp_row_partition_checked cp_rank out of bounds",
+        ));
+    }
+    let base = num_rows / cp_size;
+    let rem = num_rows % cp_size;
+    let boundary = |r: usize| -> CoreResult<usize> {
+        r.checked_mul(base)
+            .and_then(|v| v.checked_add(r.min(rem)))
+            .ok_or(CoreError::InvalidLayout("CP row boundary overflow"))
+    };
+    let row_start = boundary(cp_rank)?;
+    let row_end = boundary(cp_rank + 1)?;
+    let scalar_start = row_start
+        .checked_mul(row_width)
+        .ok_or(CoreError::InvalidLayout("CP scalar_start overflow"))?;
+    let scalar_end = row_end
+        .checked_mul(row_width)
+        .ok_or(CoreError::InvalidLayout("CP scalar_end overflow"))?;
+    Ok(CpRowPartition {
+        total_rows: num_rows,
+        row_width,
+        cp_rank,
+        cp_size,
+        row_start,
+        row_end,
+        scalar_start,
+        scalar_end,
+    })
+}
+
+/// Slices a row-major `[num_rows, row_width]` flat sequence across `cp_size` CP ranks without
+/// splitting any row mid-width (`5x4 / 3 -> 8, 8, 4` scalars) (D19A).
+pub fn slice_rows_for_cp_checked<T: Clone>(
+    rows_flat: &[T],
+    num_rows: usize,
+    row_width: usize,
+    cp_rank: usize,
+    cp_size: usize,
+) -> CoreResult<(Vec<T>, CpRowPartition)> {
+    let expected_len = num_rows
+        .checked_mul(row_width)
+        .ok_or(CoreError::InvalidLayout("CP flat buffer length overflow"))?;
+    if rows_flat.len() != expected_len {
+        return Err(CoreError::InvalidLayout(
+            "slice_rows_for_cp_checked buffer length != num_rows * row_width",
+        ));
+    }
+    let part = cp_row_partition_checked(num_rows, row_width, cp_rank, cp_size)?;
+    Ok((rows_flat[part.scalar_start..part.scalar_end].to_vec(), part))
+}
+
 /// Evaluates Context-Parallel Ring Attention across `cp_size` sequence chunks (`q_chunks`, `k_chunks`, `v_chunks`),
 /// circulating `(K_step, V_step)` around all `cp_size` ring hops and merging block attention outputs
 /// via exact online `(running_max, running_exp_sum, running_acc)` LSE rescaling!
@@ -44,10 +124,20 @@ pub fn ring_attention_causal_forward(
                 "Q/K/V chunk length mismatch or not divisible by head_dim",
             ));
         }
+        if !q_chunks[r].iter().all(|x| x.is_finite())
+            || !k_chunks[r].iter().all(|x| x.is_finite())
+            || !v_chunks[r].iter().all(|x| x.is_finite())
+        {
+            return Err(CoreError::NumericalFault(
+                "ring_attention_causal_forward received non-finite Q/K/V",
+            ));
+        }
         let len = q_chunks[r].len() / head_dim;
         chunk_starts.push(offset);
         chunk_lens.push(len);
-        offset += len;
+        offset = offset.checked_add(len).ok_or(CoreError::InvalidLayout(
+            "CP total sequence length overflow",
+        ))?;
     }
 
     let scale = 1.0_f64 / (head_dim as f64).sqrt();
@@ -172,5 +262,102 @@ mod tests {
         for (a, b) in stitched.iter().zip(single[0].iter()) {
             assert!((a - b).abs() < 1e-6, "ring={a} vs single={b}");
         }
+    }
+
+    #[test]
+    fn d19_row_partition_5x4_over_3_yields_8_8_4_empty_ranks_and_future_invariance() {
+        let num_rows = 5_usize;
+        let head_dim = 4_usize;
+        let q: Vec<f32> = (0..num_rows * head_dim)
+            .map(|i| ((i as f32) * 0.17).sin())
+            .collect();
+        let k: Vec<f32> = (0..num_rows * head_dim)
+            .map(|i| ((i as f32) * 0.23).cos())
+            .collect();
+        let v: Vec<f32> = (0..num_rows * head_dim)
+            .map(|i| ((i as f32) - 10.0) * 0.15)
+            .collect();
+
+        // 5x4 across 3 ranks -> exact scalar sizes 8, 8, 4!
+        let mut q_chunks = Vec::new();
+        let mut k_chunks = Vec::new();
+        let mut v_chunks = Vec::new();
+        let mut lens = Vec::new();
+        for r in 0..3 {
+            let (qc, p) = slice_rows_for_cp_checked(&q, num_rows, head_dim, r, 3).unwrap();
+            let (kc, _) = slice_rows_for_cp_checked(&k, num_rows, head_dim, r, 3).unwrap();
+            let (vc, _) = slice_rows_for_cp_checked(&v, num_rows, head_dim, r, 3).unwrap();
+            lens.push(qc.len());
+            assert_eq!(qc.len(), (p.row_end - p.row_start) * head_dim);
+            q_chunks.push(qc);
+            k_chunks.push(kc);
+            v_chunks.push(vc);
+        }
+        assert_eq!(lens, vec![8, 8, 4]);
+
+        let single = ring_attention_causal_forward(
+            std::slice::from_ref(&q),
+            std::slice::from_ref(&k),
+            std::slice::from_ref(&v),
+            head_dim,
+        )
+        .unwrap();
+        let ring =
+            ring_attention_causal_forward(&q_chunks, &k_chunks, &v_chunks, head_dim).unwrap();
+        let stitched: Vec<f32> = ring.into_iter().flatten().collect();
+        for (&a, &b) in stitched.iter().zip(single[0].iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        // Future-value perturbation on row 4 MUST NOT alter rows 0..4!
+        let mut v_pert = v.clone();
+        for x in &mut v_pert[16..20] {
+            *x += 999.0;
+        }
+        let v_pert_chunks: Vec<Vec<f32>> = (0..3)
+            .map(|r| {
+                slice_rows_for_cp_checked(&v_pert, num_rows, head_dim, r, 3)
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        let ring_pert =
+            ring_attention_causal_forward(&q_chunks, &k_chunks, &v_pert_chunks, head_dim).unwrap();
+        let stitched_pert: Vec<f32> = ring_pert.into_iter().flatten().collect();
+        for i in 0..16 {
+            assert_eq!(stitched[i].to_bits(), stitched_pert[i].to_bits());
+        }
+
+        // More ranks than rows (cp_size = 7 > num_rows = 5): trailing ranks get empty slices
+        let q7: Vec<Vec<f32>> = (0..7)
+            .map(|r| {
+                slice_rows_for_cp_checked(&q, num_rows, head_dim, r, 7)
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        assert_eq!(q7[5].len(), 0);
+        assert_eq!(q7[6].len(), 0);
+        let k7: Vec<Vec<f32>> = (0..7)
+            .map(|r| {
+                slice_rows_for_cp_checked(&k, num_rows, head_dim, r, 7)
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        let v7: Vec<Vec<f32>> = (0..7)
+            .map(|r| {
+                slice_rows_for_cp_checked(&v, num_rows, head_dim, r, 7)
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        let ring7 = ring_attention_causal_forward(&q7, &k7, &v7, head_dim).unwrap();
+        assert_eq!(ring7[5].len(), 0);
+        assert_eq!(ring7[6].len(), 0);
+
+        // Out-of-bounds rank and overflow rejected
+        assert!(cp_row_partition_checked(5, 4, 3, 3).is_err());
+        assert!(cp_row_partition_checked(usize::MAX, 4, 0, 2).is_err());
     }
 }

@@ -370,6 +370,13 @@ pub fn evaluate_paired_repr_health(
             ReprHealthStatus::InsufficientSamples
         } else if cov_trace == 0.0 {
             ReprHealthStatus::ConstantZeroEnergy
+        } else if (centered_rank_cap(valid_count, d) as f64) + 1e-9 < cfg.min_effective_rank {
+            // Centered sample covariance rank is bounded by min(N - 1, D); e.g. N=2 has cap=1.0
+            // which can never satisfy min_effective_rank=1.5, so mark InsufficientSamples (D16A).
+            ReprHealthStatus::InsufficientSamples
+        } else if dead_channel_ratio >= 1.0 - 1e-12 {
+            // Uniformly dead / collapsed channels below variance eps MUST NOT be classified Healthy (D16B).
+            ReprHealthStatus::ConstantZeroEnergy
         } else if eff_rank.is_some_and(|r| r < cfg.min_effective_rank) {
             ReprHealthStatus::LowRankCollapse
         } else if linear_probe_accuracy.is_some_and(|acc| acc < cfg.min_linear_probe_accuracy) {
@@ -396,6 +403,124 @@ pub fn evaluate_paired_repr_health(
     }
 
     Ok(reports)
+}
+
+/// Theoretical centered covariance rank ceiling `min(N - 1, D)` for `N` valid samples of width `D` (D16A).
+#[must_use]
+pub const fn centered_rank_cap(valid_n: usize, dim: usize) -> usize {
+    let n_minus_1 = valid_n.saturating_sub(1);
+    if n_minus_1 < dim { n_minus_1 } else { dim }
+}
+
+/// Action-conditioned JEPA trajectory control metrics paired with pre-/post-projection rank
+/// diagnostics and holdout transfer task accuracy (D16B).
+#[derive(Clone, Debug, PartialEq)]
+pub struct JepaActionControlAudit {
+    pub trajectory_count: usize,
+    pub true_action_mse: f64,
+    pub shuffled_action_mse: f64,
+    pub mismatched_successor_mse: f64,
+    pub no_action_mse: f64,
+    pub multistep_rollout_mse: f64,
+    pub pre_proj_rank: Option<f64>,
+    pub post_proj_rank: Option<f64>,
+    pub pre_proj_rank_cap: usize,
+    pub post_proj_rank_cap: usize,
+    pub holdout_transfer_probe_accuracy: Option<f64>,
+    pub action_controls_passed: bool,
+    pub rank_degradation_detected: bool,
+    pub generalization_claimed: bool,
+}
+
+/// Audits pre-projection `H` and post-projection `Z` on the exact same valid trajectory mask
+/// alongside JEPA action controls and an optional independent holdout transfer task (D16B).
+///
+/// Even when action controls pass (`true < shuffled`, `true < mismatched`, `true < no_action`),
+/// a rank drop (e.g. `4 -> 1`) and holdout transfer failure are recorded separately so action
+/// predictability is never conflated with general representation preservation.
+#[allow(clippy::too_many_arguments)]
+pub fn audit_jepa_projection_and_controls(
+    pre_proj_h: &[Vec<f32>],
+    post_proj_z: &[Vec<f32>],
+    valid_mask: &[bool],
+    holdout_transfer_labels: Option<&[usize]>,
+    trajectory_count: usize,
+    true_action_mse: f64,
+    shuffled_action_mse: f64,
+    mismatched_successor_mse: f64,
+    no_action_mse: f64,
+    multistep_rollout_mse: f64,
+    cfg: ReprHealthConfig,
+) -> CoreResult<JepaActionControlAudit> {
+    if trajectory_count == 0
+        || ![
+            true_action_mse,
+            shuffled_action_mse,
+            mismatched_successor_mse,
+            no_action_mse,
+            multistep_rollout_mse,
+        ]
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.0)
+    {
+        return Err(CoreError::InvalidLayout(
+            "JEPA control audit requires positive trajectory_count and finite non-negative MSEs",
+        ));
+    }
+    let reports = evaluate_paired_repr_health(
+        &[
+            SiteCaptureInput {
+                site: ReprSiteKind::PreProjH,
+                layer_index: 0,
+                activations: pre_proj_h,
+                gradients: None,
+                probe_labels: holdout_transfer_labels,
+                causal_intervention_delta: None,
+            },
+            SiteCaptureInput {
+                site: ReprSiteKind::PostProjZ,
+                layer_index: 0,
+                activations: post_proj_z,
+                gradients: None,
+                probe_labels: holdout_transfer_labels,
+                causal_intervention_delta: None,
+            },
+        ],
+        valid_mask,
+        cfg,
+    )?;
+    let pre = &reports[0];
+    let post = &reports[1];
+    let action_controls_passed = true_action_mse < shuffled_action_mse
+        && true_action_mse < mismatched_successor_mse
+        && true_action_mse < no_action_mse;
+    let rank_degradation_detected = match (pre.effective_rank, post.effective_rank) {
+        (Some(r_pre), Some(r_post)) => r_post + 0.5 < r_pre,
+        _ => false,
+    };
+    let generalization_claimed = holdout_transfer_labels.is_some()
+        && action_controls_passed
+        && !rank_degradation_detected
+        && post
+            .linear_probe_accuracy
+            .is_some_and(|acc| acc >= cfg.min_linear_probe_accuracy);
+
+    Ok(JepaActionControlAudit {
+        trajectory_count,
+        true_action_mse,
+        shuffled_action_mse,
+        mismatched_successor_mse,
+        no_action_mse,
+        multistep_rollout_mse,
+        pre_proj_rank: pre.effective_rank,
+        post_proj_rank: post.effective_rank,
+        pre_proj_rank_cap: centered_rank_cap(pre.valid_token_count, pre.channel_dim),
+        post_proj_rank_cap: centered_rank_cap(post.valid_token_count, post.channel_dim),
+        holdout_transfer_probe_accuracy: post.linear_probe_accuracy,
+        action_controls_passed,
+        rank_degradation_detected,
+        generalization_claimed,
+    })
 }
 
 /// Deterministic leave-one-out linear nearest-centroid probe accuracy across valid samples.
@@ -633,5 +758,91 @@ mod tests {
         assert_eq!(reports[1].status, ReprHealthStatus::InformationLoss);
         assert!(reports[1].effective_rank.unwrap() > 2.5);
         assert!(reports[1].linear_probe_accuracy.unwrap() < 0.25);
+    }
+
+    #[test]
+    fn d16_two_sample_rank_cap_all_dead_channels_and_jepa_4_to_1_rank_drop() {
+        // 1. N=2, D=2 -> centered rank cap = min(2-1, 2) = 1.0 < threshold 1.5 -> InsufficientSamples!
+        let two_2d = vec![vec![1.0_f32, 0.0], vec![0.0, 1.0]];
+        let rep_2 = evaluate_paired_repr_health(
+            &[SiteCaptureInput {
+                site: ReprSiteKind::LayerOut,
+                layer_index: 0,
+                activations: &two_2d,
+                gradients: None,
+                probe_labels: None,
+                causal_intervention_delta: None,
+            }],
+            &[true, true],
+            ReprHealthConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(rep_2[0].status, ReprHealthStatus::InsufficientSamples);
+        assert!((rep_2[0].effective_rank.unwrap() - 1.0).abs() < 1e-9);
+
+        // 2. Uniformly scaled tiny orthogonal corners where ALL channel variances <= dead_channel_var_eps
+        //    MUST NOT be classified Healthy!
+        let eps_scale = 1e-7_f32;
+        let tiny_orth = vec![
+            vec![eps_scale, 0.0, 0.0, 0.0],
+            vec![0.0, eps_scale, 0.0, 0.0],
+            vec![0.0, 0.0, eps_scale, 0.0],
+            vec![0.0, 0.0, 0.0, eps_scale],
+            vec![-eps_scale, 0.0, 0.0, 0.0],
+        ];
+        let rep_dead = evaluate_paired_repr_health(
+            &[SiteCaptureInput {
+                site: ReprSiteKind::PreProjH,
+                layer_index: 0,
+                activations: &tiny_orth,
+                gradients: None,
+                probe_labels: None,
+                causal_intervention_delta: None,
+            }],
+            &[true; 5],
+            ReprHealthConfig::default(),
+        )
+        .unwrap();
+        assert!((rep_dead[0].dead_channel_ratio - 1.0).abs() < 1e-12);
+        assert_ne!(rep_dead[0].status, ReprHealthStatus::Healthy);
+
+        // 3. 8 trajectories with 4 orthogonal features in H (rank 4), projected to keep ONLY
+        //    dim 0 (action dim -> rank 1), with holdout transfer task depending on dropped dim 1!
+        let mut h_rows = Vec::new();
+        let mut z_rows = Vec::new();
+        let mut holdout_labels = Vec::new();
+        for idx in 0..8_usize {
+            let b0 = if (idx & 1) != 0 { 1.0_f32 } else { -1.0_f32 };
+            let b1 = if (idx & 2) != 0 { 1.0_f32 } else { -1.0_f32 };
+            let b2 = if (idx & 4) != 0 { 1.0_f32 } else { -1.0_f32 };
+            let b3 = if ((idx & 1) ^ ((idx >> 1) & 1) ^ ((idx >> 2) & 1)) != 0 {
+                1.0_f32
+            } else {
+                -1.0_f32
+            };
+            h_rows.push(vec![b0, b1, b2, b3]);
+            z_rows.push(vec![b0, 0.0, 0.0, 0.0]);
+            holdout_labels.push((idx >> 1) & 1); // depends strictly on dropped feature b1!
+        }
+        let audit = audit_jepa_projection_and_controls(
+            &h_rows,
+            &z_rows,
+            &[true; 8],
+            Some(&holdout_labels),
+            8,
+            0.01,
+            0.50,
+            0.60,
+            0.40,
+            0.05,
+            ReprHealthConfig::default(),
+        )
+        .unwrap();
+        assert!(audit.action_controls_passed);
+        assert!((audit.pre_proj_rank.unwrap() - 4.0).abs() < 1e-6);
+        assert!((audit.post_proj_rank.unwrap() - 1.0).abs() < 1e-6);
+        assert!(audit.rank_degradation_detected);
+        assert!(!audit.generalization_claimed);
+        assert!(audit.holdout_transfer_probe_accuracy.unwrap() <= 0.5);
     }
 }

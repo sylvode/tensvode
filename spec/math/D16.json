@@ -1,0 +1,20 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D16",
+  "op": "repr.centered_rank_and_jepa_controls",
+  "version": "v1",
+  "primary_source": "distillation/distillation-feature/src/repr_health.rs",
+  "symbols": [
+    "centered_rank_cap",
+    "exact_centered_covariance_spectrum",
+    "evaluate_paired_repr_health",
+    "JepaActionControlAudit",
+    "audit_jepa_projection_and_controls"
+  ],
+  "invariants": [
+    "centered_rank_ceiling_is_min_n_minus_1_and_d",
+    "n_eq_2_with_threshold_1p5_classified_insufficient_samples",
+    "all_dead_channels_never_classified_healthy",
+    "jepa_4_to_1_rank_drop_and_holdout_transfer_drop_recorded_separately_even_when_action_controls_pass"
+  ]
+}

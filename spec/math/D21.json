@@ -1,0 +1,21 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D21",
+  "op": "scheduler.replay_conservation_and_fairness",
+  "version": "v1",
+  "primary_source": "runtime/runtime-scheduler/src/lib.rs",
+  "symbols": [
+    "SchedulerTraceEvent",
+    "SingleTokenBudgetPolicy",
+    "ContinuousScheduler::event_log",
+    "ContinuousScheduler::peak_used_memory_bytes",
+    "ContinuousScheduler::rejected_pack_batches",
+    "ContinuousScheduler::build_mixed_continuous_step"
+  ],
+  "invariants": [
+    "zero_capacity_or_token_budget_overrun",
+    "pack_failure_commits_zero_scheduler_state_mutation",
+    "all_memory_leases_conserved_and_returned_to_zero_on_completion_or_cancel",
+    "budget_ge_2_anti_starvation_grants_waiting_prefill_at_least_1_token_on_step_5"
+  ]
+}

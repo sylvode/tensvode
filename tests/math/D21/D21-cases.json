@@ -1,0 +1,18 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D21",
+  "cases": [
+    {
+      "id": "budget_2_four_starved_steps_fifth_grants_prefill",
+      "budget": 2,
+      "starved_threshold": 4,
+      "expected_step5_prefill_tokens_ge": 1
+    },
+    {
+      "id": "small_instance_exact_min_makespan",
+      "jobs_tokens": [3, 2, 1],
+      "step_budget": 2,
+      "expected_opt_makespan": 3
+    }
+  ]
+}

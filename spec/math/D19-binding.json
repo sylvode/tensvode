@@ -1,0 +1,13 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D19",
+  "spec": "spec/math/D19.json",
+  "production_symbols": [
+    "distributed/distributed-cp/src/lib.rs::cp_row_partition_checked",
+    "distributed/distributed-cp/src/lib.rs::slice_rows_for_cp_checked",
+    "distributed/distributed-cp/src/lib.rs::ring_attention_causal_forward",
+    "distributed/distributed-cp/src/lib.rs::reduce_cp_valid_denominator"
+  ],
+  "oracle": "tests/math/D19/verify_d19.py",
+  "cases": "tests/math/D19/D19-cases.json"
+}

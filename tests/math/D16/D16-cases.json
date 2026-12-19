@@ -1,0 +1,20 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D16",
+  "cases": [
+    {
+      "id": "two_2d_samples_rank_1_vs_threshold_1p5",
+      "rows": [[1.0, 0.0], [0.0, 1.0]],
+      "expected_rank": 1.0,
+      "expected_rank_cap": 1,
+      "expected_status": "InsufficientSamples"
+    },
+    {
+      "id": "four_feature_projection_to_single_action_dim",
+      "expected_pre_rank": 4.0,
+      "expected_post_rank": 1.0,
+      "action_controls_pass": true,
+      "generalization_claimed": false
+    }
+  ]
+}

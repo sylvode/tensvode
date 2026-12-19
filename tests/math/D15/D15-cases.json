@@ -1,0 +1,25 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D15",
+  "cases": [
+    {
+      "id": "step1_zero_moments_no_wd_closed_form",
+      "w": [1.0, -2.0],
+      "g": [0.5, -0.25],
+      "lr": 0.1,
+      "beta1": 0.9,
+      "beta2": 0.95,
+      "eps": 1e-8,
+      "expected_w": [0.9, -1.9]
+    },
+    {
+      "id": "last_param_1e20_grad_overflows_fp32_v_and_aborts_atomically",
+      "p0_w": [1.0],
+      "p0_g": [0.25],
+      "p1_w": [3.0],
+      "p1_g": [1e20],
+      "expect_error": true,
+      "p0_must_remain": [1.0]
+    }
+  ]
+}

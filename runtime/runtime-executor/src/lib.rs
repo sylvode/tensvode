@@ -1296,4 +1296,111 @@ mod tests {
         );
         assert!(matches!(err, Err(CoreError::Unsupported(_))));
     }
+
+    #[test]
+    fn x02_unified_decode_trace_commit_rollback_and_first_divergence() {
+        let ref_trace = vec![
+            DecodeUnifiedTraceRecord {
+                request_id: 7,
+                branch: DecodeBranchKind::Normal,
+                event: DecodeTraceEventKind::Commit,
+                layer: 0,
+                pos: 0,
+                slot: 0,
+                committed_len: 1,
+                kv_generation: 1,
+                weight_generation: 1,
+                token_id: 42,
+                top1_logit: 8.5,
+            },
+            DecodeUnifiedTraceRecord {
+                request_id: 7,
+                branch: DecodeBranchKind::Normal,
+                event: DecodeTraceEventKind::Eos,
+                layer: 17,
+                pos: 1,
+                slot: 0,
+                committed_len: 2,
+                kv_generation: 1,
+                weight_generation: 1,
+                token_id: 2,
+                top1_logit: 9.0,
+            },
+        ];
+        let mut cand_trace = ref_trace.clone();
+        cand_trace[1].branch = DecodeBranchKind::Inkling2;
+        cand_trace[1].slot = 2;
+        cand_trace[1].token_id = 99;
+        assert_eq!(
+            first_trace_divergence(&ref_trace, &cand_trace, 1e-4),
+            Some((17, 1, 2))
+        );
+        assert_eq!(first_trace_divergence(&ref_trace, &ref_trace, 1e-4), None);
+    }
+}
+
+/// Supported decode execution branches unified under X02 trace capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeBranchKind {
+    Normal,
+    MtpSpeculative,
+    Ds41,
+    Inkling2,
+}
+
+/// Lifecycle transition recorded inside the unified X02 decode trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeTraceEventKind {
+    Commit,
+    RejectRollback,
+    Eos,
+    Cancel,
+    WeightHotswap,
+    Retry,
+}
+
+/// Single row of `decode-trace.jsonl` pinpointing state & commit boundaries to `(layer, pos, slot)` (X02).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodeUnifiedTraceRecord {
+    pub request_id: u64,
+    pub branch: DecodeBranchKind,
+    pub event: DecodeTraceEventKind,
+    pub layer: usize,
+    pub pos: usize,
+    pub slot: usize,
+    pub committed_len: usize,
+    pub kv_generation: u64,
+    pub weight_generation: u64,
+    pub token_id: u32,
+    pub top1_logit: f32,
+}
+
+/// Returns the first `(layer, pos, slot)` where `cand_trace` diverges from `ref_trace` in token,
+/// committed boundary, KV/weight generation, or logit budget (X02).
+#[must_use]
+pub fn first_trace_divergence(
+    ref_trace: &[DecodeUnifiedTraceRecord],
+    cand_trace: &[DecodeUnifiedTraceRecord],
+    logit_tol: f32,
+) -> Option<(usize, usize, usize)> {
+    let common = ref_trace.len().min(cand_trace.len());
+    for i in 0..common {
+        let a = &ref_trace[i];
+        let b = &cand_trace[i];
+        if a.token_id != b.token_id
+            || a.committed_len != b.committed_len
+            || a.kv_generation != b.kv_generation
+            || a.weight_generation != b.weight_generation
+            || !a.top1_logit.is_finite()
+            || !b.top1_logit.is_finite()
+            || (a.top1_logit - b.top1_logit).abs() > logit_tol
+        {
+            return Some((b.layer, b.pos, b.slot));
+        }
+    }
+    if ref_trace.len() != cand_trace.len() {
+        let extra = cand_trace.get(common).or_else(|| ref_trace.get(common))?;
+        return Some((extra.layer, extra.pos, extra.slot));
+    }
+    None
 }

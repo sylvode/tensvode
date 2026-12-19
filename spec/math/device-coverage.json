@@ -1,0 +1,16 @@
+{
+  "schema": "tv.math.device_coverage.v1",
+  "task": "X04",
+  "primary_source": "backend/backend-core/src/lib.rs",
+  "hard_dep_policy": {
+    "lean_runtime_dep": false,
+    "gpu_sdk_hard_dep_on_cpu_build": false
+  },
+  "targets": [
+    {"target": "Cpu", "compile_feature": "cpu", "cpu_fallback_logged": true, "zero_contrib_collective_sync": true, "empty_cp_slice_sync": true},
+    {"target": "Cuda", "compile_feature": "cuda", "cpu_fallback_logged": true, "zero_contrib_collective_sync": true, "empty_cp_slice_sync": true},
+    {"target": "Metal", "compile_feature": "metal", "cpu_fallback_logged": true, "zero_contrib_collective_sync": true, "empty_cp_slice_sync": true},
+    {"target": "MobileIos", "compile_feature": "ios-ffi", "cpu_fallback_logged": true, "zero_contrib_collective_sync": true, "empty_cp_slice_sync": true},
+    {"target": "MobileAndroid", "compile_feature": "android-jni", "cpu_fallback_logged": true, "zero_contrib_collective_sync": true, "empty_cp_slice_sync": true}
+  ]
+}

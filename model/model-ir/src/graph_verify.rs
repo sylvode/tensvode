@@ -861,3 +861,255 @@ pub fn validate_topological_order(spec: &GraphSpec, topo_order: &[String]) -> Co
     }
     Ok(())
 }
+
+/// Classification of a graph splice transformation (D17A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpliceTransformMode {
+    StrictHomologousReinsertion,
+    ExplicitAdapterBridge,
+    ApproximateReplacement,
+}
+
+/// Transform-keyed splice execution manifest binding source/target graphs, port orientation,
+/// quantization scale digests, KV state generation, and allowed mutated nodes (D17A/D17B).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpliceExecutionManifest {
+    pub transform_id: String,
+    pub source_graph_digest: String,
+    pub target_graph_digest: String,
+    pub mode: SpliceTransformMode,
+    pub applied_transform_ids: BTreeSet<String>,
+    pub allowed_mutated_nodes: BTreeSet<String>,
+    pub observed_mutated_nodes: BTreeSet<String>,
+    pub expected_port_orientations: BTreeMap<String, String>,
+    pub observed_port_orientations: BTreeMap<String, String>,
+    pub expected_quant_scale_digests: BTreeMap<String, String>,
+    pub observed_quant_scale_digests: BTreeMap<String, String>,
+    pub required_kv_generation: u64,
+    pub observed_kv_generation: u64,
+    pub rollback_source_digest: String,
+    pub approx_error_budget: Option<f64>,
+}
+
+/// Verified splice execution summary exporting affected subgraph and rollback provenance (D17B).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpliceExecutionReport {
+    pub transform_id: String,
+    pub mode: SpliceTransformMode,
+    pub affected_nodes: Vec<String>,
+    pub kv_generation_verified: u64,
+    pub rollback_source_digest: String,
+    pub first_diff_node: Option<String>,
+}
+
+/// Validates a [`SpliceExecutionManifest`] fail-closed before executor load/handoff (D17A/D17B).
+///
+/// Rejects:
+/// - duplicate/stacked application of an already-applied `transform_id`;
+/// - port orientation / transpose mismatches;
+/// - quantization scale digest mismatches;
+/// - stale or mismatched KV generation (`observed_kv_generation != required_kv_generation`);
+/// - unexpected side-branch node mutations outside `allowed_mutated_nodes`;
+/// - `ApproximateReplacement` without an explicit finite positive `approx_error_budget`.
+pub fn verify_splice_execution_manifest(
+    manifest: &SpliceExecutionManifest,
+) -> CoreResult<SpliceExecutionReport> {
+    if manifest.transform_id.trim().is_empty()
+        || manifest.source_graph_digest.trim().is_empty()
+        || manifest.target_graph_digest.trim().is_empty()
+        || manifest.rollback_source_digest.trim().is_empty()
+    {
+        return Err(CoreError::compose(ComposeDiagnostic::new(
+            ComposeErrorCode::PortSemantics,
+            &manifest.target_graph_digest,
+            None,
+            Some("splice_manifest".to_string()),
+            "non-empty transform_id, graph digests, and rollback_source_digest",
+            "missing manifest identity field",
+            "populate all splice manifest identity and rollback provenance fields",
+        )));
+    }
+    if manifest
+        .applied_transform_ids
+        .contains(&manifest.transform_id)
+    {
+        return Err(CoreError::compose(ComposeDiagnostic::new(
+            ComposeErrorCode::WeightAlias,
+            &manifest.target_graph_digest,
+            Some(manifest.transform_id.clone()),
+            Some("applied_transform_ids".to_string()),
+            "transform_id applied at most once",
+            format!("duplicate application of `{}`", manifest.transform_id),
+            "reject repeated splice transforms so incremental edits never stack",
+        )));
+    }
+    if manifest.observed_kv_generation != manifest.required_kv_generation {
+        return Err(CoreError::compose(ComposeDiagnostic::new(
+            ComposeErrorCode::StateIncompatible,
+            &manifest.target_graph_digest,
+            Some(manifest.transform_id.clone()),
+            Some("kv_generation".to_string()),
+            manifest.required_kv_generation.to_string(),
+            manifest.observed_kv_generation.to_string(),
+            "invalidate or cold-replay stale KV state generation before splice handoff",
+        )));
+    }
+    for (port, exp_orient) in &manifest.expected_port_orientations {
+        let obs = manifest
+            .observed_port_orientations
+            .get(port)
+            .map(String::as_str)
+            .unwrap_or("<missing>");
+        if obs != exp_orient.as_str() {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::PortSemantics,
+                &manifest.target_graph_digest,
+                Some(manifest.transform_id.clone()),
+                Some(port.clone()),
+                exp_orient,
+                obs,
+                "align transposed/row-major port orientation before splice execution",
+            )));
+        }
+    }
+    for (port, exp_scale) in &manifest.expected_quant_scale_digests {
+        let obs = manifest
+            .observed_quant_scale_digests
+            .get(port)
+            .map(String::as_str)
+            .unwrap_or("<missing>");
+        if obs != exp_scale.as_str() {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::WeightDigest,
+                &manifest.target_graph_digest,
+                Some(manifest.transform_id.clone()),
+                Some(port.clone()),
+                exp_scale,
+                obs,
+                "match quantization scale digest across spliced boundary",
+            )));
+        }
+    }
+    for node_id in &manifest.observed_mutated_nodes {
+        if !manifest.allowed_mutated_nodes.contains(node_id) {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::PortSemantics,
+                &manifest.target_graph_digest,
+                Some(node_id.clone()),
+                Some("allowed_mutated_nodes".to_string()),
+                "mutation strictly inside allowed_mutated_nodes",
+                format!("unexpected side-branch mutation on `{node_id}`"),
+                "reject splice that perturbs undeclared side-branch nodes",
+            )));
+        }
+    }
+    if manifest.mode == SpliceTransformMode::ApproximateReplacement {
+        let valid_budget = manifest
+            .approx_error_budget
+            .is_some_and(|b| b.is_finite() && b > 0.0);
+        if !valid_budget {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::PortSemantics,
+                &manifest.target_graph_digest,
+                Some(manifest.transform_id.clone()),
+                Some("approx_error_budget".to_string()),
+                "explicit finite positive approx_error_budget",
+                format!("{:?}", manifest.approx_error_budget),
+                "declare an explicit error budget and task evidence for approximate replacement",
+            )));
+        }
+    }
+
+    let affected_nodes: Vec<String> = manifest.observed_mutated_nodes.iter().cloned().collect();
+    let first_diff_node = affected_nodes.first().cloned();
+    Ok(SpliceExecutionReport {
+        transform_id: manifest.transform_id.clone(),
+        mode: manifest.mode,
+        affected_nodes,
+        kv_generation_verified: manifest.observed_kv_generation,
+        rollback_source_digest: manifest.rollback_source_digest.clone(),
+        first_diff_node,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod d17_tests {
+    use super::*;
+
+    fn base_manifest() -> SpliceExecutionManifest {
+        let mut allowed = BTreeSet::new();
+        allowed.insert("layer_6.mlp".to_string());
+        let mut observed = BTreeSet::new();
+        observed.insert("layer_6.mlp".to_string());
+        let mut exp_orient = BTreeMap::new();
+        exp_orient.insert("w_down".to_string(), "row_major_out_in".to_string());
+        let mut exp_scale = BTreeMap::new();
+        exp_scale.insert("w_down".to_string(), "sha256:scale-v1".to_string());
+        SpliceExecutionManifest {
+            transform_id: "splice.reinsert.layer6.v1".to_string(),
+            source_graph_digest: "sha256:src-graph".to_string(),
+            target_graph_digest: "sha256:dst-graph".to_string(),
+            mode: SpliceTransformMode::StrictHomologousReinsertion,
+            applied_transform_ids: BTreeSet::new(),
+            allowed_mutated_nodes: allowed,
+            observed_mutated_nodes: observed,
+            expected_port_orientations: exp_orient.clone(),
+            observed_port_orientations: exp_orient,
+            expected_quant_scale_digests: exp_scale.clone(),
+            observed_quant_scale_digests: exp_scale,
+            required_kv_generation: 4,
+            observed_kv_generation: 4,
+            rollback_source_digest: "sha256:src-graph".to_string(),
+            approx_error_budget: None,
+        }
+    }
+
+    #[test]
+    fn d17_splice_manifest_rejects_transpose_scale_duplicate_sidebranch_and_stale_kv_gen() {
+        let ok = verify_splice_execution_manifest(&base_manifest()).unwrap();
+        assert_eq!(ok.kv_generation_verified, 4);
+        assert_eq!(ok.first_diff_node.as_deref(), Some("layer_6.mlp"));
+
+        // 1. Transpose / port orientation mismatch rejected
+        let mut m_orient = base_manifest();
+        m_orient
+            .observed_port_orientations
+            .insert("w_down".to_string(), "col_major_transposed".to_string());
+        assert!(verify_splice_execution_manifest(&m_orient).is_err());
+
+        // 2. Quant scale mismatch rejected
+        let mut m_scale = base_manifest();
+        m_scale
+            .observed_quant_scale_digests
+            .insert("w_down".to_string(), "sha256:scale-wrong".to_string());
+        assert!(verify_splice_execution_manifest(&m_scale).is_err());
+
+        // 3. Duplicate / repeated transform application rejected
+        let mut m_dup = base_manifest();
+        m_dup
+            .applied_transform_ids
+            .insert("splice.reinsert.layer6.v1".to_string());
+        assert!(verify_splice_execution_manifest(&m_dup).is_err());
+
+        // 4. Unexpected side-branch mutation rejected
+        let mut m_side = base_manifest();
+        m_side
+            .observed_mutated_nodes
+            .insert("layer_6.attn_side_branch".to_string());
+        assert!(verify_splice_execution_manifest(&m_side).is_err());
+
+        // 5. Stale KV generation rejected
+        let mut m_kv = base_manifest();
+        m_kv.observed_kv_generation = 3;
+        assert!(verify_splice_execution_manifest(&m_kv).is_err());
+
+        // 6. Approximate replacement without error budget rejected
+        let mut m_approx = base_manifest();
+        m_approx.mode = SpliceTransformMode::ApproximateReplacement;
+        m_approx.approx_error_budget = None;
+        assert!(verify_splice_execution_manifest(&m_approx).is_err());
+        m_approx.approx_error_budget = Some(1e-3);
+        assert!(verify_splice_execution_manifest(&m_approx).is_ok());
+    }
+}

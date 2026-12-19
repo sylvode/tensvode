@@ -1,0 +1,35 @@
+{
+  "schema": "tv.math.candidate_inputs.v1",
+  "task": "X06",
+  "primary_source": "cli/cli-bench/src/math_cli.rs",
+  "context_baseline_tokens": 1048576,
+  "pre_freeze_dev_items_required": 86,
+  "verify_nodes_locked_before_f01": true,
+  "nodes": [
+    {"id": "V01", "upstream": ["F01"], "scope": "source_tree_lock_ci_feature_audit", "repro_cmd": "tv bench math verify --freeze manifest/freeze.json --node V01 --out runs/<id>/V01"},
+    {"id": "V02", "upstream": ["V01"], "scope": "independent_math_oracles_and_lean_proof_catalog", "repro_cmd": "tv bench math verify --freeze manifest/freeze.json --node V02 --out runs/<id>/V02"},
+    {"id": "V03", "upstream": ["V02"], "scope": "cpu_unit_integration_and_quant68_positive_negative", "repro_cmd": "tv bench math verify --freeze manifest/freeze.json --node V03 --out runs/<id>/V03"},
+    {"id": "V04", "upstream": ["V03"], "scope": "cpu_executor_normal_mtp_ds41_inkling2_trace", "repro_cmd": "tv bench math verify --freeze manifest/freeze.json --node V04 --out runs/<id>/V04"},
+    {"id": "V05", "upstream": ["V03"], "scope": "training_baseline_autodiff_adamw_jepa_splice_holdout", "repro_cmd": "tv bench math verify --freeze manifest/freeze.json --node V05 --out runs/<id>/V05"},
+    {"id": "V06", "upstream": ["V04", "V05"], "scope": "cuda_target_sm_parity_and_device_clocks", "repro_cmd": "tv bench math verify --freeze manifest/freeze.json --node V06 --out runs/<id>/V06"},
+    {"id": "V07", "upstream": ["V04", "V05"], "scope": "metal_silicon_parity_and_memory_pressure", "repro_cmd": "tv bench math verify --freeze manifest/freeze.json --node V07 --out runs/<id>/V07"},
+    {"id": "V08", "upstream": ["V07"], "scope": "mobile_ios_android_streaming_and_reload", "repro_cmd": "tv bench math verify --freeze manifest/freeze.json --node V08 --out runs/<id>/V08"},
+    {"id": "V09", "upstream": ["V06"], "scope": "multi_gpu_cp_ring_and_orthogonal_grad_reduce", "repro_cmd": "tv bench math verify --freeze manifest/freeze.json --node V09 --out runs/<id>/V09"},
+    {"id": "V10", "upstream": ["V04", "V05"], "scope": "long_context_1m_and_fusion_lineage_reload", "repro_cmd": "tv bench math verify --freeze manifest/freeze.json --node V10 --out runs/<id>/V10"},
+    {"id": "V11", "upstream": ["V10"], "scope": "prx_tune_isolated_verifier_and_blind_holdout", "repro_cmd": "tv bench math verify --freeze manifest/freeze.json --node V11 --out runs/<id>/V11"},
+    {"id": "V12", "upstream": ["V01", "V02", "V03", "V04", "V05", "V06", "V07", "V08", "V09", "V10", "V11"], "scope": "final_readonly_signoff_aggregation", "repro_cmd": "tv bench math report --freeze manifest/freeze.json --runs runs/<id> --json"}
+  ],
+  "retry_policy": {
+    "append_only_attempt_dir": true,
+    "preserve_failed_inputs_and_last_committed_event": true,
+    "never_overwrite_previous_attempt": true
+  },
+  "legacy_receipt_migration": {
+    "missing_generation_or_group_evidence": "descriptive_only_never_pass",
+    "unregistered_skip_policy": "fail_closed_rejected"
+  },
+  "downgrade_switches": {
+    "auto_activate_default": false,
+    "allow_placeholder_pass": false
+  }
+}

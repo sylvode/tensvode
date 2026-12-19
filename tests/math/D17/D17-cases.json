@@ -1,0 +1,12 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D17",
+  "cases": [
+    {"id": "homologous_reinsertion_valid", "expect_ok": true},
+    {"id": "transpose_orientation_mismatch", "expect_ok": false},
+    {"id": "quant_scale_mismatch", "expect_ok": false},
+    {"id": "duplicate_transform_stack", "expect_ok": false},
+    {"id": "unexpected_side_branch_mutation", "expect_ok": false},
+    {"id": "stale_kv_generation", "expect_ok": false}
+  ]
+}

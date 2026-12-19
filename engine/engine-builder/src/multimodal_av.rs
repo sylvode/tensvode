@@ -204,6 +204,17 @@ pub fn compute_log_mel(
     if cfg.n_fft == 0 || cfg.hop_length == 0 || cfg.n_mels == 0 || cfg.sample_rate == 0 {
         return Err(CoreError::Config("invalid AudioMelConfig parameters"));
     }
+    let nyquist = (cfg.sample_rate as f32) * 0.5;
+    if !cfg.f_min.is_finite()
+        || !cfg.f_max.is_finite()
+        || cfg.f_min < 0.0
+        || cfg.f_max <= cfg.f_min
+        || cfg.f_max > nyquist
+    {
+        return Err(CoreError::Config(
+            "invalid AudioMelConfig frequency band: require 0 <= f_min < f_max <= sample_rate/2",
+        ));
+    }
     let resampled = audio.resample_linear(cfg.sample_rate);
     let samples = &resampled.samples_mono;
     if samples.is_empty() {

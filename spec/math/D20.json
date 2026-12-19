@@ -1,0 +1,21 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D20",
+  "op": "optimizer.orthogonal_global_grad_norm_clip",
+  "version": "v1",
+  "primary_source": "optimizer/optimizer-clip/src/lib.rs",
+  "symbols": [
+    "OrthogonalAxisReducer",
+    "SingleRankAxisReducer",
+    "GradClipStepRecord",
+    "compute_orthogonal_global_grad_norm",
+    "clip_grad_norm_orthogonal",
+    "clip_grad_norm_orthogonal_recorded"
+  ],
+  "invariants": [
+    "zero_local_bucket_still_consumes_all_reduce_return_value",
+    "shard_0_and_4_plus_replicated_2_yields_sqrt_20_on_both_ranks",
+    "threshold_3_clips_replicated_2_to_1p3416408_identically_on_both_ranks",
+    "non_finite_flag_synchronized_across_all_ranks_in_fixed_collective_order"
+  ]
+}

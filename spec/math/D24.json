@@ -1,0 +1,25 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D24",
+  "op": "multimodal.vision_bilinear_and_audio_log_mel",
+  "version": "v1",
+  "primary_source": "engine/engine-builder/src/vision_image.rs",
+  "secondary_source": "engine/engine-builder/src/multimodal_av.rs",
+  "streaming_source": "engine/engine-builder/src/multimodal_av_stream.rs",
+  "symbols": [
+    "DecodedRgbImage::resize_bilinear",
+    "DecodedRgbImage::resize_bilinear_checked",
+    "DecodedRgbImage::to_normalized_chw_checked",
+    "compute_log_mel",
+    "fft_radix2_in_place",
+    "StreamingAudioMelFrontend"
+  ],
+  "invariants": [
+    "half_pixel_center_bilinear_constant_image_zero_drift",
+    "checked_resize_and_chw_reject_zero_overflow_and_non_positive_std",
+    "400_sample_periodic_hann_window_zero_padded_to_512_radix2_fft",
+    "real_signal_spectrum_conjugate_symmetry_within_budget",
+    "streaming_finalize_matches_offline_log_mel_max_abs_diff_lt_1e_5",
+    "invalid_frequency_band_and_empty_pcm_rejected_fail_closed"
+  ]
+}
