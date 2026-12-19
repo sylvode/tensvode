@@ -52,27 +52,6 @@ jobs:
       - name: Check formatting
         run: cargo +1.100.1 fmt --all -- --check
 
-  linux-msrv:
-    name: Linux MSRV Check (1.100.1)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install MSRV Rust toolchain (1.100.1)
-        uses: dtolnay/rust-toolchain@1.100.1
-
-      - name: Cache Cargo artifacts
-        id: cache
-        uses: Swatinem/rust-cache@v2
-
-      - name: MSRV 1.100.1 workspace check (--no-default-features)
-        run: cargo +1.100.1 check --workspace --locked --no-default-features
-
-      - name: MSRV 1.100.1 workspace check (default features)
-        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
-        run: cargo +1.100.1 check --workspace --locked
-
   linux-clippy:
     name: Linux Clippy Gate (1.100.1)
     runs-on: ubuntu-latest
