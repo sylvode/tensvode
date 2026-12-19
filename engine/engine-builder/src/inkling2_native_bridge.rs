@@ -539,20 +539,26 @@ impl Inkling2WorkingWeights {
             });
         }
 
-        let embed_tokens = match read_tensor("model.llm.tok_embeddings.weight")? {
+        let embed_tokens = match read_tensor("model.llm.embed.weight")? {
             Some(v) => v,
-            None => read_tensor("model.llm.embed_tokens.weight")?.ok_or(
-                CoreError::ArtifactCorrupted(
-                    "missing Inkling-2 tok_embeddings / embed_tokens weight",
-                ),
-            )?,
+            None => match read_tensor("model.llm.tok_embeddings.weight")? {
+                Some(v) => v,
+                None => read_tensor("model.llm.embed_tokens.weight")?.ok_or(
+                    CoreError::ArtifactCorrupted(
+                        "missing Inkling-2 embed / tok_embeddings / embed_tokens weight",
+                    ),
+                )?,
+            },
         };
         let final_norm = read_tensor("model.llm.norm.weight")?.ok_or(
             CoreError::ArtifactCorrupted("missing Inkling-2 model.llm.norm.weight"),
         )?;
-        let lm_head = match read_tensor("model.llm.lm_head.weight")? {
+        let lm_head = match read_tensor("model.llm.unembed.weight")? {
             Some(v) => v,
-            None => read_tensor("lm_head.weight")?.unwrap_or_else(|| embed_tokens.clone()),
+            None => match read_tensor("model.llm.lm_head.weight")? {
+                Some(v) => v,
+                None => read_tensor("lm_head.weight")?.unwrap_or_else(|| embed_tokens.clone()),
+            },
         };
 
         Ok(Self {
@@ -1227,6 +1233,37 @@ pub fn decode_modelopt_nvfp4_to_f32(
     Ok(out)
 }
 
+/// Decodes an official `Inkling-2` MXFP8 (`F8_E4M3` data + `U8` UE8M0 32-element block scales)
+/// tensor into FP32 (used by layers `20..23` in `thinkingmachines/Inkling-2-Mini`).
+pub fn decode_mxfp8_ue8m0_to_f32(
+    fp8_bytes: &[u8],
+    ue8m0_scales: &[u8],
+    expected_elements: usize,
+) -> CoreResult<Vec<f32>> {
+    if fp8_bytes.len() < expected_elements {
+        return Err(CoreError::ArtifactCorrupted(
+            "MXFP8 FP8_E4M3 tensor shorter than expected element count",
+        ));
+    }
+    let expected_blocks = expected_elements.div_ceil(32);
+    if ue8m0_scales.len() < expected_blocks {
+        return Err(CoreError::ArtifactCorrupted(
+            "MXFP8 UE8M0 scale tensor shorter than expected 32-element block count",
+        ));
+    }
+    let mut out = Vec::with_capacity(expected_elements);
+    for idx in 0..expected_elements {
+        let e = ue8m0_scales[idx / 32];
+        let scale = if e == 0 {
+            0.0_f32
+        } else {
+            f32::from_bits(u32::from(e) << 23)
+        };
+        out.push(fp8_e4m3_to_f32(fp8_bytes[idx]) * scale);
+    }
+    Ok(out)
+}
+
 fn find_raw_tensor<'a>(
     raw_shards: &'a [Vec<u8>],
     parsed_shards: &'a [ParsedSafeTensors],
@@ -1241,6 +1278,158 @@ fn find_raw_tensor<'a>(
         }
     }
     None
+}
+
+fn decode_stacked_hf_experts_tensor(
+    raw_shards: &[Vec<u8>],
+    parsed_shards: &[ParsedSafeTensors],
+    weight_name: &str,
+    n_experts: usize,
+    each_elements: usize,
+) -> CoreResult<Option<Vec<Vec<f32>>>> {
+    let Some((sf, raw, raw_bytes)) = find_raw_tensor(raw_shards, parsed_shards, weight_name) else {
+        return Ok(None);
+    };
+    let entry = sf
+        .entries
+        .get(weight_name)
+        .ok_or(CoreError::ArtifactCorrupted("missing tensor entry"))?;
+    let total_elements = n_experts * each_elements;
+    let scale_name = weight_name.replace(".weight", ".weight_scale");
+    let alt_scale_name = format!("{weight_name}_scale");
+
+    if let Some((_, _, scale_bytes)) = find_raw_tensor(raw_shards, parsed_shards, &scale_name)
+        .or_else(|| find_raw_tensor(raw_shards, parsed_shards, &alt_scale_name))
+    {
+        // Case A: MXFP8 (F8_E4M3 data + U8 UE8M0 block-32 scales, layers 20..23 of Inkling-2-Mini).
+        if raw_bytes.len() == total_elements && format!("{:?}", entry.dtype) == "FP8E4M3" {
+            let block_each = each_elements.div_ceil(32);
+            if scale_bytes.len() < n_experts * block_each {
+                return Err(CoreError::ArtifactCorrupted(
+                    "HF Inkling-2 stacked MXFP8 expert scale shorter than expected",
+                ));
+            }
+            let mut results: Vec<CoreResult<Vec<f32>>> = (0..n_experts)
+                .map(|_| Err(CoreError::ArtifactCorrupted("uninitialized")))
+                .collect();
+            std::thread::scope(|s| {
+                let n_threads = std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(4)
+                    .min(n_experts.max(1));
+                let chunk_exp = n_experts.div_ceil(n_threads);
+                for (t_idx, slot_chunk) in results.chunks_mut(chunk_exp).enumerate() {
+                    let start_e = t_idx * chunk_exp;
+                    s.spawn(move || {
+                        for (off, slot) in slot_chunk.iter_mut().enumerate() {
+                            let e = start_e + off;
+                            let rb = &raw_bytes[e * each_elements..(e + 1) * each_elements];
+                            let sb = &scale_bytes[e * block_each..(e + 1) * block_each];
+                            *slot = decode_mxfp8_ue8m0_to_f32(rb, sb, each_elements);
+                        }
+                    });
+                }
+            });
+            let mut out = Vec::with_capacity(n_experts);
+            for r in results {
+                out.push(r?);
+            }
+            return Ok(Some(out));
+        }
+
+        // Case B: NVFP4 (U8 2xFP4 + F8_E4M3 block-16 scales + per-expert amax/outer_scale_denominator or scalar weight_scale_2).
+        let amax_name = format!("{weight_name}_amax");
+        let denom_name = format!("{weight_name}_outer_scale_denominator");
+        let scale2_name = weight_name.replace(".weight", ".weight_scale_2");
+        let alt_scale2_name = format!("{weight_name}_scale_2");
+
+        let per_expert_scale2: Vec<f32> = if let (Some((a_sf, a_raw, _)), Some((d_sf, d_raw, _))) = (
+            find_raw_tensor(raw_shards, parsed_shards, &amax_name),
+            find_raw_tensor(raw_shards, parsed_shards, &denom_name),
+        ) {
+            let amax_vals = a_sf.tensor_as_f32_checked(a_raw, &amax_name)?;
+            let denom = d_sf
+                .tensor_as_f32_checked(d_raw, &denom_name)?
+                .first()
+                .copied()
+                .unwrap_or(1.0);
+            if !denom.is_finite() || denom <= 0.0 {
+                return Err(CoreError::NumericalFault(
+                    "Inkling-2 NVFP4 outer_scale_denominator must be finite and > 0",
+                ));
+            }
+            if amax_vals.len() >= n_experts {
+                amax_vals[..n_experts].iter().map(|&a| a / denom).collect()
+            } else {
+                let s = amax_vals.first().copied().unwrap_or(denom) / denom;
+                vec![s; n_experts]
+            }
+        } else if let Some((s2_sf, s2_raw, _)) =
+            find_raw_tensor(raw_shards, parsed_shards, &scale2_name)
+                .or_else(|| find_raw_tensor(raw_shards, parsed_shards, &alt_scale2_name))
+        {
+            let k = if s2_sf.entries.contains_key(&scale2_name) {
+                scale2_name.as_str()
+            } else {
+                alt_scale2_name.as_str()
+            };
+            let s = s2_sf
+                .tensor_as_f32_checked(s2_raw, k)?
+                .first()
+                .copied()
+                .unwrap_or(1.0);
+            vec![s; n_experts]
+        } else {
+            vec![1.0_f32; n_experts]
+        };
+
+        let packed_each = each_elements.div_ceil(2);
+        let block_each = each_elements.div_ceil(16);
+        if raw_bytes.len() < n_experts * packed_each || scale_bytes.len() < n_experts * block_each {
+            return Err(CoreError::ArtifactCorrupted(
+                "HF Inkling-2 stacked NVFP4 expert weight/scale shorter than expected",
+            ));
+        }
+        let mut results: Vec<CoreResult<Vec<f32>>> = (0..n_experts)
+            .map(|_| Err(CoreError::ArtifactCorrupted("uninitialized")))
+            .collect();
+        std::thread::scope(|s| {
+            let n_threads = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(4)
+                .min(n_experts.max(1));
+            let chunk_exp = n_experts.div_ceil(n_threads);
+            let scale2_ref = &per_expert_scale2;
+            for (t_idx, slot_chunk) in results.chunks_mut(chunk_exp).enumerate() {
+                let start_e = t_idx * chunk_exp;
+                s.spawn(move || {
+                    for (off, slot) in slot_chunk.iter_mut().enumerate() {
+                        let e = start_e + off;
+                        let rb = &raw_bytes[e * packed_each..(e + 1) * packed_each];
+                        let sb = &scale_bytes[e * block_each..(e + 1) * block_each];
+                        *slot = decode_modelopt_nvfp4_to_f32(rb, sb, scale2_ref[e], each_elements);
+                    }
+                });
+            }
+        });
+        let mut out = Vec::with_capacity(n_experts);
+        for r in results {
+            out.push(r?);
+        }
+        return Ok(Some(out));
+    }
+
+    let flat = sf.tensor_as_f32_checked(raw, weight_name)?;
+    if flat.len() < total_elements {
+        return Err(CoreError::ArtifactCorrupted(
+            "HF Inkling-2 stacked expert tensor shorter than expected topology dimensions",
+        ));
+    }
+    let mut out = Vec::with_capacity(n_experts);
+    for e in 0..n_experts {
+        out.push(flat[e * each_elements..(e + 1) * each_elements].to_vec());
+    }
+    Ok(Some(out))
 }
 
 fn decode_hf_tensor_bf16_or_nvfp4(
@@ -1305,30 +1494,24 @@ fn decode_hf_experts_layer(
 ) -> CoreResult<DecodedExpertPair> {
     let w13_each = 2 * intermediate_size * hidden_size;
     let w2_each = hidden_size * intermediate_size;
-    let w13_total = n_experts * w13_each;
-    let w2_total = n_experts * w2_each;
 
-    // 1. Stacked expert tensor layout (BF16 or ModelOpt NVFP4).
-    if let (Some(w13_flat), Some(w2_flat)) = (
-        decode_hf_tensor_bf16_or_nvfp4(
+    // 1. Stacked expert tensor layout (BF16, ModelOpt/Inkling-2 NVFP4 with amax_denominator, or MXFP8 UE8M0).
+    if let (Some(w13), Some(w2)) = (
+        decode_stacked_hf_experts_tensor(
             raw_shards,
             parsed_shards,
             &format!("{layer_prefix}.mlp.experts.w13_weight"),
-            w13_total,
+            n_experts,
+            w13_each,
         )?,
-        decode_hf_tensor_bf16_or_nvfp4(
+        decode_stacked_hf_experts_tensor(
             raw_shards,
             parsed_shards,
             &format!("{layer_prefix}.mlp.experts.w2_weight"),
-            w2_total,
+            n_experts,
+            w2_each,
         )?,
     ) {
-        let mut w13 = Vec::with_capacity(n_experts);
-        let mut w2 = Vec::with_capacity(n_experts);
-        for e in 0..n_experts {
-            w13.push(w13_flat[e * w13_each..(e + 1) * w13_each].to_vec());
-            w2.push(w2_flat[e * w2_each..(e + 1) * w2_each].to_vec());
-        }
         return Ok((w13, w2));
     }
 

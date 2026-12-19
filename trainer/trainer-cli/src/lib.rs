@@ -11,6 +11,8 @@ pub mod evidence_b01_b10;
 pub mod handoff_cli;
 pub mod inkling2_looped_moe_lora;
 #[allow(clippy::collapsible_if)]
+pub mod inkling2_pilot_cli;
+#[allow(clippy::collapsible_if)]
 pub mod inkling2_recover_cli;
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub mod modular_ablation;
@@ -565,6 +567,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             ))
         }
         "compose" => compose_train::execute_tv_train_compose(args),
+        "inkling2-pilot" => inkling2_pilot_cli::execute_tv_train_inkling2_pilot(args),
         "ingest" => {
             validate_known_flags(
                 args,
