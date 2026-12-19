@@ -357,6 +357,156 @@ impl LoraAdapterBundle {
     }
 }
 
+/// Column tile width for L1-resident `f64` accumulators during LoRA merge (`1024 * 8 B = 8 KiB`).
+const LORA_MERGE_COL_TILE: usize = 1024;
+/// Minimum multiply-add volume before spawning worker threads for a single projection.
+const LORA_MERGE_PAR_MIN_OPS: usize = 262_144;
+
+/// Resolves worker thread count for [`merge_lora_delta_parallel`], honoring `TV_LORA_MERGE_THREADS`
+/// when set and capping default parallelism at 32 threads.
+#[must_use]
+pub fn lora_merge_worker_count() -> usize {
+    if let Ok(raw) = std::env::var("TV_LORA_MERGE_THREADS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+        && n >= 1
+    {
+        return n.min(64);
+    }
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(32)
+}
+
+/// Bit-exact L1-tiled `W_chunk += scaling * A_chunk * B` kernel over contiguous row slices.
+///
+/// Uses unit-stride inner loops over `B` rows and an L1-resident `f64` accumulator tile in the
+/// exact left-associative `k = 0..rank` order so output bits are IEEE-754 identical (`0` ULP)
+/// to the scalar `f64` reference while unlocking SIMD vectorization and full L1 cache locality.
+fn merge_lora_rows_tiled(
+    w_chunk: &mut [f32],
+    a_chunk: &[f32],
+    lora_b: &[f32],
+    rows: usize,
+    out_f: usize,
+    rank: usize,
+    scaling: f64,
+) {
+    let tile_cap = out_f.min(LORA_MERGE_COL_TILE);
+    let mut acc = vec![0.0_f64; tile_cap];
+    let r4 = rank & !3;
+
+    for i in 0..rows {
+        let a_row = &a_chunk[i * rank..(i + 1) * rank];
+        let w_row = &mut w_chunk[i * out_f..(i + 1) * out_f];
+
+        let mut o0 = 0_usize;
+        while o0 < out_f {
+            let o1 = (o0 + LORA_MERGE_COL_TILE).min(out_f);
+            let len = o1 - o0;
+            let acc_slice = &mut acc[..len];
+            acc_slice.fill(0.0);
+
+            let mut k = 0_usize;
+            while k < r4 {
+                let a0 = f64::from(a_row[k]);
+                let a1 = f64::from(a_row[k + 1]);
+                let a2 = f64::from(a_row[k + 2]);
+                let a3 = f64::from(a_row[k + 3]);
+                let b0 = &lora_b[k * out_f + o0..k * out_f + o1];
+                let b1 = &lora_b[(k + 1) * out_f + o0..(k + 1) * out_f + o1];
+                let b2 = &lora_b[(k + 2) * out_f + o0..(k + 2) * out_f + o1];
+                let b3 = &lora_b[(k + 3) * out_f + o0..(k + 3) * out_f + o1];
+                for idx in 0..len {
+                    let mut v = acc_slice[idx];
+                    v += a0 * f64::from(b0[idx]);
+                    v += a1 * f64::from(b1[idx]);
+                    v += a2 * f64::from(b2[idx]);
+                    v += a3 * f64::from(b3[idx]);
+                    acc_slice[idx] = v;
+                }
+                k += 4;
+            }
+            while k < rank {
+                let ak = f64::from(a_row[k]);
+                let bk = &lora_b[k * out_f + o0..k * out_f + o1];
+                for (dst, &bv) in acc_slice.iter_mut().zip(bk.iter()) {
+                    *dst += ak * f64::from(bv);
+                }
+                k += 1;
+            }
+
+            let w_tile = &mut w_row[o0..o1];
+            for (w_slot, &acc_val) in w_tile.iter_mut().zip(acc_slice.iter()) {
+                *w_slot = (f64::from(*w_slot) + scaling * acc_val) as f32;
+            }
+            o0 = o1;
+        }
+    }
+}
+
+/// Multi-threaded, L1-tiled, bit-exact LoRA weight merger:
+/// `weight[in_f, out_f] += scaling * lora_a[in_f, rank] * lora_b[rank, out_f]`.
+///
+/// Produces bit-for-bit identical IEEE-754 `f32` results (`0` ULP difference) to the single-
+/// threaded scalar `f64` accumulation loop across all thread counts.
+#[allow(clippy::too_many_arguments)]
+pub fn merge_lora_delta_parallel(
+    weight: &mut [f32],
+    lora_a: &[f32],
+    lora_b: &[f32],
+    in_f: usize,
+    out_f: usize,
+    rank: usize,
+    scaling: f32,
+) -> CoreResult<()> {
+    let expected_w = in_f
+        .checked_mul(out_f)
+        .ok_or(CoreError::InvalidLayout("LoRA merge weight size overflow"))?;
+    let expected_a = in_f.checked_mul(rank).ok_or(CoreError::InvalidLayout(
+        "LoRA merge A matrix size overflow",
+    ))?;
+    let expected_b = rank.checked_mul(out_f).ok_or(CoreError::InvalidLayout(
+        "LoRA merge B matrix size overflow",
+    ))?;
+    if weight.len() != expected_w || lora_a.len() != expected_a || lora_b.len() != expected_b {
+        return Err(CoreError::ArtifactVerify(
+            "LoRA merge slice lengths disagree with (in_features, out_features, rank)",
+        ));
+    }
+    if in_f == 0 || out_f == 0 || rank == 0 {
+        return Ok(());
+    }
+
+    let s = f64::from(scaling);
+    let ops = expected_w.saturating_mul(rank);
+    let workers = lora_merge_worker_count();
+
+    if workers <= 1 || in_f < 8 || ops < LORA_MERGE_PAR_MIN_OPS {
+        merge_lora_rows_tiled(weight, lora_a, lora_b, in_f, out_f, rank, s);
+        return Ok(());
+    }
+
+    let rows_per_worker = in_f.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut rem_w = weight;
+        let mut rem_a = lora_a;
+        let mut row_start = 0_usize;
+        while row_start < in_f {
+            let take = rows_per_worker.min(in_f - row_start);
+            let (w_chunk, next_w) = rem_w.split_at_mut(take * out_f);
+            let (a_chunk, next_a) = rem_a.split_at(take * rank);
+            rem_w = next_w;
+            rem_a = next_a;
+            scope.spawn(move || {
+                merge_lora_rows_tiled(w_chunk, a_chunk, lora_b, take, out_f, rank, s);
+            });
+            row_start += take;
+        }
+    });
+    Ok(())
+}
+
 /// Applies a verified [`LoraAdapterBundle`] to an in-memory [`HybridSecurityModel`] copy
 /// (`W_eff = W_base + scaling * A * B`) without mutating any base weights on disk.
 pub fn apply_lora_to_model(
@@ -369,22 +519,15 @@ pub fn apply_lora_to_model(
             "LoRA adapter dimensions do not match target model layer",
         ));
     }
-    let in_f = layer.in_features;
-    let out_f = layer.out_features;
-    let r = adapter.rank;
-    let s = f64::from(adapter.scaling);
-    for i in 0..in_f {
-        let a_row = &adapter.lora_a[i * r..(i + 1) * r];
-        let w_row = &mut layer.weight[i * out_f..(i + 1) * out_f];
-        for (o, w_slot) in w_row.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for k in 0..r {
-                acc += f64::from(a_row[k]) * f64::from(adapter.lora_b[k * out_f + o]);
-            }
-            *w_slot = (f64::from(*w_slot) + s * acc) as f32;
-        }
-    }
-    Ok(())
+    merge_lora_delta_parallel(
+        &mut layer.weight,
+        &adapter.lora_a,
+        &adapter.lora_b,
+        layer.in_features,
+        layer.out_features,
+        adapter.rank,
+        adapter.scaling,
+    )
 }
 
 /// Resolves a named linear projection inside [`HybridSecurityModel`] (`"lm_head"`,
@@ -589,9 +732,8 @@ struct DiscoveredShards {
 fn safetensors_readonly_fast_sha256(path: &Path) -> CoreResult<(u64, [u8; 32], String)> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file = std::fs::File::open(path).map_err(|e| {
-        CoreError::IoError(format!("failed to open shard {}: {e}", path.display()))
-    })?;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| CoreError::IoError(format!("failed to open shard {}: {e}", path.display())))?;
     let file_len = file
         .metadata()
         .map_err(|e| CoreError::IoError(format!("failed to stat shard {}: {e}", path.display())))?
@@ -612,10 +754,7 @@ fn safetensors_readonly_fast_sha256(path: &Path) -> CoreResult<(u64, [u8; 32], S
         while rem > 0 {
             let chunk = (rem as usize).min(buf.len());
             let n = file.read(&mut buf[..chunk]).map_err(|e| {
-                CoreError::IoError(format!(
-                    "failed reading header of {}: {e}",
-                    path.display()
-                ))
+                CoreError::IoError(format!("failed reading header of {}: {e}", path.display()))
             })?;
             if n == 0 {
                 break;
@@ -1152,4 +1291,116 @@ fn opt_f64(m: &BTreeMap<String, String>, k: &str) -> Option<f64> {
     m.get(k)
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite())
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    fn naive_scalar_merge_ref(
+        weight: &mut [f32],
+        lora_a: &[f32],
+        lora_b: &[f32],
+        in_f: usize,
+        out_f: usize,
+        rank: usize,
+        scaling: f32,
+    ) {
+        let s = f64::from(scaling);
+        for i in 0..in_f {
+            let a_row = &lora_a[i * rank..(i + 1) * rank];
+            let w_row = &mut weight[i * out_f..(i + 1) * out_f];
+            for (o, w_slot) in w_row.iter_mut().enumerate() {
+                let mut acc = 0.0_f64;
+                for k in 0..rank {
+                    acc += f64::from(a_row[k]) * f64::from(lora_b[k * out_f + o]);
+                }
+                *w_slot = (f64::from(*w_slot) + s * acc) as f32;
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_tiled_lora_merge_is_bit_exact_across_ranks_and_column_tiles() {
+        for &(in_f, out_f, rank) in &[
+            (16, 37, 1),
+            (24, 1025, 3),
+            (32, 2051, 7),
+            (64, 2500, 16),
+            (48, 2200, 67),
+        ] {
+            let base: Vec<f32> = (0..in_f * out_f)
+                .map(|i| (((i * 29 + 7) % 199) as f32 - 99.0) * 0.004)
+                .collect();
+            let lora_a: Vec<f32> = (0..in_f * rank)
+                .map(|i| (((i * 17 + 3) % 131) as f32 - 65.0) * 0.002)
+                .collect();
+            let lora_b: Vec<f32> = (0..rank * out_f)
+                .map(|i| (((i * 43 + 11) % 173) as f32 - 86.0) * 0.003)
+                .collect();
+            let scaling = 2.0_f32;
+
+            let mut w_ref = base.clone();
+            naive_scalar_merge_ref(&mut w_ref, &lora_a, &lora_b, in_f, out_f, rank, scaling);
+
+            let mut w_par = base;
+            assert!(
+                merge_lora_delta_parallel(&mut w_par, &lora_a, &lora_b, in_f, out_f, rank, scaling)
+                    .is_ok()
+            );
+
+            for (idx, (&r, &p)) in w_ref.iter().zip(w_par.iter()).enumerate() {
+                assert_eq!(
+                    r.to_bits(),
+                    p.to_bits(),
+                    "bit mismatch at idx={idx} for shape ({in_f}, {out_f}, r={rank}): ref={r} par={p}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_lora_merge_rejects_mismatched_slice_dimensions() {
+        let mut w = vec![0.0_f32; 16];
+        let a = vec![0.0_f32; 8];
+        let b = vec![0.0_f32; 8];
+        assert!(merge_lora_delta_parallel(&mut w, &a, &b, 4, 4, 3, 1.0).is_err());
+        assert!(merge_lora_delta_parallel(&mut w[..12], &a, &b, 4, 4, 2, 1.0).is_err());
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark for Qwen2.5-3B MLP (2048x11008, rank=64)"]
+    fn bench_qwen3b_mlp_lora_merge_speedup() {
+        let (in_f, out_f, rank) = (2048_usize, 11_008_usize, 64_usize);
+        let base = vec![0.01_f32; in_f * out_f];
+        let lora_a: Vec<f32> = (0..in_f * rank)
+            .map(|i| ((i % 97) as f32 - 48.0) * 1e-4)
+            .collect();
+        let lora_b: Vec<f32> = (0..rank * out_f)
+            .map(|i| ((i % 89) as f32 - 44.0) * 1e-4)
+            .collect();
+
+        let mut w_naive = base.clone();
+        let t0 = std::time::Instant::now();
+        naive_scalar_merge_ref(&mut w_naive, &lora_a, &lora_b, in_f, out_f, rank, 2.0);
+        let naive_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut w_par = base;
+        let t1 = std::time::Instant::now();
+        assert!(
+            merge_lora_delta_parallel(&mut w_par, &lora_a, &lora_b, in_f, out_f, rank, 2.0).is_ok()
+        );
+        let par_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(w_naive[0].to_bits(), w_par[0].to_bits());
+        assert_eq!(
+            w_naive[in_f * out_f - 1].to_bits(),
+            w_par[in_f * out_f - 1].to_bits()
+        );
+        let speedup = naive_ms / par_ms.max(1e-6);
+        eprintln!(
+            "[lora-merge-bench] shape=({in_f}x{out_f}, r={rank}, workers={}) naive={naive_ms:.1}ms parallel_tiled={par_ms:.1}ms speedup={speedup:.1}x bit_exact=true",
+            lora_merge_worker_count()
+        );
+    }
 }

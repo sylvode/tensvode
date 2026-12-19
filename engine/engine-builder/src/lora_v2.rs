@@ -570,21 +570,15 @@ pub fn apply_multi_lora_to_model(
                 "tv-lora-v2 target dimensions do not match base model layer",
             ));
         }
-        let in_f = layer.in_features;
-        let out_f = layer.out_features;
-        let r = t.rank;
-        let s = f64::from(t.scaling);
-        for i in 0..in_f {
-            let a_row = &t.lora_a[i * r..(i + 1) * r];
-            let w_row = &mut layer.weight[i * out_f..(i + 1) * out_f];
-            for (o, w_slot) in w_row.iter_mut().enumerate() {
-                let mut acc = 0.0_f64;
-                for k in 0..r {
-                    acc += f64::from(a_row[k]) * f64::from(t.lora_b[k * out_f + o]);
-                }
-                *w_slot = (f64::from(*w_slot) + s * acc) as f32;
-            }
-        }
+        crate::lora_adapter::merge_lora_delta_parallel(
+            &mut layer.weight,
+            &t.lora_a,
+            &t.lora_b,
+            layer.in_features,
+            layer.out_features,
+            t.rank,
+            t.scaling,
+        )?;
     }
     Ok(())
 }
