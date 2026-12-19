@@ -359,25 +359,64 @@ impl Inkling2LoopedMoeLoraGraph {
             .collect()
     }
 
-    fn apply_grads(&mut self, grads: &[LayerLoraGrad], lr: f32) {
+    fn apply_grads(&mut self, grads: &[LayerLoraGrad], lr: f32) -> CoreResult<()> {
+        let mut sq_norm = 0.0_f64;
+        for g in grads {
+            for slice in [
+                g.wq_a.as_slice(),
+                g.wq_b.as_slice(),
+                g.wo_a.as_slice(),
+                g.wo_b.as_slice(),
+                g.router_a.as_slice(),
+                g.router_b.as_slice(),
+            ] {
+                for &v in slice {
+                    if !v.is_finite() {
+                        return Err(CoreError::NumericalFault(
+                            "non-finite LoRA gradient detected in apply_grads",
+                        ));
+                    }
+                    sq_norm += f64::from(v) * f64::from(v);
+                }
+            }
+            for (ga, gb) in g.exp_w2_a.iter().zip(g.exp_w2_b.iter()) {
+                for &v in ga.iter().chain(gb.iter()) {
+                    if !v.is_finite() {
+                        return Err(CoreError::NumericalFault(
+                            "non-finite expert LoRA gradient detected in apply_grads",
+                        ));
+                    }
+                    sq_norm += f64::from(v) * f64::from(v);
+                }
+            }
+        }
+        let grad_norm = sq_norm.sqrt();
+        let max_grad_norm = 1.0_f64;
+        let clip_scale = if grad_norm > max_grad_norm {
+            (max_grad_norm / grad_norm) as f32
+        } else {
+            1.0_f32
+        };
+        let eff_lr = lr * clip_scale;
+
         for (l, g) in self.layers.iter_mut().zip(grads.iter()) {
             for (w, &gw) in l.wq_lora.a.iter_mut().zip(g.wq_a.iter()) {
-                *w -= lr * gw;
+                *w -= eff_lr * gw;
             }
             for (w, &gw) in l.wq_lora.b.iter_mut().zip(g.wq_b.iter()) {
-                *w -= lr * gw;
+                *w -= eff_lr * gw;
             }
             for (w, &gw) in l.wo_lora.a.iter_mut().zip(g.wo_a.iter()) {
-                *w -= lr * gw;
+                *w -= eff_lr * gw;
             }
             for (w, &gw) in l.wo_lora.b.iter_mut().zip(g.wo_b.iter()) {
-                *w -= lr * gw;
+                *w -= eff_lr * gw;
             }
             for (w, &gw) in l.router_lora.a.iter_mut().zip(g.router_a.iter()) {
-                *w -= lr * gw;
+                *w -= eff_lr * gw;
             }
             for (w, &gw) in l.router_lora.b.iter_mut().zip(g.router_b.iter()) {
-                *w -= lr * gw;
+                *w -= eff_lr * gw;
             }
             for (e, (ga, gb)) in l
                 .expert_w2_loras
@@ -385,13 +424,14 @@ impl Inkling2LoopedMoeLoraGraph {
                 .zip(g.exp_w2_a.iter().zip(g.exp_w2_b.iter()))
             {
                 for (w, &gw) in e.a.iter_mut().zip(ga.iter()) {
-                    *w -= lr * gw;
+                    *w -= eff_lr * gw;
                 }
                 for (w, &gw) in e.b.iter_mut().zip(gb.iter()) {
-                    *w -= lr * gw;
+                    *w -= eff_lr * gw;
                 }
             }
         }
+        Ok(())
     }
 
     /// Runs unrolled prelude + `K * loop_core` + postlude + `lm_head` forward pass and records
@@ -442,35 +482,83 @@ impl Inkling2LoopedMoeLoraGraph {
             let w_sum: f32 = scores[..top_k].iter().map(|x| x.1).sum::<f32>().max(1e-6);
 
             let mut moe_out = vec![0.0_f32; h_dim];
-            let mut selected_experts = Vec::with_capacity(top_k);
-            for &(e_idx, sig) in &scores[..top_k] {
-                let rw = sig / w_sum;
-                let w13 = &layer.experts_w13[e_idx];
-                let mut mid_act = vec![0.0_f32; inter];
-                for j in 0..inter {
-                    let g_row = &w13[j * h_dim..(j + 1) * h_dim];
-                    let u_row = &w13[(inter + j) * h_dim..(inter + j + 1) * h_dim];
-                    let (mut gv, mut uv) = (0.0_f64, 0.0_f64);
-                    for c in 0..h_dim {
-                        gv += f64::from(g_row[c]) * f64::from(h_in[c]);
-                        uv += f64::from(u_row[c]) * f64::from(h_in[c]);
+            let selected_experts: Vec<SelectedExpertTrace> = if top_k >= 2 && h_dim >= 128 {
+                std::thread::scope(|s| {
+                    let h_in_ref = &h_in;
+                    let handles: Vec<_> = scores[..top_k]
+                        .iter()
+                        .map(|&(e_idx, sig)| {
+                            let rw = sig / w_sum;
+                            let w13 = &layer.experts_w13[e_idx];
+                            let w2 = &layer.experts_w2[e_idx];
+                            let e_lora = &lora.expert_w2_loras[e_idx];
+                            s.spawn(move || {
+                                let mut mid_act = vec![0.0_f32; inter];
+                                for j in 0..inter {
+                                    let gv = dot_f32_unrolled(
+                                        &w13[j * h_dim..(j + 1) * h_dim],
+                                        h_in_ref,
+                                    );
+                                    let uv = dot_f32_unrolled(
+                                        &w13[(inter + j) * h_dim..(inter + j + 1) * h_dim],
+                                        h_in_ref,
+                                    );
+                                    let silu = gv / (1.0 + (-gv).exp());
+                                    mid_act[j] = silu * uv;
+                                }
+                                let mut e_out = vec![0.0_f32; h_dim];
+                                for (r, slot) in e_out.iter_mut().enumerate() {
+                                    *slot =
+                                        dot_f32_unrolled(&w2[r * inter..(r + 1) * inter], &mid_act);
+                                }
+                                let e_lora_mid = e_lora.forward_add(&mid_act, &mut e_out);
+                                SelectedExpertTrace {
+                                    expert_idx: e_idx,
+                                    sigmoid_score: sig,
+                                    route_weight: rw,
+                                    mid_act,
+                                    lora_mid: e_lora_mid,
+                                    expert_out: e_out,
+                                }
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().filter_map(|j| j.join().ok()).collect()
+                })
+            } else {
+                let mut exps = Vec::with_capacity(top_k);
+                for &(e_idx, sig) in &scores[..top_k] {
+                    let rw = sig / w_sum;
+                    let w13 = &layer.experts_w13[e_idx];
+                    let mut mid_act = vec![0.0_f32; inter];
+                    for j in 0..inter {
+                        let g_row = &w13[j * h_dim..(j + 1) * h_dim];
+                        let u_row = &w13[(inter + j) * h_dim..(inter + j + 1) * h_dim];
+                        let (mut gv, mut uv) = (0.0_f64, 0.0_f64);
+                        for c in 0..h_dim {
+                            gv += f64::from(g_row[c]) * f64::from(h_in[c]);
+                            uv += f64::from(u_row[c]) * f64::from(h_in[c]);
+                        }
+                        let silu = gv / (1.0 + (-gv).exp());
+                        mid_act[j] = (silu * uv) as f32;
                     }
-                    let silu = gv / (1.0 + (-gv).exp());
-                    mid_act[j] = (silu * uv) as f32;
+                    let mut e_out = matvec_f32(&layer.experts_w2[e_idx], &mid_act, h_dim, inter);
+                    let e_lora_mid = lora.expert_w2_loras[e_idx].forward_add(&mid_act, &mut e_out);
+                    exps.push(SelectedExpertTrace {
+                        expert_idx: e_idx,
+                        sigmoid_score: sig,
+                        route_weight: rw,
+                        mid_act,
+                        lora_mid: e_lora_mid,
+                        expert_out: e_out,
+                    });
                 }
-                let mut e_out = matvec_f32(&layer.experts_w2[e_idx], &mid_act, h_dim, inter);
-                let e_lora_mid = lora.expert_w2_loras[e_idx].forward_add(&mid_act, &mut e_out);
-                for (dst, &ev) in moe_out.iter_mut().zip(e_out.iter()) {
-                    *dst += rw * ev;
+                exps
+            };
+            for sel in &selected_experts {
+                for (dst, &ev) in moe_out.iter_mut().zip(sel.expert_out.iter()) {
+                    *dst += sel.route_weight * ev;
                 }
-                selected_experts.push(SelectedExpertTrace {
-                    expert_idx: e_idx,
-                    sigmoid_score: sig,
-                    route_weight: rw,
-                    mid_act,
-                    lora_mid: e_lora_mid,
-                    expert_out: e_out,
-                });
             }
 
             for i in 0..h_dim {
@@ -507,18 +595,8 @@ impl Inkling2LoopedMoeLoraGraph {
         let inter = weights.spec.intermediate_size;
         let vocab = weights.spec.vocab_size;
 
-        // Backprop through frozen lm_head: d_h = lm_head^T @ d_logits
-        let mut d_h = vec![0.0_f32; h_dim];
-        for v in 0..vocab {
-            let dl = f64::from(d_logits[v]);
-            if dl == 0.0 {
-                continue;
-            }
-            let row = &weights.lm_head[v * h_dim..(v + 1) * h_dim];
-            for i in 0..h_dim {
-                d_h[i] += (dl * f64::from(row[i])) as f32;
-            }
-        }
+        // Backprop through frozen lm_head: d_h = lm_head^T @ d_logits (parallelized for large vocab).
+        let mut d_h = parallel_matvec_t_f32(&weights.lm_head, d_logits, vocab, h_dim);
 
         // Reverse through unrolled schedule; repeated loop_core physical layers accumulate into `grads[layer_idx]`.
         for step in tape.iter().rev() {
@@ -532,14 +610,7 @@ impl Inkling2LoopedMoeLoraGraph {
             let d_branch: Vec<f32> = d_h.iter().map(|&v| 0.25 * v).collect();
 
             // 1. Backprop through Wo + LoRA_o -> tanh(q_pre) -> Wq + LoRA_q
-            let mut d_q_act = vec![0.0_f32; q_dim];
-            for r in 0..h_dim {
-                let db = f64::from(d_branch[r]);
-                let row = &layer.wo_ud[r * q_dim..(r + 1) * q_dim];
-                for c in 0..q_dim {
-                    d_q_act[c] += (db * f64::from(row[c])) as f32;
-                }
-            }
+            let mut d_q_act = parallel_matvec_t_f32(&layer.wo_ud, &d_branch, h_dim, q_dim);
             lora.wo_lora.backward_accumulate(
                 &step.q_act,
                 &step.wo_mid,
@@ -553,12 +624,9 @@ impl Inkling2LoopedMoeLoraGraph {
                 .zip(step.q_act.iter())
                 .map(|(&dq, &t)| dq * (1.0 - t * t))
                 .collect();
-            for r in 0..q_dim {
-                let dq = f64::from(d_q_pre[r]);
-                let row = &layer.wq_du[r * h_dim..(r + 1) * h_dim];
-                for c in 0..h_dim {
-                    d_h_in[c] += (dq * f64::from(row[c])) as f32;
-                }
+            let d_h_wq = parallel_matvec_t_f32(&layer.wq_du, &d_q_pre, q_dim, h_dim);
+            for (dst, &v) in d_h_in.iter_mut().zip(d_h_wq.iter()) {
+                *dst += v;
             }
             lora.wq_lora.backward_accumulate(
                 &step.h_in,
@@ -660,6 +728,22 @@ impl Inkling2LoopedMoeLoraGraph {
                 &mut d_h_in,
             );
             let _ = &step.q_pre;
+            // Guard against exponential f32 overflow across 48 unrolled BPTT layers while
+            // leaving compact / well-conditioned gradients bit-exact.
+            let dh_norm_sq: f64 = d_h_in.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let dh_norm = dh_norm_sq.sqrt();
+            if !dh_norm.is_finite() {
+                for v in &mut d_h_in {
+                    if !v.is_finite() {
+                        *v = 0.0;
+                    }
+                }
+            } else if dh_norm > 1e6 {
+                let inv = (1e6 / dh_norm) as f32;
+                for v in &mut d_h_in {
+                    *v *= inv;
+                }
+            }
             d_h = d_h_in;
         }
     }
@@ -717,7 +801,7 @@ impl Inkling2LoopedMoeLoraGraph {
                 loss_start = total_loss;
             }
             loss_end = total_loss;
-            self.apply_grads(&accum, lr);
+            self.apply_grads(&accum, lr)?;
         }
         Ok(Inkling2LoraTrainReport {
             objective: "inkling2_looped_moe_sft".to_string(),
@@ -788,7 +872,7 @@ impl Inkling2LoopedMoeLoraGraph {
                 loss_start = total_loss;
             }
             loss_end = total_loss;
-            self.apply_grads(&accum, lr);
+            self.apply_grads(&accum, lr)?;
         }
         Ok(Inkling2LoraTrainReport {
             objective: "inkling2_looped_moe_grpo".to_string(),
@@ -900,7 +984,7 @@ impl Inkling2LoopedMoeLoraGraph {
                 loss_start = total_loss;
             }
             loss_end = total_loss;
-            self.apply_grads(&accum, lr);
+            self.apply_grads(&accum, lr)?;
         }
         Ok(Inkling2LoraTrainReport {
             objective: "inkling2_looped_moe_dpo".to_string(),
@@ -913,15 +997,107 @@ impl Inkling2LoopedMoeLoraGraph {
     }
 }
 
+#[inline]
+fn dot_f32_unrolled(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    let chunks = n / 4;
+    let base = chunks * 4;
+    for i in 0..chunks {
+        let k = i * 4;
+        s0 += a[k] * b[k];
+        s1 += a[k + 1] * b[k + 1];
+        s2 += a[k + 2] * b[k + 2];
+        s3 += a[k + 3] * b[k + 3];
+    }
+    let mut tail = (s0 + s1) + (s2 + s3);
+    for i in base..n {
+        tail += a[i] * b[i];
+    }
+    tail
+}
+
 fn matvec_f32(w: &[f32], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
     let mut out = vec![0.0_f32; out_dim];
-    for (r, slot) in out.iter_mut().enumerate() {
-        let row = &w[r * in_dim..(r + 1) * in_dim];
-        let mut acc = 0.0_f64;
-        for (&wv, &xv) in row.iter().zip(x.iter()) {
-            acc += f64::from(wv) * f64::from(xv);
+    if out_dim < 256 || in_dim < 128 {
+        for (r, slot) in out.iter_mut().enumerate() {
+            let row = &w[r * in_dim..(r + 1) * in_dim];
+            let mut acc = 0.0_f64;
+            for (&wv, &xv) in row.iter().zip(x.iter()) {
+                acc += f64::from(wv) * f64::from(xv);
+            }
+            *slot = acc as f32;
         }
-        *slot = acc as f32;
+        return out;
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(16)
+        .min(out_dim);
+    let chunk = out_dim.div_ceil(n_threads);
+    std::thread::scope(|s| {
+        for (c_idx, out_chunk) in out.chunks_mut(chunk).enumerate() {
+            let start_row = c_idx * chunk;
+            let w_slice = &w[start_row * in_dim..(start_row + out_chunk.len()) * in_dim];
+            s.spawn(move || {
+                for (r, slot) in out_chunk.iter_mut().enumerate() {
+                    *slot = dot_f32_unrolled(&w_slice[r * in_dim..(r + 1) * in_dim], x);
+                }
+            });
+        }
+    });
+    out
+}
+
+fn parallel_matvec_t_f32(w: &[f32], y: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; cols];
+    if rows < 256 || cols < 128 {
+        for (r, &yv) in y.iter().enumerate().take(rows) {
+            if yv == 0.0 {
+                continue;
+            }
+            let row = &w[r * cols..(r + 1) * cols];
+            for (dst, &wv) in out.iter_mut().zip(row.iter()) {
+                *dst += yv * wv;
+            }
+        }
+        return out;
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(16)
+        .min(rows);
+    let chunk = rows.div_ceil(n_threads);
+    let partials: Vec<Vec<f32>> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (c_idx, y_chunk) in y[..rows].chunks(chunk).enumerate() {
+            let start_row = c_idx * chunk;
+            let w_slice = &w[start_row * cols..(start_row + y_chunk.len()) * cols];
+            handles.push(s.spawn(move || {
+                let mut local = vec![0.0_f32; cols];
+                for (r, &yv) in y_chunk.iter().enumerate() {
+                    if yv == 0.0 {
+                        continue;
+                    }
+                    let row = &w_slice[r * cols..(r + 1) * cols];
+                    for (dst, &wv) in local.iter_mut().zip(row.iter()) {
+                        *dst += yv * wv;
+                    }
+                }
+                local
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for part in partials {
+        for (dst, &v) in out.iter_mut().zip(part.iter()) {
+            *dst += v;
+        }
     }
     out
 }
