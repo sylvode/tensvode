@@ -22,7 +22,9 @@ use tensvode_quant_pack::{
 
 use crate::component_safety::write_bytes_synced;
 use crate::quant_cli::canonical_json_string;
-use crate::quant_cli::ds41::{ComposedQuantSpec, PersistedEngramSpec};
+use crate::quant_cli::ds41::{
+    ComposedQuantSpec, PersistedEngramSpec, PersistedRealTensorBlob, decode_hex_bytes,
+};
 
 /// Persisted streaming tensor index written alongside `workspace.json` / `composed.spec.json`.
 pub(crate) const TENSOR_INDEX_FILE_NAME: &str = "tensor_index.json";
@@ -213,11 +215,30 @@ pub(crate) fn build_streaming_sources_from_tensor_index(
     let variant_id = Digest::hash_domain("tv_quant_variant", target_codec.as_bytes());
 
     let mut pruned_experts: BTreeSet<(usize, u32)> = BTreeSet::new();
+    let mut replaced_expert_tensors: BTreeMap<(usize, u32, String), &PersistedRealTensorBlob> =
+        BTreeMap::new();
     for layer in &composed.layers {
+        let mut alive_cnt = 0_usize;
         for exp in &layer.experts {
             if exp.pruned {
                 pruned_experts.insert((layer.layer_id, exp.origin_id));
+            } else {
+                alive_cnt += 1;
+                for (proj_key, blob) in &exp.real_tensors {
+                    replaced_expert_tensors
+                        .insert((layer.layer_id, exp.origin_id, proj_key.clone()), blob);
+                }
             }
+        }
+        if !layer.experts.is_empty() && alive_cnt == 0 {
+            return Err(CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "quant_cli_stream::build_streaming_sources_from_tensor_index",
+                format!(
+                    "layer {} has zero alive routed experts after pruning",
+                    layer.layer_id
+                ),
+            ));
         }
     }
 
@@ -297,6 +318,31 @@ pub(crate) fn build_streaming_sources_from_tensor_index(
 
         if let Some((lid, eid, proj)) = parse_routed_expert_coord(&tensor.canonical_name) {
             if pruned_experts.contains(&(lid, eid)) {
+                continue;
+            }
+            // Q01: Write REAL replaced donor tensor weights AND scales directly into TVQPACK!
+            if let Some(rep_blob) =
+                replaced_expert_tensors.get(&(lid, eid, proj.to_string()))
+            {
+                let rep_bytes = decode_hex_bytes(&rep_blob.bytes_hex)?;
+                let role = if tensor.canonical_name.ends_with(".scale") {
+                    SegmentRole::Scales
+                } else {
+                    SegmentRole::Codes
+                };
+                segments.push(SegmentSource {
+                    key: SegmentKey::new(tensor.canonical_name.clone(), variant_id, role, 0, 0),
+                    alignment: AlignmentTier::Regular64,
+                    payload: SegmentPayload::InMemory(rep_bytes),
+                });
+                catalog_entries.push(TvqTensorCatalogEntry {
+                    canonical_name: tensor.canonical_name.clone(),
+                    param_key_id: tensor.canonical_name.clone(),
+                    wire_dtype: rep_blob.wire_dtype.clone(),
+                    shape: rep_blob.shape.clone(),
+                    codec: "donor_replaced".to_string(),
+                    is_requantized: false,
+                });
                 continue;
             }
             // Optional streaming requantization of routed MXFP4 expert weights (`I8` + `F8_E8M0`).

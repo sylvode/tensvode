@@ -299,6 +299,54 @@ impl JevMoRDecisionHead {
         })
     }
 
+    /// Creates a deterministic seeded `JevMoRDecisionHead` with independent symmetry-breaking
+    /// initialization across all 8 MoR experts and router rows (`T05`), preventing identical
+    /// expert gradients during training.
+    pub fn try_new_seeded(
+        hidden_dim: usize,
+        action_dim: usize,
+        calibration_temp: f32,
+        act_min_confidence: f32,
+        seed: u64,
+    ) -> CoreResult<Self> {
+        let mut head =
+            Self::try_new_zero_init(hidden_dim, action_dim, calibration_temp, act_min_confidence)?;
+        let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next_unit = || -> f32 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            // Map to [-1.0, 1.0] deterministically.
+            (((z >> 40) as f32) / ((1_u32 << 24) as f32)) * 2.0 - 1.0
+        };
+
+        let exp_scale = (2.0_f32 / ((hidden_dim + action_dim) as f32)).sqrt() * 0.25;
+        let router_scale = (1.0_f32 / (hidden_dim as f32)).sqrt() * 0.20;
+        let probe_scale = (1.0_f32 / (hidden_dim as f32)).sqrt() * 0.15;
+
+        for (e, rb) in head.router_bias.iter_mut().enumerate() {
+            *rb = ((e as f32) - 3.5) * 0.02 + next_unit() * 0.01;
+        }
+        for w in &mut head.router_weight {
+            *w = next_unit() * router_scale;
+        }
+        for w in &mut head.expert_proj {
+            *w = next_unit() * exp_scale;
+        }
+        for b in &mut head.expert_bias {
+            *b = next_unit() * 0.02;
+        }
+        for w in &mut head.domain_weight {
+            *w = next_unit() * probe_scale;
+        }
+        for w in &mut head.query_weight {
+            *w = next_unit() * probe_scale;
+        }
+        Ok(head)
+    }
+
     /// Validates all tensor shapes and scalar hyperparameters fail-closed.
     pub fn validate(&self) -> CoreResult<()> {
         if self.hidden_dim == 0 || self.action_dim == 0 {

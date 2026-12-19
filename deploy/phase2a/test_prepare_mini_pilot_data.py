@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Negative-control tests for prepare_mini_pilot_data.py (Audit-19 F02 & F07)."""
+from __future__ import annotations
+
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path
+
+import prepare_mini_pilot_data as prep
+
+
+_OBS_REV_RE = re.compile(r"\s*\[obs_rev=\d+\]\s*$")
+
+
+def _strip_obs_rev(prompt: str) -> str:
+    return _OBS_REV_RE.sub("", prompt).strip()
+
+
+class PrepareMiniPilotDataDisjointTests(unittest.TestCase):
+    def _assert_zero_leakage(self, jev_count: int) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            prep.generate_datasets(out_dir, sft_count=32, jev_count=jev_count, rl_groups=8, dpo_count=8)
+            rows = [
+                json.loads(line)
+                for line in (out_dir / "stage2_jev_decision_steps.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            train_prompts = {_strip_obs_rev(r["prompt_text"]) for r in rows if r["split"] == "train"}
+            val_prompts = {_strip_obs_rev(r["prompt_text"]) for r in rows if r["split"] == "val"}
+            train_fams = {r["scenario_family"] for r in rows if r["split"] == "train"}
+            val_fams = {r["scenario_family"] for r in rows if r["split"] == "val"}
+            self.assertGreater(len(train_prompts), 0)
+            self.assertGreater(len(val_prompts), 0)
+            self.assertEqual(
+                train_prompts & val_prompts,
+                set(),
+                f"F02 leakage: train and val share base prompts: {train_prompts & val_prompts}",
+            )
+            self.assertEqual(
+                train_fams & val_fams,
+                set(),
+                f"F02 leakage: train and val share scenario families: {train_fams & val_fams}",
+            )
+
+    def test_default_120_zero_template_overlap(self) -> None:
+        self._assert_zero_leakage(120)
+
+    def test_scaled_1200_zero_template_overlap(self) -> None:
+        self._assert_zero_leakage(1200)
+
+
+if __name__ == "__main__":
+    unittest.main()

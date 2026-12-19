@@ -480,6 +480,12 @@ impl Ds41WeightProvider {
         }
     }
 
+    /// Returns true if routed expert `expert_id` on `layer_id` has its weight tensors present
+    /// (pruned experts absent from a sealed `TVQPACK` catalog return `false` — `Q02`).
+    pub(crate) fn is_routed_expert_present(&self, layer_id: usize, expert_id: usize) -> bool {
+        self.has_tensor(&format!("layers.{layer_id}.ffn.experts.{expert_id}.w1.weight"))
+    }
+
     /// Returns true if `layer_id` has Engram projection tensors present in the loaded weights.
     #[must_use]
     pub fn has_engram_layer(&self, layer_id: usize) -> bool {

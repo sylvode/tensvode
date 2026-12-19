@@ -189,8 +189,16 @@ impl Ds41RealEngine {
             let mut biased: Vec<(usize, f32)> = scores
                 .iter()
                 .enumerate()
+                .filter(|&(i, _)| self.weights.is_routed_expert_present(layer_id, i))
                 .map(|(i, &s)| (i, s + lw.gate_bias.get(i).copied().unwrap_or(0.0)))
                 .collect();
+            if biased.is_empty() {
+                return Err(CoreError::quant(
+                    tensvode_core_error::QuantErrorCode::ClosureIncomplete,
+                    "Ds41RealEngine::forward_moe_batch",
+                    format!("layer {layer_id} has zero alive routed experts"),
+                ));
+            }
             biased.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
             let k = self.cfg.num_experts_per_tok.min(biased.len());
@@ -358,8 +366,16 @@ impl Ds41RealEngine {
         let mut biased: Vec<(usize, f32)> = scores
             .iter()
             .enumerate()
+            .filter(|&(i, _)| self.weights.is_routed_expert_present(layer_id, i))
             .map(|(i, &s)| (i, s + bias.get(i).copied().unwrap_or(0.0)))
             .collect();
+        if biased.is_empty() {
+            return Err(CoreError::quant(
+                tensvode_core_error::QuantErrorCode::ClosureIncomplete,
+                "Ds41RealEngine::forward_moe_token",
+                format!("layer {layer_id} has zero alive routed experts"),
+            ));
+        }
         biased.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let k = self.cfg.num_experts_per_tok.min(biased.len());

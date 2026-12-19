@@ -5,9 +5,19 @@
 //! `tv-ds-edit/v1` patch through [`Ds41EditWorkspace`] to guarantee exact CAS `--expect-revision`,
 //! zero-side-effect `--dry-run`, logical `origin_id` addressing, and bit-exact `--undo`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[path = "quant_cli_ds41_surgery.rs"]
+mod surgery;
+pub(crate) use surgery::{
+    PersistedRealTensorBlob, compare_workspaces_logical, guard_non_overlapping_dir,
+};
+use surgery::{
+    WorkspaceCommitLock, collect_active_real_tensor_replacements,
+    read_real_expert_tensors_from_index, register_referenced_donors_for_replay, snapshot_key,
+};
 
 use serde::{Deserialize, Serialize};
 use tensvode_core_config::{DocValue, parse_json_doc};
@@ -17,16 +27,16 @@ use tensvode_engine_builder::quant_pipeline_bridge::{
     hash_source_path_streaming, scan_safetensors_dir_streaming,
 };
 use tensvode_engine_builder::{
-    DonorExpertPayload, Ds41EditOp, Ds41EditPatch, Ds41EditWorkspace, Ds41Inventory,
-    EditTransactionPhase, SupportedModelFamily, auto_adapt_model_path,
+    DonorExpertPayload, Ds41EditPatch, Ds41EditWorkspace, Ds41Inventory, EditTransactionPhase,
+    SupportedModelFamily, auto_adapt_model_path,
 };
 use tensvode_engine_sdk::canonical_cli_parity_digest;
-use tensvode_quant_pack::{Digest, ENGRAM_ROW_BYTES, validate_safe_rel_path};
+use tensvode_quant_pack::{Digest, ENGRAM_ROW_BYTES};
 
 use crate::component_safety::{OutputAliasGuard, write_bytes_synced};
 use crate::quant_cli::{
-    LogicalDiffSummary, QuantCliFlags, TV_QUANT_BASELINE_CONTEXT_1M, TV_QUANT_CLI_SCHEMA_V1,
-    canonical_json_string, flag_val, has_flag, parse_u64_flag, parse_usize_flag, reject_remote_uri,
+    QuantCliFlags, TV_QUANT_BASELINE_CONTEXT_1M, TV_QUANT_CLI_SCHEMA_V1, canonical_json_string,
+    flag_val, has_flag, parse_u64_flag, parse_usize_flag, reject_remote_uri,
     write_out_if_not_dry_run,
 };
 
@@ -50,6 +60,8 @@ pub(crate) struct PersistedDonorRecord {
     pub(crate) router_row: Vec<f32>,
     pub(crate) router_bias: f32,
     pub(crate) logical_content_digest: Digest,
+    #[serde(default)]
+    pub(crate) real_tensors: BTreeMap<String, PersistedRealTensorBlob>,
 }
 
 impl PersistedDonorRecord {
@@ -101,6 +113,9 @@ pub(crate) struct PersistedDs41Workspace {
     pub(crate) asset_files: Vec<String>,
     pub(crate) committed_patches: Vec<Ds41EditPatch>,
     pub(crate) registered_donors: BTreeMap<String, PersistedDonorRecord>,
+    /// Immutable content-addressed donor snapshots bound at commit time per revision (`Q04`).
+    #[serde(default)]
+    pub(crate) revision_donor_snapshots: BTreeMap<String, PersistedDonorRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -116,6 +131,8 @@ pub(crate) struct ComposedExpertEntry {
     pub(crate) router_row: Vec<f32>,
     pub(crate) router_bias: f32,
     pub(crate) logical_content_digest: Digest,
+    #[serde(default)]
+    pub(crate) real_tensors: BTreeMap<String, PersistedRealTensorBlob>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -247,47 +264,20 @@ pub(crate) fn replay_workspace_at_revision(
     for donor in persisted.registered_donors.values() {
         live.register_donor(donor.to_donor_payload()?);
     }
-    for patch in persisted.committed_patches.iter().take(rev as usize) {
-        register_referenced_donors_from_disk(ws_dir, patch, &mut live)?;
+    for (idx, patch) in persisted
+        .committed_patches
+        .iter()
+        .take(rev as usize)
+        .enumerate()
+    {
+        let rev_after = (idx as u64) + 1;
+        register_referenced_donors_for_replay(ws_dir, persisted, rev_after, patch, &mut live)?;
         let expected = patch.expected_revision;
         let draft = live.stage_draft(patch.clone())?;
         let checked = live.check_draft(&draft)?;
         let _ = live.commit_checked(checked, expected)?;
     }
     Ok(live)
-}
-
-fn register_referenced_donors_from_disk(
-    ws_dir: &Path,
-    patch: &Ds41EditPatch,
-    live: &mut Ds41EditWorkspace,
-) -> CoreResult<()> {
-    for op in &patch.operations {
-        let donor_ref = match op {
-            Ds41EditOp::ReplaceExpert { donor, .. }
-            | Ds41EditOp::ReplaceProjection { donor, .. } => Some(donor.as_str()),
-            _ => None,
-        };
-        if let Some(rel) = donor_ref {
-            validate_safe_rel_path(rel)?;
-            let candidate = ws_dir.join(rel);
-            if candidate.is_file() {
-                let raw = fs::read_to_string(&candidate).map_err(|err| {
-                    CoreError::IoError(format!("failed reading donor `{rel}`: {err}"))
-                })?;
-                let mut rec: PersistedDonorRecord = serde_json::from_str(&raw).map_err(|err| {
-                    CoreError::quant(
-                        QuantErrorCode::BlockGeometry,
-                        "quant_cli_ds41::register_referenced_donors",
-                        format!("invalid donor JSON `{rel}`: {err}"),
-                    )
-                })?;
-                rec.donor_ref = rel.to_string();
-                live.register_donor(rec.to_donor_payload()?);
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn run_decompose(args: &[String], flags: QuantCliFlags) -> CoreResult<String> {
@@ -382,6 +372,7 @@ pub(crate) fn run_decompose(args: &[String], flags: QuantCliFlags) -> CoreResult
         asset_files: detected.asset_files.clone(),
         committed_patches: Vec::new(),
         registered_donors: BTreeMap::new(),
+        revision_donor_snapshots: BTreeMap::new(),
     };
 
     if !flags.dry_run {
@@ -871,6 +862,35 @@ pub(crate) fn run_extract(args: &[String], flags: QuantCliFlags) -> CoreResult<S
         .map(str::to_string)
         .unwrap_or_else(|| format!("donors/layer{layer}_origin{expert_id}.tvd"));
 
+    // Q01: When a real SafeTensors `tensor_index.json` exists, extract the ACTUAL weight & scale
+    // tensors for `(layer, expert_id)` (honoring any committed replacement active at `rev`)!
+    let target_rev = rev.unwrap_or(persisted.revision);
+    let active_replacements = collect_active_real_tensor_replacements(&persisted, target_rev);
+    let real_tensors = if let Some(rep_map) = active_replacements.get(&(layer, expert_id)) {
+        rep_map.clone()
+    } else {
+        read_real_expert_tensors_from_index(ws_dir, layer, expert_id)?
+    };
+    let gate_hex = real_tensors
+        .get("w1.weight")
+        .map_or_else(|| encode_hex_bytes(&exp.gate), |b| b.bytes_hex.clone());
+    let up_hex = real_tensors
+        .get("w3.weight")
+        .map_or_else(|| encode_hex_bytes(&exp.up), |b| b.bytes_hex.clone());
+    let down_hex = real_tensors
+        .get("w2.weight")
+        .map_or_else(|| encode_hex_bytes(&exp.down), |b| b.bytes_hex.clone());
+    let logical_content_digest = if real_tensors.is_empty() {
+        exp.logical_content_digest()
+    } else {
+        let mut buf = Vec::new();
+        for (k, v) in &real_tensors {
+            buf.extend_from_slice(k.as_bytes());
+            buf.extend_from_slice(v.content_sha256.as_bytes());
+        }
+        Digest::hash_domain("ds41_real_expert_donor", &buf)
+    };
+
     let record = PersistedDonorRecord {
         donor_ref: donor_ref.clone(),
         layer: Some(layer),
@@ -878,12 +898,13 @@ pub(crate) fn run_extract(args: &[String], flags: QuantCliFlags) -> CoreResult<S
         intermediate_dim: exp.intermediate_dim,
         hidden_dim: exp.hidden_dim,
         swiglu_limit: exp.swiglu_limit,
-        gate_hex: encode_hex_bytes(&exp.gate),
-        up_hex: encode_hex_bytes(&exp.up),
-        down_hex: encode_hex_bytes(&exp.down),
+        gate_hex,
+        up_hex,
+        down_hex,
         router_row: exp.router_row.clone(),
         router_bias: exp.router_bias,
-        logical_content_digest: exp.logical_content_digest(),
+        logical_content_digest,
+        real_tensors,
     };
     let json = canonical_json_string(&record)?;
     let ws_json_path = ws_dir.join(WORKSPACE_FILE_NAME);
@@ -898,9 +919,31 @@ pub(crate) fn run_edit(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
     reject_remote_uri(ws, flags.offline, "tv quant edit")?;
 
     let ws_dir = Path::new(ws);
+    // Q05: Serialize concurrent workspace commits & undos across processes with an atomic lockfile.
+    let _commit_lock = if !flags.dry_run {
+        Some(WorkspaceCommitLock::acquire(ws_dir)?)
+    } else {
+        None
+    };
+    let ws_json_path = ws_dir.join(WORKSPACE_FILE_NAME);
+    let tensor_idx_path = ws_dir.join(crate::quant_cli::stream::TENSOR_INDEX_FILE_NAME);
+    let out = flag_val(args, "--out");
+    // Q06: Reject `--out` aliasing workspace.json / tensor_index.json BEFORE any state mutation!
+    if !flags.dry_run
+        && let Some(out_str) = out
+    {
+        let mut alias = OutputAliasGuard::new();
+        if ws_json_path.exists() {
+            alias.add_input_path(&ws_json_path)?;
+        }
+        if tensor_idx_path.exists() {
+            alias.add_input_path(&tensor_idx_path)?;
+        }
+        alias.guard_output_file(Path::new(out_str))?;
+    }
+
     let mut persisted = load_persisted_workspace(ws_dir)?;
     let mut live = replay_workspace_at_revision(ws_dir, &persisted, None)?;
-    let out = flag_val(args, "--out");
 
     // Mode 1: `--undo <steps>` (honors optional `--expect-revision` CAS guard)
     if let Some(undo_steps) = parse_usize_flag(args, "--undo")? {
@@ -924,10 +967,16 @@ pub(crate) fn run_edit(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
         if !flags.dry_run {
             let keep_len = persisted.committed_patches.len().saturating_sub(undo_steps);
             persisted.committed_patches.truncate(keep_len);
+            persisted.revision_donor_snapshots.retain(|k, _| {
+                k.strip_prefix("rev")
+                    .and_then(|s| s.split(':').next())
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_none_or(|r| r <= new_rev)
+            });
             persisted.revision = new_rev;
             persisted.current_digest = restored_sha;
             let ws_json = canonical_json_string(&persisted)?;
-            write_bytes_synced(&ws_dir.join(WORKSPACE_FILE_NAME), ws_json.as_bytes())?;
+            write_bytes_synced(&ws_json_path, ws_json.as_bytes())?;
         }
 
         let canonical_digest = canonical_cli_parity_digest(
@@ -993,7 +1042,14 @@ pub(crate) fn run_edit(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
         ));
     }
 
-    register_referenced_donors_from_disk(ws_dir, &patch, &mut live)?;
+    let next_rev_after = live.revision().saturating_add(1);
+    let loaded_donors = register_referenced_donors_for_replay(
+        ws_dir,
+        &persisted,
+        next_rev_after,
+        &patch,
+        &mut live,
+    )?;
     let draft = live.stage_draft(patch.clone())?;
     let checked = live.check_draft(&draft)?;
 
@@ -1032,11 +1088,17 @@ pub(crate) fn run_edit(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
     ))?;
     let receipt = live.commit_checked(checked, expected_rev)?;
 
+    // Q04: Snapshot every donor referenced by this committed patch immutably at `receipt.new_revision`.
+    for (rel, rec) in loaded_donors {
+        persisted
+            .revision_donor_snapshots
+            .insert(snapshot_key(receipt.new_revision, &rel), rec);
+    }
     persisted.committed_patches.push(patch);
     persisted.revision = receipt.new_revision;
     persisted.current_digest = receipt.post_digest;
     let ws_json = canonical_json_string(&persisted)?;
-    write_bytes_synced(&ws_dir.join(WORKSPACE_FILE_NAME), ws_json.as_bytes())?;
+    write_bytes_synced(&ws_json_path, ws_json.as_bytes())?;
 
     let canonical_digest = canonical_cli_parity_digest(
         "quant_edit_commit",
@@ -1066,7 +1128,7 @@ pub(crate) fn run_edit(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
         "canonical_digest": canonical_digest,
     });
     let json = canonical_json_string(&doc)?;
-    write_out_if_not_dry_run(out, &[patch_path], &json, flags.dry_run)?;
+    write_out_if_not_dry_run(out, &[patch_path, &ws_json_path], &json, flags.dry_run)?;
     Ok(json)
 }
 
@@ -1172,123 +1234,6 @@ pub(crate) fn load_composed_spec(dir: &Path) -> CoreResult<ComposedQuantSpec> {
     Ok(spec)
 }
 
-pub(crate) fn compare_workspaces_logical(
-    left: &Path,
-    right: &Path,
-) -> CoreResult<LogicalDiffSummary> {
-    let lp = load_persisted_workspace(left)?;
-    let rp = load_persisted_workspace(right)?;
-    let ll = replay_workspace_at_revision(left, &lp, None)?;
-    let rl = replay_workspace_at_revision(right, &rp, None)?;
-
-    let mut l_map = BTreeMap::new();
-    let mut r_map = BTreeMap::new();
-    for lid in 0..lp.num_backbone_layers {
-        if let Some(layer) = ll.layer(lid) {
-            for (&oid, exp) in &layer.experts {
-                l_map.insert(format!("L{lid}.origin_{oid}"), exp.logical_content_digest());
-            }
-        }
-    }
-    for lid in 0..rp.num_backbone_layers {
-        if let Some(layer) = rl.layer(lid) {
-            for (&oid, exp) in &layer.experts {
-                r_map.insert(format!("L{lid}.origin_{oid}"), exp.logical_content_digest());
-            }
-        }
-    }
-
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
-    let mut modified = Vec::new();
-    for (k, rv) in &r_map {
-        match l_map.get(k) {
-            None => added.push(k.clone()),
-            Some(lv) if lv != rv => modified.push(k.clone()),
-            Some(_) => {}
-        }
-    }
-    for k in l_map.keys() {
-        if !r_map.contains_key(k) {
-            removed.push(k.clone());
-        }
-    }
-
-    let l_eng: BTreeMap<u32, (Digest, Digest)> = lp
-        .engram_tables
-        .iter()
-        .map(|e| (e.layer_id, (e.weight_sha256, e.scale_sha256)))
-        .collect();
-    let r_eng: BTreeMap<u32, (Digest, Digest)> = rp
-        .engram_tables
-        .iter()
-        .map(|e| (e.layer_id, (e.weight_sha256, e.scale_sha256)))
-        .collect();
-    let eng_layers: BTreeSet<u32> = l_eng.keys().chain(r_eng.keys()).copied().collect();
-    let modified_engram: Vec<u32> = eng_layers
-        .into_iter()
-        .filter(|lid| l_eng.get(lid) != r_eng.get(lid))
-        .collect();
-
-    Ok(LogicalDiffSummary {
-        logical_equal: added.is_empty()
-            && removed.is_empty()
-            && modified.is_empty()
-            && modified_engram.is_empty(),
-        added_logical_keys: added,
-        removed_logical_keys: removed,
-        modified_logical_keys: modified,
-        modified_engram_layers: modified_engram,
-    })
-}
-
-pub(crate) fn guard_non_overlapping_dir(out_dir: &Path, inputs: &[&Path]) -> CoreResult<()> {
-    let mut guard = OutputAliasGuard::new();
-    for inp in inputs {
-        if inp.exists() {
-            guard.add_input_path(inp)?;
-            if let Ok(inp_canon) = fs::canonicalize(inp) {
-                let out_check = if out_dir.exists() {
-                    fs::canonicalize(out_dir).ok()
-                } else {
-                    out_dir
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .and_then(|p| fs::canonicalize(p).ok())
-                        .map(|cp| cp.join(out_dir.file_name().unwrap_or_default()))
-                };
-                if let Some(oc) = out_check
-                    && (oc == inp_canon || oc.starts_with(&inp_canon) || inp_canon.starts_with(&oc))
-                {
-                    return Err(CoreError::quant(
-                        QuantErrorCode::SnapshotLeaseConflict,
-                        "quant_cli_ds41::guard_non_overlapping_dir",
-                        "output path overlaps or nests inside a read-only source path; refusing destructive write",
-                    ));
-                }
-            }
-        }
-    }
-    guard.guard_output_dir(out_dir, &[])?;
-    if out_dir.exists() {
-        let mut iter = fs::read_dir(out_dir).map_err(|err| {
-            CoreError::quant(
-                QuantErrorCode::SnapshotLeaseConflict,
-                "quant_cli_ds41::guard_non_overlapping_dir",
-                format!("output directory exists and is unreadable: {err}"),
-            )
-        })?;
-        if iter.next().is_some() {
-            return Err(CoreError::quant(
-                QuantErrorCode::SnapshotLeaseConflict,
-                "quant_cli_ds41::guard_non_overlapping_dir",
-                "output directory already exists and is non-empty; refusing overwrite",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn assemble_composed_spec(
     ws_dir: &Path,
     persisted: &PersistedDs41Workspace,
@@ -1297,6 +1242,7 @@ fn assemble_composed_spec(
     let live = replay_workspace_at_revision(ws_dir, persisted, rev)?;
     let composed_rev = live.revision();
     let workspace_sha256 = live.workspace_sha256();
+    let active_real_replacements = collect_active_real_tensor_replacements(persisted, composed_rev);
     let mut layers = Vec::with_capacity(persisted.num_backbone_layers);
     for lid in 0..persisted.num_backbone_layers {
         let Some(layer) = live.layer(lid) else {
@@ -1308,6 +1254,10 @@ fn assemble_composed_spec(
             .is_file()
             && persisted.origin_ids_per_layer.len() > 16;
         for exp in layer.experts.values() {
+            let real_tensors = active_real_replacements
+                .get(&(lid, exp.origin_id))
+                .cloned()
+                .unwrap_or_default();
             experts.push(ComposedExpertEntry {
                 origin_id: exp.origin_id,
                 alive: exp.alive,
@@ -1336,6 +1286,7 @@ fn assemble_composed_spec(
                 },
                 router_bias: exp.router_bias,
                 logical_content_digest: exp.logical_content_digest(),
+                real_tensors,
             });
         }
         layers.push(ComposedLayerEntry {

@@ -17,10 +17,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, List, Optional, Tuple
 
 # Tuple format: (system_prompt_or_None, user_prompt, chosen_response, rejected_response)
-SampleTuple = tuple[str | None, str, str, str]
+SampleTuple = Tuple[Optional[str], str, str, str]
 
 DOMAIN_TEMPLATES: list[tuple[str, float, list[SampleTuple]]] = [
     (
@@ -462,34 +462,59 @@ def generate_datasets(out_dir: Path, sft_count: int, jev_count: int, rl_groups: 
                     fh.write(json.dumps(bucket[pos], ensure_ascii=False) + "\n")
                     sft_written += 1
 
-    # 2. Stage 2: JEV-MoR decision steps (`tv-decision-step-v1`, strict train/val episode split)
+    # 2. Stage 2: JEV-MoR decision steps (`tv-decision-step-v1`, STRICT scenario-family holdout BEFORE augmentation — F02)
     jev_path = out_dir / "stage2_jev_decision_steps.jsonl"
     jev_train = 0
     jev_val = 0
+    # Deterministic semantic-family group split: hold out 25% of independent scenario templates exclusively for `val`
+    # BEFORE any count scaling or observation-rev augmentation so ZERO templates overlap between train and val!
+    val_indices = {idx_s for idx_s in range(len(JEV_SCENARIOS)) if idx_s % 4 == 3}
+    train_templates = [(idx_s, sc) for idx_s, sc in enumerate(JEV_SCENARIOS) if idx_s not in val_indices]
+    val_templates = [(idx_s, sc) for idx_s, sc in enumerate(JEV_SCENARIOS) if idx_s in val_indices]
+    if not train_templates or not val_templates:
+        raise ValueError("JEV_SCENARIOS must yield non-empty disjoint train and val scenario families")
+
     effective_jev = max(jev_count, len(JEV_SCENARIOS) * 2)
+    target_val = max(len(val_templates), int(round(effective_jev * 0.20)))
+    target_train = max(len(train_templates), effective_jev - target_val)
+
+    step_seq = 0
     with jev_path.open("w", encoding="utf-8") as fh:
-        for i in range(effective_jev):
-            prompt, cands, chosen_idx, reward = JEV_SCENARIOS[i % len(JEV_SCENARIOS)]
-            is_val = (i % 5 == 4)
-            split = "val" if is_val else "train"
-            if is_val:
-                jev_val += 1
-            else:
-                jev_train += 1
-            # Keep first occurrence verbatim so exact PRX phrasing appears cleanly in training;
-            # diversify subsequent repeats with deterministic observation revision tags.
-            prompt_text = prompt if i < len(JEV_SCENARIOS) else f"{prompt} [obs_rev={i + 1}]"
+        for i in range(target_train):
+            fam_id, (prompt, cands, chosen_idx, reward) = train_templates[i % len(train_templates)]
+            prompt_text = prompt if i < len(train_templates) else f"{prompt} [obs_rev={step_seq + 1}]"
             rec = {
                 "schema": "tv-decision-step-v1",
-                "step_id": f"jev-step-{i:05d}",
-                "episode_id": f"jev-ep-{split}-{i:05d}",
-                "split": split,
+                "step_id": f"jev-step-{step_seq:05d}",
+                "episode_id": f"jev-ep-train-fam{fam_id:03d}-{i:05d}",
+                "scenario_family": f"jev-fam-{fam_id:03d}",
+                "split": "train",
                 "prompt_text": prompt_text,
                 "candidate_actions": cands,
                 "chosen_index": chosen_idx,
                 "outcome_reward": reward,
             }
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            jev_train += 1
+            step_seq += 1
+
+        for i in range(target_val):
+            fam_id, (prompt, cands, chosen_idx, reward) = val_templates[i % len(val_templates)]
+            prompt_text = prompt if i < len(val_templates) else f"{prompt} [obs_rev={step_seq + 1}]"
+            rec = {
+                "schema": "tv-decision-step-v1",
+                "step_id": f"jev-step-{step_seq:05d}",
+                "episode_id": f"jev-ep-val-fam{fam_id:03d}-{i:05d}",
+                "scenario_family": f"jev-fam-{fam_id:03d}",
+                "split": "val",
+                "prompt_text": prompt_text,
+                "candidate_actions": cands,
+                "chosen_index": chosen_idx,
+                "outcome_reward": reward,
+            }
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            jev_val += 1
+            step_seq += 1
 
     # 3. Stage 3: GRPO verifiable evidence (`tv-evidence-v1`) + matched trajectories (`prx-trajectory-v1`)
     ev_path = out_dir / "stage3_grpo_evidence.jsonl"

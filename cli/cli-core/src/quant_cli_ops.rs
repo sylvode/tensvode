@@ -803,6 +803,7 @@ fn resolve_build_source_to_composed(
                 router_row: vec![0.1, 0.2],
                 router_bias: 0.0,
                 logical_content_digest: src_digest,
+                real_tensors: BTreeMap::new(),
             }],
         }],
         engram_tables: Vec::new(),

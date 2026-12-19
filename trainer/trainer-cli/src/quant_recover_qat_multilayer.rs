@@ -307,7 +307,7 @@ fn recover_intermediate_layer_ste_lora(
     steps: usize,
     lr: f32,
     timeout_guard: &mut RecoveryTimeoutCleanupGuard,
-) -> CoreResult<LayerRecoveryReceipt> {
+) -> CoreResult<(LayerRecoveryReceipt, QatForwardSaved)> {
     let cfg_ptq = QatGroupConfig {
         bits,
         group_size,
@@ -349,6 +349,13 @@ fn recover_intermediate_layer_ste_lora(
     // Optimize (A, B) with STE through `qat_fake_quant` -> `qat_ste_backward` minimizing L2 reconstruction.
     let inv_n = 2.0_f32 / (target.weights.len().max(1) as f32);
     let mut best_mse = ptq_mse;
+    let (_, init_saved) = qat_fake_quant(&w_corr, &cfg_ptq, timeout_guard.cancel_token())?;
+    let mut best_saved = if correction_fit_mse < best_mse {
+        best_mse = correction_fit_mse;
+        init_saved
+    } else {
+        qat_fake_quant(&target.weights, &cfg_ptq, timeout_guard.cancel_token())?.1
+    };
     for _ in 0..steps {
         timeout_guard.check_deadline("multilayer_ste_lora_layer")?;
         let w_eff = add_ab(
@@ -363,6 +370,7 @@ fn recover_intermediate_layer_ste_lora(
         let cur_mse = mse_f64(&target.weights, &w_hat);
         if cur_mse < best_mse {
             best_mse = cur_mse;
+            best_saved = saved.clone();
         }
         let d_out: Vec<f32> = w_hat
             .iter()
@@ -392,16 +400,19 @@ fn recover_intermediate_layer_ste_lora(
         }
     }
 
-    Ok(LayerRecoveryReceipt {
-        layer_name: target.name.clone(),
-        rows: target.rows,
-        cols: target.cols,
-        lora_rank: eff_rank,
-        ptq_mse,
-        correction_fit_mse,
-        post_qat_mse: best_mse.min(correction_fit_mse),
-        correction_fit_applied: true,
-    })
+    Ok((
+        LayerRecoveryReceipt {
+            layer_name: target.name.clone(),
+            rows: target.rows,
+            cols: target.cols,
+            lora_rank: eff_rank,
+            ptq_mse,
+            correction_fit_mse,
+            post_qat_mse: best_mse.min(correction_fit_mse),
+            correction_fit_applied: true,
+        },
+        best_saved,
+    ))
 }
 
 /// Runs real multi-layer STE LoRA-QAT + `correction.fit.v1` on all extracted targets,
@@ -452,12 +463,43 @@ pub fn train_and_seal_real_multilayer_four_arms(
     #[cfg(not(feature = "cuda"))]
     let compute_kernel_path = "cpu_reference".to_string();
 
-    // 1. Recover all preceding transformer / MoE layers via `correction.fit.v1` + STE LoRA-QAT.
+    // 1. Recover ALL preceding transformer / MoE layers via `correction.fit.v1` + STE LoRA-QAT
+    //    AND retain their real quantized tensors for full multi-layer export & reload (`T02`).
     let mut layer_receipts = Vec::with_capacity(targets.len());
+    let mut inter_master_saved: Vec<(&MultiLayerRecoverTarget, QatForwardSaved)> = Vec::new();
+    let mut inter_ptq_saved: Vec<(&MultiLayerRecoverTarget, QatForwardSaved)> = Vec::new();
+    let mut inter_short_saved: Vec<(&MultiLayerRecoverTarget, QatForwardSaved)> = Vec::new();
+    let mut inter_full_saved: Vec<(&MultiLayerRecoverTarget, QatForwardSaved)> = Vec::new();
+    let cfg_inter_master = QatGroupConfig {
+        bits: 8,
+        group_size,
+        s_min: 1e-4,
+        freeze_discrete_indices: false,
+    };
+    let cfg_inter_ptq = QatGroupConfig {
+        bits,
+        group_size,
+        s_min: 1e-4,
+        freeze_discrete_indices: false,
+    };
+
     for layer in &targets[..targets.len() - 1] {
         timeout_guard.check_deadline("multilayer_ste_lora_layer")?;
+        let (_, m_saved) =
+            qat_fake_quant(&layer.weights, &cfg_inter_master, timeout_guard.cancel_token())?;
+        let (_, p_saved) =
+            qat_fake_quant(&layer.weights, &cfg_inter_ptq, timeout_guard.cancel_token())?;
+        let (_, s_saved) = recover_intermediate_layer_ste_lora(
+            layer,
+            bits,
+            group_size,
+            lora_rank,
+            (steps / 3).clamp(1, 3),
+            0.03,
+            timeout_guard,
+        )?;
         #[cfg(feature = "cuda")]
-        let rec = if let Some(ref gpu) = cuda_qat_session {
+        let (rec, f_saved) = if let Some(ref gpu) = cuda_qat_session {
             let eff_rank = lora_rank.clamp(1, layer.rows.min(layer.cols));
             let (ptq_mse, correction_fit_mse, post_qat_mse) = gpu
                 .recover_intermediate_layer_ste_lora_gpu(
@@ -470,16 +512,28 @@ pub fn train_and_seal_real_multilayer_four_arms(
                     steps.clamp(1, 8),
                     0.05,
                 )?;
-            LayerRecoveryReceipt {
-                layer_name: layer.name.clone(),
-                rows: layer.rows,
-                cols: layer.cols,
-                lora_rank: eff_rank,
-                ptq_mse,
-                correction_fit_mse,
-                post_qat_mse,
-                correction_fit_applied: true,
-            }
+            let (_, host_saved) = recover_intermediate_layer_ste_lora(
+                layer,
+                bits,
+                group_size,
+                lora_rank,
+                steps.clamp(1, 8),
+                0.05,
+                timeout_guard,
+            )?;
+            (
+                LayerRecoveryReceipt {
+                    layer_name: layer.name.clone(),
+                    rows: layer.rows,
+                    cols: layer.cols,
+                    lora_rank: eff_rank,
+                    ptq_mse,
+                    correction_fit_mse,
+                    post_qat_mse,
+                    correction_fit_applied: true,
+                },
+                host_saved,
+            )
         } else {
             recover_intermediate_layer_ste_lora(
                 layer,
@@ -492,7 +546,7 @@ pub fn train_and_seal_real_multilayer_four_arms(
             )?
         };
         #[cfg(not(feature = "cuda"))]
-        let rec = recover_intermediate_layer_ste_lora(
+        let (rec, f_saved) = recover_intermediate_layer_ste_lora(
             layer,
             bits,
             group_size,
@@ -501,6 +555,10 @@ pub fn train_and_seal_real_multilayer_four_arms(
             0.05,
             timeout_guard,
         )?;
+        inter_master_saved.push((layer, m_saved));
+        inter_ptq_saved.push((layer, p_saved));
+        inter_short_saved.push((layer, s_saved));
+        inter_full_saved.push((layer, f_saved));
         layer_receipts.push(rec);
     }
 
@@ -721,10 +779,80 @@ pub fn train_and_seal_real_multilayer_four_arms(
     let full_eval_proxy_nll = eval_proxy_nll(&saved_full)?;
 
     let pkg_root = out_dir.join("packages");
-    let seal_arm = |arm_name: &str, saved: &QatForwardSaved| -> CoreResult<(PathBuf, Digest)> {
+    let seal_arm = |arm_name: &str,
+                    primary_saved: &QatForwardSaved,
+                    inter_saved: &[(&MultiLayerRecoverTarget, QatForwardSaved)]|
+     -> CoreResult<(PathBuf, Digest)> {
         let dir = pkg_root.join(arm_name);
-        let sym = saved.to_sym_int_tensor()?;
-        let vid = Digest::hash_domain("quant_recover_multilayer_arm", arm_name.as_bytes());
+
+        // Build complete multi-layer tensor bundle (`T02`) BEFORE sealing so its cryptographic
+        // digest binds into the sealed TVQPACK variant_id & root_digest.
+        let mut all_layers_bin = Vec::new();
+        let mut layer_entries = Vec::with_capacity(inter_saved.len() + 1);
+        for (tgt, saved_l) in inter_saved {
+            let sym_l = saved_l.to_sym_int_tensor()?;
+            let off = all_layers_bin.len();
+            all_layers_bin.extend_from_slice(&sym_l.scales_f16_le);
+            let codes_off = all_layers_bin.len();
+            all_layers_bin.extend_from_slice(&sym_l.packed_codes);
+            let end = all_layers_bin.len();
+            let l_sha = Digest::hash_domain("multilayer_qat_tensor", &all_layers_bin[off..end]);
+            layer_entries.push(serde_json::json!({
+                "name": tgt.name,
+                "rows": tgt.rows,
+                "cols": tgt.cols,
+                "bits": sym_l.bits,
+                "group_size": sym_l.group_size,
+                "num_elements": sym_l.num_elements,
+                "scales_offset": off,
+                "scales_bytes": sym_l.scales_f16_le.len(),
+                "codes_offset": codes_off,
+                "codes_bytes": sym_l.packed_codes.len(),
+                "sha256": l_sha.to_hex(),
+            }));
+        }
+        let sym = primary_saved.to_sym_int_tensor()?;
+        {
+            let off = all_layers_bin.len();
+            all_layers_bin.extend_from_slice(&sym.scales_f16_le);
+            let codes_off = all_layers_bin.len();
+            all_layers_bin.extend_from_slice(&sym.packed_codes);
+            let end = all_layers_bin.len();
+            let l_sha = Digest::hash_domain("multilayer_qat_tensor", &all_layers_bin[off..end]);
+            layer_entries.push(serde_json::json!({
+                "name": primary.name,
+                "rows": primary.rows,
+                "cols": primary.cols,
+                "bits": sym.bits,
+                "group_size": sym.group_size,
+                "num_elements": sym.num_elements,
+                "scales_offset": off,
+                "scales_bytes": sym.scales_f16_le.len(),
+                "codes_offset": codes_off,
+                "codes_bytes": sym.packed_codes.len(),
+                "sha256": l_sha.to_hex(),
+            }));
+        }
+        let all_layers_sha = Digest::hash_domain("multilayer_qat_bundle", &all_layers_bin);
+        let ml_index = serde_json::json!({
+            "schema": "tv-multilayer-qat-bundle/v1",
+            "arm": arm_name,
+            "layer_count": layer_entries.len(),
+            "bundle_sha256": all_layers_sha.to_hex(),
+            "layers": layer_entries,
+        });
+        let ml_index_bytes = serde_json::to_vec_pretty(&ml_index).map_err(|e| {
+            CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "tv-train quant-recover",
+                format!("serialize multilayer_tensors.json: {e}"),
+            )
+        })?;
+
+        let mut vid_input = Vec::with_capacity(arm_name.len() + 32);
+        vid_input.extend_from_slice(arm_name.as_bytes());
+        vid_input.extend_from_slice(all_layers_sha.as_bytes());
+        let vid = Digest::hash_domain("quant_recover_multilayer_arm", &vid_input);
         let sealed = seal_sym_int_tvqpack_package(
             &dir,
             "multilayer_ste_lora_qat",
@@ -737,12 +865,16 @@ pub fn train_and_seal_real_multilayer_four_arms(
             sym.scales_f16_le,
             sym.packed_codes,
         )?;
+        fs::write(dir.join("multilayer_tensors.bin"), &all_layers_bin)
+            .map_err(|e| CoreError::IoError(format!("write multilayer_tensors.bin: {e}")))?;
+        fs::write(dir.join("multilayer_tensors.json"), &ml_index_bytes)
+            .map_err(|e| CoreError::IoError(format!("write multilayer_tensors.json: {e}")))?;
         Ok((dir, sealed.root_digest))
     };
-    let (m_dir, m_root) = seal_arm("master", &saved_m)?;
-    let (p_dir, p_root) = seal_arm("ptq", &saved_p)?;
-    let (s_dir, s_root) = seal_arm("short_ctrl", &saved_short)?;
-    let (f_dir, f_root) = seal_arm("full_rec", &saved_full)?;
+    let (m_dir, m_root) = seal_arm("master", &saved_m, &inter_master_saved)?;
+    let (p_dir, p_root) = seal_arm("ptq", &saved_p, &inter_ptq_saved)?;
+    let (s_dir, s_root) = seal_arm("short_ctrl", &saved_short, &inter_short_saved)?;
+    let (f_dir, f_root) = seal_arm("full_rec", &saved_full, &inter_full_saved)?;
 
     let total_elems: usize = targets.iter().map(|t| t.weights.len()).sum();
     let ml_receipt = MultiLayerQatReceipt {
@@ -965,6 +1097,83 @@ mod tests {
             rep.net_reloaded_nll_gain > 0.0,
             "expected positive reloaded recovery gain: {rep:?}"
         );
+
+        // Audit-19 T02 negative control: verify ALL 5 layers are persisted inside `full_rec`,
+        // and doubling the 4 intermediate layers (`o_proj`, `down_proj`) MUST change BOTH
+        // `full_rec/multilayer_tensors.bin` AND `full_rec`'s sealed TVQPACK `root_digest`!
+        let ml_bin_orig = fs::read(out_dir.join("packages/full_rec/multilayer_tensors.bin")).unwrap();
+        let ml_idx_orig: serde_json::Value = serde_json::from_slice(
+            &fs::read(out_dir.join("packages/full_rec/multilayer_tensors.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ml_idx_orig["layer_count"].as_u64(), Some(5));
+        let root_orig = rep.arms[&tensvode_quant_recovery::RecoveryArmKind::FullRecovered]
+            .package_root_digest;
+
+        let hf_pert = root.join("hf_perturbed");
+        let out_pert = root.join("out_perturbed");
+        write_tiny_2layer_hf(&hf_pert);
+        // Double the 4 intermediate matrices (`o_proj`, `down_proj`) while leaving `lm_head.weight` untouched.
+        let st_raw = fs::read(hf_pert.join("model.safetensors")).unwrap();
+        let hdr_len = u64::from_le_bytes(st_raw[..8].try_into().unwrap()) as usize;
+        let hdr: serde_json::Value =
+            serde_json::from_slice(&st_raw[8..8 + hdr_len]).unwrap();
+        let mut st_mut = st_raw.clone();
+        for name in [
+            "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+            "model.layers.1.self_attn.o_proj.weight",
+            "model.layers.1.mlp.down_proj.weight",
+        ] {
+            let offs = hdr[name]["data_offsets"].as_array().unwrap();
+            let s0 = 8 + hdr_len + offs[0].as_u64().unwrap() as usize;
+            let s1 = 8 + hdr_len + offs[1].as_u64().unwrap() as usize;
+            for chunk in st_mut[s0..s1].chunks_exact_mut(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * 2.0;
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        fs::write(hf_pert.join("model.safetensors"), &st_mut).unwrap();
+
+        execute_tv_train_args(&[
+            "tv-train".into(),
+            "quant-recover".into(),
+            "--base-model".into(),
+            hf_pert.to_string_lossy().into(),
+            "--base-source".into(),
+            "locked-safetensors".into(),
+            "--out".into(),
+            out_pert.to_string_lossy().into(),
+            "--bits".into(),
+            "4".into(),
+            "--group-size".into(),
+            "16".into(),
+            "--lora-rank".into(),
+            "4".into(),
+            "--steps".into(),
+            "6".into(),
+            "--backend".into(),
+            "cpu".into(),
+            "--worker-test-filter".into(),
+            "quant_recover_qat_multilayer::tests::g3_multilayer_hf_ste_lora_qat_recovery_and_subprocess_reload".into(),
+        ])
+        .unwrap();
+        let ml_bin_pert =
+            fs::read(out_pert.join("packages/full_rec/multilayer_tensors.bin")).unwrap();
+        let rep_pert: RecoveryComparisonReport =
+            serde_json::from_slice(&fs::read(out_pert.join("quant_recovery_report.json")).unwrap())
+                .unwrap();
+        let root_pert = rep_pert.arms[&tensvode_quant_recovery::RecoveryArmKind::FullRecovered]
+            .package_root_digest;
+        assert_ne!(
+            ml_bin_orig, ml_bin_pert,
+            "T02: perturbing 4 intermediate layers must change persisted multilayer_tensors.bin"
+        );
+        assert_ne!(
+            root_orig, root_pert,
+            "T02: perturbing 4 intermediate layers must change full_rec sealed TVQPACK root_digest"
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

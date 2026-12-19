@@ -237,7 +237,14 @@ pub fn train_jev_mor_v2_head(
     steps_n: usize,
     lr: f32,
 ) -> CoreResult<(JevMoRDecisionHead, f32, f32, Option<f32>)> {
-    let mut head = JevMoRDecisionHead::try_new_zero_init(hidden_dim, action_dim, 1.0, 0.35)?;
+    // Deterministic seeded symmetry-breaking initialization across all 8 MoR experts (`T05`).
+    let mut head = JevMoRDecisionHead::try_new_seeded(
+        hidden_dim,
+        action_dim,
+        1.0,
+        0.35,
+        0x4A45_565F_4D4F_5232,
+    )?;
     let cand_basis: Vec<Vec<f32>> = (0..action_dim)
         .map(|i| {
             let mut v = vec![0.0_f32; action_dim];
@@ -314,7 +321,7 @@ pub fn train_jev_mor_v2_head(
                 .sum();
             for e in 0..NUM_JEV_DOMAIN_OBJECTIVES {
                 let d_z = gate[e] * (expert_dots[e] - mean_edot) / head.gate_temp;
-                let rg = lr * 0.25 * d_z * inv_n;
+                let rg = lr * 0.5 * d_z * inv_n;
                 head.router_bias[e] -= rg;
                 let r_off = e * hidden_dim;
                 for (j, &h_j) in row.hidden.iter().enumerate() {
@@ -782,5 +789,69 @@ mod tests {
                 .unwrap();
             assert_eq!(dec.best_index, row.chosen_index, "step={}", row.step_id);
         }
+
+        // Audit-19 T05: verify all 8 MoR experts broke symmetry (8 distinct weight slices),
+        // router weights are non-uniform, expert ablation causes measurable delta, and HeadBundle
+        // export/reload matches bit-for-bit.
+        let stride = head.action_dim * head.hidden_dim;
+        let mut unique_experts = std::collections::BTreeSet::new();
+        for e in 0..super::NUM_JEV_DOMAIN_OBJECTIVES {
+            let bits: Vec<u32> = head.expert_proj[e * stride..(e + 1) * stride]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect();
+            unique_experts.insert(bits);
+        }
+        assert_eq!(
+            unique_experts.len(),
+            super::NUM_JEV_DOMAIN_OBJECTIVES,
+            "T05: all 8 JEV-MoR experts must remain distinct after training"
+        );
+
+        let req0 = BoundedDecisionRequest {
+            candidate_embeddings: Vec::new(),
+            candidate_labels: rows[0].candidate_actions.clone(),
+            act_min_confidence: Some(0.5),
+            escalate_threshold: Some(0.5),
+        };
+        let dec0 = head.prejudge_bounded(&rows[0].hidden, &req0).unwrap();
+        let rw = dec0.domain_scores.router_weights;
+        let rw_min = rw.iter().copied().fold(f32::INFINITY, f32::min);
+        let rw_max = rw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            rw_max - rw_min > 1e-4,
+            "T05: router weights must be non-uniform, got {rw:?}"
+        );
+
+        // Expert ablation: zeroing the highest-weighted expert must change output probabilities.
+        let top_e = rw
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i)
+            .unwrap();
+        let mut ablated = head.clone();
+        for v in &mut ablated.expert_proj[top_e * stride..(top_e + 1) * stride] {
+            *v = 0.0;
+        }
+        let dec_abl = ablated.prejudge_bounded(&rows[0].hidden, &req0).unwrap();
+        let delta: f32 = dec0
+            .probs
+            .iter()
+            .zip(dec_abl.probs.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            delta > 1e-5,
+            "T05: ablating top expert {top_e} must produce measurable probability delta, got {delta}"
+        );
+
+        // Export/reload parity through HeadBundle.
+        let bundle = head
+            .to_head_bundle("t05_test", "base", "graph", "obs", "test")
+            .unwrap();
+        let reloaded = JevMoRDecisionHead::from_head_bundle(&bundle).unwrap();
+        let dec_rel = reloaded.prejudge_bounded(&rows[0].hidden, &req0).unwrap();
+        assert_eq!(dec0.probs, dec_rel.probs);
     }
 }
