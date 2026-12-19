@@ -116,6 +116,13 @@ impl MetalResidentInkling2Session {
         Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
     }
 
+    pub fn prefill_loop1_tokens_batch_and_hidden(
+        &mut self,
+        _token_ids: &[u32],
+    ) -> Result<Vec<f32>, String> {
+        Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
+    }
+
     pub fn set_pass1_to_pass2_writeback(
         &mut self,
         _gate_scalar: f32,

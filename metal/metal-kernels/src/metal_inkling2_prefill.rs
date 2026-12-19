@@ -59,6 +59,100 @@ impl MetalResidentInkling2Session {
         Ok(())
     }
 
+    /// Runs ONLY prelude + Loop-1 (`0..loop_end`, 18 layers, zero pass 2/3, zero postlude, zero
+    /// 200K LM head) across `token_ids` using batched Metal prefill tiles in a single concurrent
+    /// command buffer per tile, returning the final token's RMS-normalized Loop-1 hidden state
+    /// (`n_embd` FP32 values) from shared unified memory.
+    pub fn prefill_loop1_tokens_batch_and_hidden(
+        &mut self,
+        token_ids: &[u32],
+    ) -> Result<Vec<f32>, String> {
+        if token_ids.is_empty() {
+            return Err("prefill_loop1_tokens_batch_and_hidden requires at least one token".into());
+        }
+        if token_ids.len() == 1 || !supports_tiled_prefill(&self.cfg) {
+            let last_idx = token_ids.len() - 1;
+            let mut out = Vec::new();
+            for (idx, &tok) in token_ids.iter().enumerate() {
+                let h = self.step_token_loop1_hidden_no_lm_head(tok)?;
+                if idx == last_idx {
+                    out = h;
+                }
+            }
+            return Ok(out);
+        }
+        if self.p_state.is_none() {
+            self.p_state = Some(init_prefill_state(&self.device, &self.cfg)?);
+        }
+        let tile = self.prefill_tile_size();
+        let total = token_ids.len();
+        if self.seq_pos + total > self.cfg.max_seq_len {
+            return Err("Inkling2 session exceeded max_seq_len".to_string());
+        }
+        self.ensure_global_kv_capacity(self.seq_pos + total)?;
+
+        let mut offset = 0_usize;
+        let mut last_m = 0_usize;
+        while offset < total {
+            let end = (offset + tile).min(total);
+            let chunk = &token_ids[offset..end];
+            let m = chunk.len();
+            let is_last = end == total;
+            let p_state = self
+                .p_state
+                .as_ref()
+                .ok_or_else(|| "Inkling2 prefill state uninitialized".to_string())?;
+            // SAFETY: `p_state.scratch.token_ids` holds at least `tile` u32s.
+            unsafe {
+                let dst = p_state.scratch.token_ids.contents().as_ptr().cast::<u32>();
+                for (i, &tok) in chunk.iter().enumerate() {
+                    *dst.add(i) = tok;
+                }
+            }
+            let cmd_buf = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| "commandBuffer returned nil".to_string())?;
+            // SAFETY: `cmd_buf` is valid; dispatch type 1 = MTLDispatchTypeConcurrent.
+            let encoder: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*cmd_buf, computeCommandEncoderWithDispatchType: 1_usize] };
+            let encoder = encoder
+                .ok_or_else(|| "computeCommandEncoderWithDispatchType returned nil".to_string())?;
+
+            self.encode_prefill_tile_loop1_only(p_state, &encoder, m, self.seq_pos, is_last);
+
+            // SAFETY: `encoder` is active.
+            unsafe {
+                let _: () = msg_send![&*encoder, endEncoding];
+            }
+            cmd_buf.commit();
+            cmd_buf.waitUntilCompleted();
+            check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
+            self.seq_pos += m;
+            last_m = m;
+            offset = end;
+        }
+
+        let p_state = self
+            .p_state
+            .as_ref()
+            .ok_or_else(|| "Inkling2 prefill state uninitialized".to_string())?;
+        let n_embd = self.cfg.n_embd;
+        let mut hidden = vec![0.0_f32; n_embd];
+        // SAFETY: `p_state.scratch.ffn_normed` is StorageModeShared with >= `last_m * n_embd` f32s and GPU completed.
+        unsafe {
+            let src = p_state
+                .scratch
+                .ffn_normed
+                .contents()
+                .as_ptr()
+                .cast::<f32>()
+                .add((last_m - 1) * n_embd);
+            core::ptr::copy_nonoverlapping(src, hidden.as_mut_ptr(), n_embd);
+        }
+        Ok(hidden)
+    }
+
     /// Returns the shared GPU buffer holding `[m, 4, n_embd]` captured taps from the most recent
     /// `prefill_tile(..., capture_taps = true)` call.
     pub(crate) fn prefill_taps_mtl_buffer(&self) -> Option<&MtlBuf> {
@@ -905,6 +999,92 @@ impl MetalResidentInkling2Session {
             );
             memory_barrier(encoder);
             self.maybe_capture_p_tap(p_state, encoder, visit, &sc.ffn_normed, batch_m, true);
+        }
+    }
+
+    fn encode_prefill_tile_loop1_only(
+        &self,
+        p_state: &Ink2PrefillState,
+        encoder: &AnyObject,
+        batch_m: usize,
+        start_pos: usize,
+        norm_output: bool,
+    ) {
+        let sc = &p_state.scratch;
+        let n_embd = self.cfg.n_embd;
+        let start = self.cfg.loop_start;
+        let end = self.cfg.loop_end;
+
+        let emb_p = Ink2PEmbdParams {
+            n_embd: n_embd as u32,
+            blocks: n_embd.div_ceil(32) as u32,
+            batch_m: batch_m as u32,
+            eps: self.cfg.rms_norm_eps,
+        };
+        let tg_m = mtl_sz(batch_m, 1);
+        let tptg256 = mtl_sz(256, 1);
+        // SAFETY: active encoder; buffers remain alive past completion.
+        unsafe {
+            let _: () = msg_send![encoder, setComputePipelineState: &*self.v_psos.embd_q8_norm];
+            let _: () =
+                msg_send![encoder, setBuffer: &*sc.token_ids, offset: 0_usize, atIndex: 0_usize];
+            let _: () =
+                msg_send![encoder, setBuffer: &*self.token_embd, offset: 0_usize, atIndex: 1_usize];
+            let _: () = msg_send![encoder, setBuffer: &*self.token_embd_norm, offset: 0_usize, atIndex: 2_usize];
+            let _: () = msg_send![encoder, setBuffer: &*sc.cur, offset: 0_usize, atIndex: 3_usize];
+            let _: () = msg_send![
+                encoder,
+                setBytes: core::ptr::from_ref(&emb_p).cast::<c_void>(),
+                length: core::mem::size_of::<Ink2PEmbdParams>(),
+                atIndex: 4_usize
+            ];
+            let _: () =
+                msg_send![encoder, dispatchThreadgroups: tg_m, threadsPerThreadgroup: tptg256];
+        }
+        memory_barrier(encoder);
+
+        let mut n_blocks = 0_usize;
+        for ip in 0..start {
+            self.encode_prefill_layer(
+                p_state,
+                encoder,
+                ip,
+                ip,
+                start_pos,
+                batch_m,
+                &mut n_blocks,
+                None,
+                0,
+            );
+        }
+        for ip in start..end {
+            self.encode_prefill_layer(
+                p_state,
+                encoder,
+                ip,
+                ip,
+                start_pos,
+                batch_m,
+                &mut n_blocks,
+                None,
+                0,
+            );
+        }
+
+        if norm_output {
+            self.encode_p_rmsnorm(
+                encoder,
+                &sc.cur,
+                n_embd,
+                0,
+                Some((&self.output_norm, 0)),
+                &sc.ffn_normed,
+                n_embd,
+                0,
+                batch_m,
+                self.cfg.rms_norm_eps,
+            );
+            memory_barrier(encoder);
         }
     }
 }

@@ -38,6 +38,16 @@ use crate::vision_gguf::{MmprojGgufVisionEncoder, discover_sibling_mmproj};
 
 static NEXT_INKLING2_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Result of single-pass Loop-1 (`pass == 0`) hidden extraction with optional Zone-A prefix reuse.
+#[derive(Clone, Debug)]
+pub struct Inkling2Loop1HiddenOutcome {
+    pub hidden: Vec<f32>,
+    pub used_resident_gpu: bool,
+    pub prompt_tokens: usize,
+    pub cached_prefix_tokens: usize,
+    pub loop_passes_executed: u8,
+}
+
 /// Fast header-only probe returning `true` iff `path` is a valid GGUF artifact with
 /// `general.architecture == "inkling2_loop"`.
 #[must_use]
@@ -1713,22 +1723,72 @@ impl Inkling2GgufEngine {
     ///
     /// Returns `(hidden_f32[embedding_length], used_resident_gpu)`.
     pub fn extract_loop1_decision_hidden(&self, prompt: &str) -> CoreResult<(Vec<f32>, bool)> {
-        let mut token_ids: Vec<u32> = self.encode_text(prompt)?.into_iter().map(|t| t.0).collect();
-        if token_ids.is_empty() {
-            token_ids.push(1);
+        let out = self.extract_loop1_decision_hidden_with_zone_a(&[], prompt)?;
+        Ok((out.hidden, out.used_resident_gpu))
+    }
+
+    /// Pins a Zone-A prefix string in the resident GPU's L1 prefix checkpoint slot so subsequent
+    /// `StateTick` frames can roll back in O(1) and incrementally prefill only the Zone-C delta.
+    /// Returns `(zone_a_tokens, pinned_on_gpu_tokens)`.
+    pub fn pin_zone_a_prefix_text(&self, zone_a_text: &str) -> CoreResult<(Vec<u32>, usize)> {
+        if zone_a_text.is_empty() {
+            return Ok((Vec::new(), 0));
         }
-        const MAX_REFLEX_TOKENS: usize = 64;
-        if token_ids.len() > MAX_REFLEX_TOKENS {
-            let drain = token_ids.len() - MAX_REFLEX_TOKENS;
-            token_ids.drain(..drain);
+        let tokens: Vec<u32> = self
+            .encode_text(zone_a_text)?
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        if tokens.is_empty() {
+            return Ok((Vec::new(), 0));
         }
+        if let Some(gpu) = self.resident_gpu.as_ref() {
+            let _lease = gpu.acquire_session_lease()?;
+            let pinned = gpu.pin_zone_a_prefix_tokens(&tokens)?;
+            return Ok((tokens, pinned));
+        }
+        Ok((tokens, 0))
+    }
+
+    /// Extracts a single-pass Loop-1 (`pass == 0`, 18 layers, zero LM-head) hidden state with
+    /// optional O(1) Zone-A L1 prefix cache reuse and batched Metal Loop-1 prefill over Zone-C.
+    pub fn extract_loop1_decision_hidden_with_zone_a(
+        &self,
+        zone_a_tokens: &[u32],
+        zone_c_prompt: &str,
+    ) -> CoreResult<Inkling2Loop1HiddenOutcome> {
+        let mut zone_c_tokens: Vec<u32> = self
+            .encode_text(zone_c_prompt)?
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        if zone_c_tokens.is_empty() {
+            zone_c_tokens.push(1);
+        }
+        const MAX_REFLEX_DELTA_TOKENS: usize = 64;
+        if zone_c_tokens.len() > MAX_REFLEX_DELTA_TOKENS {
+            let drain = zone_c_tokens.len() - MAX_REFLEX_DELTA_TOKENS;
+            zone_c_tokens.drain(..drain);
+        }
+        let total_tokens = zone_a_tokens.len() + zone_c_tokens.len();
 
         if let Some(gpu) = self.resident_gpu.as_ref() {
             let _lease = gpu.acquire_session_lease()?;
-            gpu.reset_state()?;
-            let hidden = gpu.step_loop1_hidden_for_prompt(&token_ids)?;
-            let _ = gpu.reset_state();
-            return Ok((hidden, true));
+            let (hidden, cached_prefix_tokens) = if zone_a_tokens.is_empty() {
+                gpu.reset_state()?;
+                let h = gpu.step_loop1_hidden_for_prompt(&zone_c_tokens)?;
+                let _ = gpu.reset_state();
+                (h, 0)
+            } else {
+                gpu.eval_loop1_hidden_with_zone_a(zone_a_tokens, &zone_c_tokens)?
+            };
+            return Ok(Inkling2Loop1HiddenOutcome {
+                hidden,
+                used_resident_gpu: true,
+                prompt_tokens: total_tokens,
+                cached_prefix_tokens,
+                loop_passes_executed: 1,
+            });
         }
 
         if self.layers.len() < self.meta.block_count {
@@ -1737,6 +1797,9 @@ impl Inkling2GgufEngine {
             ));
         }
 
+        let mut token_ids = Vec::with_capacity(total_tokens);
+        token_ids.extend_from_slice(zone_a_tokens);
+        token_ids.extend_from_slice(&zone_c_tokens);
         let mut sess = self.start_chat_session();
         let last_idx = token_ids.len() - 1;
         let mut final_hidden = Vec::new();
@@ -1753,7 +1816,13 @@ impl Inkling2GgufEngine {
                 "Inkling2 host compose_step_token produced empty hidden state",
             ));
         }
-        Ok((final_hidden, false))
+        Ok(Inkling2Loop1HiddenOutcome {
+            hidden: final_hidden,
+            used_resident_gpu: false,
+            prompt_tokens: total_tokens,
+            cached_prefix_tokens: 0,
+            loop_passes_executed: 1,
+        })
     }
 
     /// Configures Stage 2b in-loop gated residual writeback (`pass=1 -> pass=2`) on the active

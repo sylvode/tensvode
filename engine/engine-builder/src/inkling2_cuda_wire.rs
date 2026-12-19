@@ -649,6 +649,37 @@ impl CudaResidentInkling2Driver {
         Ok(hidden)
     }
 
+    pub(crate) fn pin_zone_a_prefix_tokens(&self, zone_a_tokens: &[u32]) -> CoreResult<usize> {
+        // Honest accounting: CUDA resident session currently does not snapshot causal short-conv
+        // histories for O(1) rollback; report 0 pinned tokens until GPU conv-hist checkpoints land.
+        let _ = zone_a_tokens;
+        Ok(0)
+    }
+
+    pub(crate) fn eval_loop1_hidden_with_zone_a(
+        &self,
+        zone_a_tokens: &[u32],
+        zone_c_tokens: &[u32],
+    ) -> CoreResult<(Vec<f32>, usize)> {
+        if zone_c_tokens.is_empty() {
+            return Err(CoreError::Config(
+                "eval_loop1_hidden_with_zone_a requires non-empty zone_c_tokens",
+            ));
+        }
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident CUDA mutex poisoned",
+        })?;
+        guard.last_first_token = None;
+        guard.session.reset_state()?;
+        let mut combined = Vec::with_capacity(zone_a_tokens.len() + zone_c_tokens.len());
+        combined.extend_from_slice(zone_a_tokens);
+        combined.extend_from_slice(zone_c_tokens);
+        let hidden = guard.session.step_loop1_hidden_for_prompt(&combined)?;
+        guard.cached_tokens.clear();
+        Ok((hidden, 0))
+    }
+
     pub(crate) fn set_pass1_to_pass2_writeback(
         &self,
         gate_scalar: f32,

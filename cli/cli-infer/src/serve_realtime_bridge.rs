@@ -592,6 +592,13 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
             .lock()
             .map_err(|_| CoreError::IoError("chat slot lock poisoned".to_string()))?;
         slot.params = params.clone();
+        let snap = self.state.active_payload();
+        self.state.decisions.pin_session_zone_a(
+            rt_session_id,
+            &snap.backend,
+            params.system_prompt.as_deref(),
+            params.shared_prefix_hint.as_deref(),
+        );
         Ok(())
     }
 

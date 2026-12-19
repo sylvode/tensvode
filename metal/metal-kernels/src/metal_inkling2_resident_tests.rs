@@ -748,3 +748,226 @@ fn apple_silicon_splitkv_flash_decode_matches_reference_at_1280_ctx() {
         "Split-KV M=4 verify at pos=1280 must match single-TG reference exactly"
     );
 }
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+#[test]
+fn metal_inkling2_batched_loop1_prefill_matches_serial_and_zone_a_rollback() {
+    struct Loop1Rng(u64);
+    impl Loop1Rng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (self.0 >> 32) as u32
+        }
+        fn f32s(&mut self, n: usize, scale: f32) -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    let u = (self.next_u32() as f32) / (u32::MAX as f32);
+                    (u * 2.0 - 1.0) * scale
+                })
+                .collect()
+        }
+        fn q8(&mut self, rows: usize, cols: usize) -> Vec<u8> {
+            let blocks = cols / 32;
+            let mut out = vec![0_u8; rows * blocks * 34];
+            for r in 0..rows {
+                for b in 0..blocks {
+                    let off = (r * blocks + b) * 34;
+                    out[off..off + 2].copy_from_slice(&0x2900_u16.to_le_bytes());
+                    for j in 0..32 {
+                        let q = ((self.next_u32() % 21) as i8) - 10;
+                        out[off + 2 + j] = q as u8;
+                    }
+                }
+            }
+            out
+        }
+        fn nvfp4(&mut self, rows: usize, cols: usize) -> Vec<u8> {
+            let blocks = cols / 64;
+            let mut out = vec![0_u8; rows * blocks * 36];
+            for r in 0..rows {
+                for b in 0..blocks {
+                    let off = (r * blocks + b) * 36;
+                    for s in 0..4 {
+                        out[off + s] = 0x38;
+                    }
+                    for j in 0..32 {
+                        out[off + 4 + j] = (self.next_u32() & 0xFF) as u8;
+                    }
+                }
+            }
+            out
+        }
+    }
+    let mut rng = Loop1Rng(0xA0AA_1009_BEEF);
+    let cfg = Inkling2ResidentConfig {
+        block_count: 4,
+        loop_start: 1,
+        loop_end: 3,
+        loop_count: 3,
+        loop_gate_rank: 16,
+        attn_res_block_size: 2,
+        n_embd: 64,
+        n_ff_exp: 64,
+        n_expert: 4,
+        n_expert_used: 2,
+        n_head: 2,
+        n_head_kv: 2,
+        head_dim: 32,
+        d_rel: 16,
+        rel_extent: 8,
+        sliding_window: 8,
+        shortconv_l_cache: 4,
+        vocab_size_unpadded: 32,
+        max_seq_len: 128,
+        rms_norm_eps: 1e-6,
+        qk_clip: 8.0,
+        rel_clip: 8.0,
+        log_scale_floor: 32,
+        log_scale_alpha: 0.0,
+        expert_weights_scale: 1.0,
+        situ_beta: 2.0,
+        situ_linear_beta: 2.0,
+        final_logit_softcapping: 0.0,
+    };
+    let n_embd = cfg.n_embd;
+    let q_dim = cfg.n_head * cfg.head_dim;
+    let kv_dim = cfg.n_head_kv * cfg.head_dim;
+    let r_dim = cfg.n_head * cfg.d_rel;
+    let mut layers = Vec::with_capacity(cfg.block_count);
+    for i in 0..cfg.block_count {
+        let is_swa = i != 3;
+        layers.push(Inkling2LayerUpload {
+            is_swa,
+            attn_res_query: (i > 0).then(|| rng.f32s((if is_swa { 1 } else { 3 }) * n_embd, 0.2)),
+            attn_norm_swa: is_swa.then(|| vec![1.0_f32; n_embd]),
+            attn_q_inp_norm: (!is_swa).then(|| vec![1.0_f32; n_embd]),
+            attn_k_inp_norm: (!is_swa).then(|| vec![1.0_f32; n_embd]),
+            attn_v_inp_norm: (!is_swa).then(|| vec![1.0_f32; n_embd]),
+            attn_k_conv_proj: (!is_swa)
+                .then(|| rng.f32s(cfg.shortconv_l_cache * cfg.n_head_kv * n_embd, 0.2)),
+            attn_v_conv_proj: (!is_swa)
+                .then(|| rng.f32s(cfg.shortconv_l_cache * cfg.n_head_kv * n_embd, 0.2)),
+            wq_q8: rng.q8(q_dim, n_embd),
+            wk_q8: rng.q8(kv_dim, n_embd),
+            wv_q8: rng.q8(kv_dim, n_embd),
+            wo_q8: rng.q8(n_embd, q_dim),
+            wqkv_gate_q8: rng.q8(q_dim, n_embd),
+            attn_rel_q8: rng.q8(r_dim, n_embd),
+            attn_sink_proj: rng.f32s(cfg.n_head * n_embd, 0.1),
+            attn_q_clip: vec![1.0_f32; q_dim],
+            attn_rel_clip: vec![1.0_f32; r_dim],
+            attn_rel_bias: rng.f32s(cfg.rel_extent * cfg.d_rel, 0.1),
+            attn_k_conv: rng.f32s(kv_dim * cfg.shortconv_l_cache, 0.2),
+            attn_v_conv: rng.f32s(kv_dim * cfg.shortconv_l_cache, 0.2),
+            attn_post_conv: rng.f32s(n_embd * cfg.shortconv_l_cache, 0.2),
+            ffn_res_query: rng.f32s(n_embd, 0.2),
+            ffn_norm: vec![1.0_f32; n_embd],
+            ffn_gate_inp: rng.f32s(cfg.n_expert * n_embd, 0.2),
+            exp_probs_b: Some(rng.f32s(cfg.n_expert, 0.1)),
+            ffn_gate_up_kind: Ink2MoeQuantKind::Nvfp4,
+            ffn_gate_up_bytes: rng.nvfp4(cfg.n_expert * 2 * cfg.n_ff_exp, n_embd),
+            ffn_gate_up_scales: vec![1.0_f32; cfg.n_expert],
+            ffn_down_kind: Ink2MoeQuantKind::Nvfp4,
+            ffn_down_bytes: rng.nvfp4(cfg.n_expert * n_embd, cfg.n_ff_exp),
+            ffn_down_scales: vec![1.0_f32; cfg.n_expert],
+            ffn_post_conv: rng.f32s(n_embd * cfg.shortconv_l_cache, 0.2),
+        });
+    }
+    let mut loop_layers = Vec::with_capacity(cfg.loop_end - cfg.loop_start);
+    for _ in cfg.loop_start..cfg.loop_end {
+        loop_layers.push(Inkling2LoopLayerUpload {
+            msg_query: rng.f32s(4 * n_embd, 0.2),
+            ctrl_down: core::array::from_fn(|_| rng.f32s(cfg.loop_gate_rank * 2 * n_embd, 0.1)),
+            ctrl_gain: core::array::from_fn(|_| rng.f32s(n_embd * cfg.loop_gate_rank, 0.1)),
+            ctrl_forget: core::array::from_fn(|_| rng.f32s(n_embd * cfg.loop_gate_rank, 0.1)),
+        });
+    }
+    let upload = Inkling2ModelUpload {
+        config: cfg,
+        token_embd_q8: rng.q8(32, n_embd),
+        token_embd_norm: vec![1.0_f32; n_embd],
+        output_weight_q8: rng.q8(32, n_embd),
+        output_norm: vec![1.0_f32; n_embd],
+        output_res_query: rng.f32s(n_embd, 0.2),
+        layers,
+        loop_layers,
+    };
+
+    let mut sess = MetalResidentInkling2Session::new(upload).unwrap();
+    let zone_a: [u32; 6] = [1, 3, 5, 7, 9, 11];
+    let zone_c: [u32; 8] = [2, 4, 6, 8, 10, 12, 14, 16];
+    let mut full = Vec::new();
+    full.extend_from_slice(&zone_a);
+    full.extend_from_slice(&zone_c);
+
+    // Reference: serial token-by-token Loop-1 hidden extraction.
+    let mut serial_h = Vec::new();
+    for &tok in &full {
+        serial_h = sess.step_token_loop1_hidden_no_lm_head(tok).unwrap();
+    }
+
+    // Batched: pin Zone-A checkpoint, O(1) rollback, then batched Loop-1 prefill on Zone-C!
+    sess.reset_state();
+    sess.prefill_tokens_batch(&zone_a).unwrap();
+    let mut ckpt: Option<Inkling2PrefixCheckpoint> = None;
+    sess.save_prefix_checkpoint(&mut ckpt, None).unwrap();
+    let ckpt = ckpt.unwrap();
+
+    // Tick 1: batched Zone-C delta
+    let batch_h1 = sess.prefill_loop1_tokens_batch_and_hidden(&zone_c).unwrap();
+    // Tick 2: O(1) rollback to Zone-A then batched Zone-C delta again (must be bit-exact!)
+    let restored = sess.restore_prefix_checkpoint(&ckpt, None).unwrap();
+    assert_eq!(restored, zone_a.len());
+    let batch_h2 = sess.prefill_loop1_tokens_batch_and_hidden(&zone_c).unwrap();
+    // Negative control: O(1) rollback to Zone-A then DIFFERENT Zone-C delta must change hidden!
+    let restored2 = sess.restore_prefix_checkpoint(&ckpt, None).unwrap();
+    assert_eq!(restored2, zone_a.len());
+    let zone_c_alt: [u32; 8] = [17, 19, 21, 23, 25, 27, 29, 31];
+    let batch_h_alt = sess
+        .prefill_loop1_tokens_batch_and_hidden(&zone_c_alt)
+        .unwrap();
+
+    let max_diff_serial = serial_h
+        .iter()
+        .zip(batch_h1.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    let dot: f64 = serial_h
+        .iter()
+        .zip(batch_h1.iter())
+        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+        .sum();
+    let n_s: f64 = serial_h
+        .iter()
+        .map(|&a| f64::from(a) * f64::from(a))
+        .sum::<f64>()
+        .sqrt();
+    let n_b: f64 = batch_h1
+        .iter()
+        .map(|&b| f64::from(b) * f64::from(b))
+        .sum::<f64>()
+        .sqrt();
+    let cosine = dot / (n_s * n_b).max(1e-12);
+    let max_diff_rollback = batch_h1
+        .iter()
+        .zip(batch_h2.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    let max_diff_alt = batch_h1
+        .iter()
+        .zip(batch_h_alt.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        cosine > 0.9995 && max_diff_serial < 0.02,
+        "batched Loop-1 FP16 prefill drifted from serial Loop-1 FP32: cosine={cosine} max_diff={max_diff_serial}"
+    );
+    assert!(
+        max_diff_rollback <= 1e-6,
+        "O(1) Zone-A rollback tick2 drifted from tick1: max_diff={max_diff_rollback}"
+    );
+    assert!(
+        max_diff_alt > 0.05,
+        "negative control failed: different Zone-C delta produced near-identical hidden (max_diff={max_diff_alt})"
+    );
+}

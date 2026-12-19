@@ -35,12 +35,15 @@ pub(super) struct ExtendedServeIdentityDigests {
     pub abliteration_patch_sha256: Option<String>,
 }
 
-/// Per-session Zone C ephemeral perception tick tracker for `StateTick (0x11)`.
+/// Per-session Zone A / Zone C ephemeral perception tick tracker for `StateTick (0x11)`.
 #[derive(Clone, Debug, Default)]
 struct EphemeralTickState {
     last_frame_rev: u64,
     zone_c_rewrites: u64,
     last_partial_text: String,
+    zone_a_prefix_text: String,
+    zone_a_tokens: Vec<u32>,
+    zone_c_start_pos: usize,
 }
 
 /// Resident System-1 `JevMoRDecisionHead` runtime attached to [`ServerState`].
@@ -148,6 +151,41 @@ impl LiveDecisionRuntime {
         }
     }
 
+    /// Pins Zone-A system/shared prefix in L1 KV cache on `SessionInit` so subsequent `StateTick`
+    /// frames can roll back in O(1) to `zone_c_start_pos` and prefill only the Zone-C delta.
+    pub(crate) fn pin_session_zone_a(
+        &self,
+        rt_session_id: &str,
+        backend: &ServeBackend,
+        system_prompt: Option<&str>,
+        shared_prefix_hint: Option<&str>,
+    ) {
+        let sys = system_prompt.map(str::trim).filter(|s| !s.is_empty());
+        let hint = shared_prefix_hint.map(str::trim).filter(|s| !s.is_empty());
+        let prefix_text = match (sys, hint) {
+            (Some(s), Some(h)) => format!("{s}\n{h}\n"),
+            (Some(s), None) => format!("{s}\n"),
+            (None, Some(h)) => format!("{h}\n"),
+            (None, None) => String::new(),
+        };
+        let (tokens, pinned_len) = if prefix_text.is_empty() {
+            (Vec::new(), 0)
+        } else {
+            match backend {
+                ServeBackend::Inkling2(engine) => engine
+                    .pin_zone_a_prefix_text(&prefix_text)
+                    .unwrap_or_else(|_| (Vec::new(), 0)),
+                _ => (Vec::new(), 0),
+            }
+        };
+        if let Ok(mut map) = self.tick_sessions.lock() {
+            let entry = map.entry(rt_session_id.to_string()).or_default();
+            entry.zone_a_prefix_text = prefix_text;
+            entry.zone_a_tokens = tokens;
+            entry.zone_c_start_pos = pinned_len;
+        }
+    }
+
     /// Evaluates an incoming `StateTick` (`0x11`) ephemeral perception frame on Loop-1, updating
     /// the session's Zone C perception ring (`frame_rev`) and returning `JevPreJudge` (`0x12`)
     /// plus an optional 1-line-per-action `ActionStreamLine` (`0x13`).
@@ -179,12 +217,15 @@ impl LiveDecisionRuntime {
             .get("partial_text")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let ax_delta = val
-            .get("ax_delta")
-            .map(Value::to_string)
-            .unwrap_or_default();
+        // Prioritize `as_str()` so compact string `ax_delta` avoids redundant JSON quote tokens,
+        // while staying 100% backward-compatible with legacy JSON object `ax_delta`.
+        let ax_delta = match val.get("ax_delta") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
 
-        let zone_c_rewrites = {
+        let (zone_c_rewrites, zone_a_tokens, zone_a_text) = {
             let mut map = self
                 .tick_sessions
                 .lock()
@@ -203,7 +244,11 @@ impl LiveDecisionRuntime {
             entry.last_frame_rev = frame_rev;
             entry.zone_c_rewrites = entry.zone_c_rewrites.saturating_add(1);
             entry.last_partial_text = partial_text.to_string();
-            entry.zone_c_rewrites
+            (
+                entry.zone_c_rewrites,
+                entry.zone_a_tokens.clone(),
+                entry.zone_a_prefix_text.clone(),
+            )
         };
 
         let candidates: Vec<String> = match parse_strict_string_options(&val)? {
@@ -224,13 +269,47 @@ impl LiveDecisionRuntime {
             .map(|v| v as f32);
 
         let (mounted_head, _mounted_sha) = self.require_mounted_head()?;
-        let combined_prompt = if ax_delta.is_empty() {
+        let zone_c_delta = if ax_delta.is_empty() {
             partial_text.to_string()
         } else {
             format!("{partial_text}\n[AX]{ax_delta}")
         };
-        let (hidden, gpu_resident_hidden) =
-            extract_single_pass_hidden(backend, &combined_prompt, mounted_head.hidden_dim)?;
+
+        let t_prefill = Instant::now();
+        let (
+            hidden,
+            gpu_resident_hidden,
+            prompt_tokens,
+            cached_prefix_tokens,
+            loop_passes_executed,
+        ) = match backend {
+            ServeBackend::Inkling2(engine) => {
+                let out = engine
+                    .extract_loop1_decision_hidden_with_zone_a(&zone_a_tokens, &zone_c_delta)?;
+                let h = project_hidden_to_dim(out.hidden, mounted_head.hidden_dim)?;
+                (
+                    h,
+                    out.used_resident_gpu,
+                    out.prompt_tokens,
+                    out.cached_prefix_tokens,
+                    out.loop_passes_executed,
+                )
+            }
+            _ => {
+                let full_prompt = if zone_a_text.is_empty() {
+                    zone_c_delta.clone()
+                } else {
+                    format!("{zone_a_text}{zone_c_delta}")
+                };
+                let (h, used_gpu) =
+                    extract_single_pass_hidden(backend, &full_prompt, mounted_head.hidden_dim)?;
+                let approx_tokens = full_prompt.split_whitespace().count().max(1);
+                (h, used_gpu, approx_tokens, 0_usize, 1_u8)
+            }
+        };
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+
+        let t_head = Instant::now();
         let req = BoundedDecisionRequest {
             candidate_embeddings: Vec::new(),
             candidate_labels: candidates.clone(),
@@ -238,6 +317,7 @@ impl LiveDecisionRuntime {
             escalate_threshold: escalate_thresh,
         };
         let dec = mounted_head.prejudge_bounded(&hidden, &req)?;
+        let head_ms = t_head.elapsed().as_secs_f64() * 1000.0;
         let decision_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let prejudge_json = json!({
@@ -255,6 +335,11 @@ impl LiveDecisionRuntime {
             "query_scores": query_scores_to_json(&dec.query_scores),
             "gpu_resident_hidden": gpu_resident_hidden,
             "decision_ms": decision_ms,
+            "prompt_tokens": prompt_tokens,
+            "cached_prefix_tokens": cached_prefix_tokens,
+            "prefill_ms": prefill_ms,
+            "head_ms": head_ms,
+            "loop_passes_executed": loop_passes_executed,
         })
         .to_string();
 
@@ -389,6 +474,28 @@ fn parse_strict_string_options(root: &Value) -> CoreResult<Option<Vec<String>>> 
     Ok(Some(out))
 }
 
+fn project_hidden_to_dim(h: Vec<f32>, target_dim: usize) -> CoreResult<Vec<f32>> {
+    if h.is_empty() || !h.iter().all(|v| v.is_finite()) {
+        return Err(CoreError::NumericalFault(
+            "extracted hidden state is empty or contains non-finite values",
+        ));
+    }
+    if h.len() == target_dim {
+        return Ok(h);
+    }
+    // Deterministic norm-preserving folded projection from model hidden_dim -> target_dim.
+    let mut proj = vec![0.0_f32; target_dim];
+    for (i, &v) in h.iter().enumerate() {
+        let sign = if (i / target_dim) % 2 == 0 { 1.0 } else { -1.0 };
+        proj[i % target_dim] += sign * v;
+    }
+    let norm = proj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+    for v in &mut proj {
+        *v /= norm;
+    }
+    Ok(proj)
+}
+
 /// Extracts a REAL single-forward-pass hidden vector (`skip_lm_head`, zero deterministic-prompt
 /// fallback) projected cleanly to `target_dim`, returning `(hidden, used_resident_gpu)`.
 ///
@@ -440,24 +547,7 @@ fn extract_single_pass_hidden(
         }
     };
 
-    if h.is_empty() || !h.iter().all(|v| v.is_finite()) {
-        return Err(CoreError::NumericalFault(
-            "extracted hidden state is empty or contains non-finite values",
-        ));
-    }
-    if h.len() == target_dim {
-        return Ok((h, used_gpu));
-    }
-    // Deterministic norm-preserving folded projection from model hidden_dim -> target_dim.
-    let mut proj = vec![0.0_f32; target_dim];
-    for (i, &v) in h.iter().enumerate() {
-        let sign = if (i / target_dim) % 2 == 0 { 1.0 } else { -1.0 };
-        proj[i % target_dim] += sign * v;
-    }
-    let norm = proj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
-    for v in &mut proj {
-        *v /= norm;
-    }
+    let proj = project_hidden_to_dim(h, target_dim)?;
     Ok((proj, used_gpu))
 }
 
@@ -1595,5 +1685,35 @@ mod tests {
                 .unwrap();
         assert!(dev_rt.identity_digests("nvfp4").jev_head_sha256.is_some());
         assert!(dev_rt.require_mounted_head().is_ok());
+
+        // Aura backward-compat StateTick checks: string ax_delta (as_str(), no redundant quotes),
+        // legacy JSON object ax_delta, and all 5 new JevPreJudge (0x12) telemetry fields.
+        dev_rt.pin_session_zone_a(
+            "rt-sess-aura",
+            &backend,
+            Some("You are Aura realtime assistant."),
+            Some("zone-a-hint"),
+        );
+        let tick_str = br#"{"frame_rev":1,"partial_text":"open mail","ax_delta":"AX:btn_send|btn_cancel","candidates":["act","wait"]}"#;
+        let out1 = dev_rt
+            .evaluate_state_tick("rt-sess-aura", &backend, tick_str)
+            .unwrap();
+        let pj1: Value = serde_json::from_str(&out1.prejudge_json).unwrap();
+        assert_eq!(pj1["frame_rev"], 1);
+        assert_eq!(pj1["zone_c_rewrites"], 1);
+        assert!(pj1["prompt_tokens"].as_u64().unwrap() > 0);
+        assert!(pj1["cached_prefix_tokens"].is_u64());
+        assert!(pj1["prefill_ms"].as_f64().unwrap() >= 0.0);
+        assert!(pj1["head_ms"].as_f64().unwrap() >= 0.0);
+        assert_eq!(pj1["loop_passes_executed"], 1);
+
+        let tick_obj = br#"{"frame_rev":2,"partial_text":"open mail","ax_delta":{"focused":"btn_send"},"candidates":["act","wait"]}"#;
+        let out2 = dev_rt
+            .evaluate_state_tick("rt-sess-aura", &backend, tick_obj)
+            .unwrap();
+        let pj2: Value = serde_json::from_str(&out2.prejudge_json).unwrap();
+        assert_eq!(pj2["frame_rev"], 2);
+        assert_eq!(pj2["zone_c_rewrites"], 2);
+        assert_eq!(pj2["loop_passes_executed"], 1);
     }
 }

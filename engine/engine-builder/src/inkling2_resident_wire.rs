@@ -1291,6 +1291,7 @@ impl ResidentInkling2Driver {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn step_loop1_hidden_no_lm_head(&self, token_id: u32) -> CoreResult<Vec<f32>> {
         let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
             device: DeviceId(0),
@@ -1314,11 +1315,162 @@ impl ResidentInkling2Driver {
                 "step_loop1_hidden_for_prompt requires at least one token",
             ));
         }
-        if token_ids.len() > 1 {
-            self.prefill_tokens(&token_ids[..token_ids.len() - 1])?;
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        guard.last_first_token = None;
+        let out = guard
+            .session
+            .prefill_loop1_tokens_batch_and_hidden(token_ids)
+            .map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 Metal prefill_loop1_tokens_batch_and_hidden failed",
+            })?;
+        guard.cached_tokens.clear();
+        Ok(out)
+    }
+
+    /// Pins a Zone-A prefix checkpoint in Metal L1 `prefix_slots` so subsequent `StateTick`
+    /// evaluations can roll back to `zone_a_tokens.len()` in O(1) GPU blit time.
+    pub(crate) fn pin_zone_a_prefix_tokens(&self, zone_a_tokens: &[u32]) -> CoreResult<usize> {
+        if zone_a_tokens.is_empty() {
+            return Ok(0);
         }
-        let last_tok = *token_ids.last().unwrap_or(&1);
-        self.step_loop1_hidden_no_lm_head(last_tok)
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        let has_dspark = guard.drafter.is_some();
+        if guard.prefix_slots.iter().any(|s| {
+            s.has_dspark == has_dspark
+                && s.tokens.as_slice() == zone_a_tokens
+                && s.ckpt.as_ref().map(|c| c.pos()) == Some(zone_a_tokens.len())
+        }) {
+            return Ok(zone_a_tokens.len());
+        }
+        let ResidentInkling2Inner {
+            session,
+            drafter,
+            cached_tokens,
+            last_first_token,
+            prefix_slots,
+            max_prefix_slots,
+            ..
+        } = &mut *guard;
+        session.reset_state();
+        if let Some(d) = drafter.as_mut() {
+            d.reset_state();
+        }
+        session
+            .prefill_tokens_batch(zone_a_tokens)
+            .map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 Metal Zone-A prefix prefill failed",
+            })?;
+        let mut ckpt = None;
+        session
+            .save_prefix_checkpoint(&mut ckpt, drafter.as_ref())
+            .map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 Metal Zone-A save_prefix_checkpoint failed",
+            })?;
+        cached_tokens.clear();
+        cached_tokens.extend_from_slice(zone_a_tokens);
+        *last_first_token = None;
+        let slot = PrefixCheckpointSlot {
+            ckpt,
+            tokens: zone_a_tokens.to_vec(),
+            has_dspark,
+            pinned_anchor: true,
+        };
+        if let Some(existing) = prefix_slots
+            .iter_mut()
+            .find(|s| s.pinned_anchor && s.has_dspark == has_dspark)
+        {
+            *existing = slot;
+        } else {
+            if prefix_slots.len() >= (*max_prefix_slots).max(1) {
+                if let Some(pos) = prefix_slots.iter().position(|s| !s.pinned_anchor) {
+                    prefix_slots.remove(pos);
+                } else {
+                    prefix_slots.remove(0);
+                }
+            }
+            prefix_slots.push(slot);
+        }
+        Ok(zone_a_tokens.len())
+    }
+
+    /// Evaluates Loop-1 hidden state using O(1) GPU blit rollback to a pinned Zone-A L1 prefix
+    /// checkpoint (when available) + batched Metal Loop-1 prefill strictly over `zone_c_tokens`.
+    /// Returns `(hidden_f32[n_embd], cached_prefix_tokens)`.
+    pub(crate) fn eval_loop1_hidden_with_zone_a(
+        &self,
+        zone_a_tokens: &[u32],
+        zone_c_tokens: &[u32],
+    ) -> CoreResult<(Vec<f32>, usize)> {
+        if zone_c_tokens.is_empty() {
+            return Err(CoreError::Config(
+                "eval_loop1_hidden_with_zone_a requires non-empty zone_c_tokens",
+            ));
+        }
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        let has_dspark = guard.drafter.is_some();
+        let matched_idx = if zone_a_tokens.is_empty() {
+            None
+        } else {
+            guard.prefix_slots.iter().position(|s| {
+                s.has_dspark == has_dspark
+                    && s.tokens.as_slice() == zone_a_tokens
+                    && s.ckpt.as_ref().map(|c| c.pos()) == Some(zone_a_tokens.len())
+            })
+        };
+        let ResidentInkling2Inner {
+            session,
+            drafter,
+            cached_tokens,
+            last_first_token,
+            prefix_slots,
+            ..
+        } = &mut *guard;
+        *last_first_token = None;
+        if let Some(idx) = matched_idx
+            && let Some(ckpt) = prefix_slots[idx].ckpt.as_ref()
+        {
+            session
+                .restore_prefix_checkpoint(ckpt, drafter.as_mut())
+                .map_err(|_| CoreError::DeviceFault {
+                    device: DeviceId(0),
+                    reason: "Inkling2 Metal Zone-A O(1) rollback failed",
+                })?;
+            let hidden = session
+                .prefill_loop1_tokens_batch_and_hidden(zone_c_tokens)
+                .map_err(|_| CoreError::DeviceFault {
+                    device: DeviceId(0),
+                    reason: "Inkling2 Metal batched Zone-C Loop-1 prefill failed",
+                })?;
+            cached_tokens.clear();
+            return Ok((hidden, zone_a_tokens.len()));
+        }
+        session.reset_state();
+        if let Some(d) = drafter.as_mut() {
+            d.reset_state();
+        }
+        let mut combined = Vec::with_capacity(zone_a_tokens.len() + zone_c_tokens.len());
+        combined.extend_from_slice(zone_a_tokens);
+        combined.extend_from_slice(zone_c_tokens);
+        let hidden = session
+            .prefill_loop1_tokens_batch_and_hidden(&combined)
+            .map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 Metal batched Loop-1 prefill failed",
+            })?;
+        cached_tokens.clear();
+        Ok((hidden, 0))
     }
 
     pub(crate) fn set_pass1_to_pass2_writeback(
@@ -1662,6 +1814,18 @@ impl ResidentInkling2Driver {
         Err(CoreError::Unsupported("resident Metal unavailable"))
     }
 
+    pub(crate) fn pin_zone_a_prefix_tokens(&self, _zone_a_tokens: &[u32]) -> CoreResult<usize> {
+        Err(CoreError::Unsupported("resident Metal unavailable"))
+    }
+
+    pub(crate) fn eval_loop1_hidden_with_zone_a(
+        &self,
+        _zone_a_tokens: &[u32],
+        _zone_c_tokens: &[u32],
+    ) -> CoreResult<(Vec<f32>, usize)> {
+        Err(CoreError::Unsupported("resident Metal unavailable"))
+    }
+
     pub(crate) fn set_pass1_to_pass2_writeback(
         &self,
         _gate_scalar: f32,
@@ -1705,133 +1869,5 @@ mod dspark_upload;
 use dspark_upload::{read_f32_vec, try_load_dspark_drafter, try_read_f32_vec};
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::{AdaptiveSpecGuard, SessionLeaseGate};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier, Mutex};
-    use std::thread;
-
-    #[test]
-    fn adaptive_guard_disables_when_spec_slower_than_ar() {
-        let mut g = AdaptiveSpecGuard::new(false);
-        // Simulate M2 Max: M=1 verify = 24.5 ms (~22.54 ms AR baseline),
-        // M=4 verify = 50 ms with 1.5 avg emitted tokens (~33.3 ms/tok > 22.54 * 1.03).
-        g.record_m1_verify_ms(24.5);
-        assert!(!g.record_spec_step(55.0, 1)); // warmup step ignored
-        assert!(!g.is_disabled());
-        assert!(!g.record_spec_step(50.0, 2));
-        assert!(!g.record_spec_step(50.0, 1));
-        assert!(!g.record_spec_step(50.0, 2));
-        assert!(g.record_spec_step(50.0, 1));
-        assert!(g.is_disabled());
-        g.reset();
-        assert!(!g.is_disabled());
-    }
-
-    #[test]
-    fn adaptive_guard_stays_enabled_when_spec_faster_and_respects_force() {
-        let mut fast = AdaptiveSpecGuard::new(false);
-        fast.record_m1_verify_ms(24.5);
-        fast.record_spec_step(60.0, 1); // warmup ignored
-        for _ in 0..8 {
-            assert!(!fast.record_spec_step(50.0, 3)); // 16.7 ms/tok < 22.5 ms/tok
-        }
-        assert!(!fast.is_disabled());
-
-        let mut forced = AdaptiveSpecGuard::new(true);
-        forced.record_m1_verify_ms(10.0);
-        for _ in 0..8 {
-            assert!(!forced.record_spec_step(80.0, 1));
-        }
-        assert!(!forced.is_disabled());
-    }
-
-    #[test]
-    fn t01_t02_session_lease_serializes_interleaved_requests_and_rejects_stale_epochs() {
-        struct MockDeviceState {
-            owner: u32,
-            kv: Vec<u32>,
-        }
-        let gate = Arc::new(SessionLeaseGate::new());
-        let dev = Arc::new(Mutex::new(MockDeviceState {
-            owner: 0,
-            kv: Vec::new(),
-        }));
-        let start_barrier = Arc::new(Barrier::new(2));
-
-        let run_req = |gate: Arc<SessionLeaseGate>,
-                       dev: Arc<Mutex<MockDeviceState>>,
-                       barrier: Arc<Barrier>,
-                       req_id: u32,
-                       prompt: Vec<u32>| {
-            thread::spawn(move || {
-                barrier.wait();
-                let lease = gate.acquire().unwrap();
-                let my_epoch = lease.epoch();
-                // Separate inner lock calls simulating reset -> prefill -> step1 -> decode
-                {
-                    let mut st = dev.lock().unwrap();
-                    st.owner = req_id;
-                    st.kv.clear();
-                }
-                thread::yield_now();
-                {
-                    let mut st = dev.lock().unwrap();
-                    assert_eq!(st.owner, req_id, "session state clobbered before prefill");
-                    st.kv.extend_from_slice(&prompt);
-                }
-                thread::yield_now();
-                let mut emitted = Vec::new();
-                for step in 0..4_u32 {
-                    let mut st = dev.lock().unwrap();
-                    assert_eq!(st.owner, req_id, "session state clobbered during decode");
-                    let tok = st.kv.iter().copied().sum::<u32>() + step;
-                    st.kv.push(tok);
-                    emitted.push(tok);
-                }
-                assert!(gate.accepts_epoch(my_epoch));
-                (my_epoch, emitted)
-            })
-        };
-
-        let p_a = vec![10, 20, 30];
-        let p_b = vec![100, 200, 300];
-        let h_a = run_req(
-            Arc::clone(&gate),
-            Arc::clone(&dev),
-            Arc::clone(&start_barrier),
-            1,
-            p_a,
-        );
-        let h_b = run_req(
-            Arc::clone(&gate),
-            Arc::clone(&dev),
-            Arc::clone(&start_barrier),
-            2,
-            p_b,
-        );
-        let (ep_a, out_a) = h_a.join().unwrap();
-        let (ep_b, out_b) = h_b.join().unwrap();
-
-        assert_ne!(ep_a, ep_b);
-        // Deterministic serial baselines:
-        assert_eq!(out_a, vec![60, 121, 243, 487]);
-        assert_eq!(out_b, vec![600, 1201, 2403, 4807]);
-
-        // T02: Stale delayed completion from cancelled epoch A must be rejected after slot reuse B.
-        let cleaned_once = AtomicUsize::new(0);
-        let stale_epoch = {
-            let lease_a = gate.acquire().unwrap();
-            let ep = lease_a.epoch();
-            // Simulate cancel & single cleanup of A before releasing lease
-            cleaned_once.fetch_add(1, Ordering::SeqCst);
-            ep
-        };
-        let lease_b = gate.acquire().unwrap();
-        assert!(lease_b.epoch() > stale_epoch);
-        assert!(!gate.accepts_epoch(stale_epoch));
-        assert!(gate.accepts_epoch(lease_b.epoch()));
-        assert_eq!(cleaned_once.load(Ordering::SeqCst), 1);
-    }
-}
+#[path = "inkling2_resident_wire_tests.rs"]
+mod tests;
