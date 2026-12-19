@@ -38,6 +38,9 @@ struct PersistedLifecycleDomain {
     staged_plan_id: Option<Digest>,
     staged_snapshot_id: Option<Digest>,
     staged_token_id: Option<String>,
+    /// Generation that was active when this candidate was staged (`Q07`).
+    #[serde(default)]
+    staged_base_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -399,6 +402,7 @@ pub(crate) fn run_stage(
                     staged_plan_id: None,
                     staged_snapshot_id: None,
                     staged_token_id: None,
+                    staged_base_generation: None,
                 });
         entry.staged_artifact_id = Some(imported.artifact_id.clone());
         entry.staged_plan_id = Some(compiled_plan.plan_id);
@@ -407,6 +411,7 @@ pub(crate) fn run_stage(
             .as_ref()
             .map(|t| t.candidate_snapshot_id);
         entry.staged_token_id = token_id;
+        entry.staged_base_generation = Some(entry.active_generation);
         save_lifecycle_store(Path::new(state_str), &store)?;
     }
 
@@ -491,13 +496,26 @@ pub(crate) fn run_activate(
             });
             return canonical_json_string(&doc);
         }
-        let Some(snap_id) = dom.staged_snapshot_id.take() else {
+        let Some(snap_id) = dom.staged_snapshot_id else {
             return Err(CoreError::quant(
                 QuantErrorCode::SnapshotLeaseConflict,
                 "tv quant activate",
                 "missing activatable StageToken (dry-run stages cannot be activated)",
             ));
         };
+        // Q07: Verify staged candidate base generation matches current active generation.
+        if dom.staged_base_generation != Some(dom.active_generation) {
+            return Err(CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "tv quant activate",
+                format!(
+                    "stale staged candidate: staged_base_generation={:?} != active_generation={}",
+                    dom.staged_base_generation, dom.active_generation
+                ),
+            ));
+        }
+        dom.staged_snapshot_id = None;
+        dom.staged_base_generation = None;
         let prev_gen = dom.active_generation;
         let next_gen = prev_gen + 1;
         dom.previous_generation = Some(prev_gen);
@@ -646,6 +664,13 @@ pub(crate) fn run_rollback(
         if let Some(prev_plan) = dom.previous_plan_id.take() {
             dom.active_plan_id = prev_plan;
         }
+        // Q07: Invalidate all previously staged candidates upon rollback so stale candidates
+        // cannot be activated after generation advances.
+        dom.staged_artifact_id = None;
+        dom.staged_plan_id = None;
+        dom.staged_snapshot_id = None;
+        dom.staged_token_id = None;
+        dom.staged_base_generation = None;
         save_lifecycle_store(state_path, &store)?;
 
         let digest = tensvode_engine_sdk::canonical_cli_parity_digest(

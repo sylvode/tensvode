@@ -171,6 +171,57 @@ require_path() {
   fi
 }
 
+# F05: Resolve single-GPU root or DDP `current_generation.json` adapter directory cleanly.
+resolve_adapter_dir() {
+  local root="$1"
+  if [[ -f "$root/current_generation.json" ]]; then
+    local resolved
+    resolved="$(python3 - "$root" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+doc = json.loads((root / "current_generation.json").read_text(encoding="utf-8"))
+cands = []
+for k in ("generation_dir", "adapter_dir", "active_dir", "path"):
+    v = doc.get(k)
+    if isinstance(v, str) and v:
+        p = pathlib.Path(v)
+        cands.append(p if p.is_absolute() else (root / p))
+gen = doc.get("generation") or doc.get("active_generation") or doc.get("current_generation")
+if gen is not None:
+    cands.extend([root / f"gen_{gen}", root / f"generation_{gen}", root / str(gen)])
+for c in cands:
+    if (c / "tv-lora-v2-manifest.json").is_file():
+        print(str(c))
+        sys.exit(0)
+sys.exit(1)
+PY
+)" || {
+      echo "ERROR: failed to resolve active adapter manifest from $root/current_generation.json" >&2
+      return 1
+    }
+    echo "$resolved"
+    return 0
+  fi
+  if [[ -f "$root/tv-lora-v2-manifest.json" ]]; then
+    echo "$root"
+    return 0
+  fi
+  return 1
+}
+
+# F04: Validate or generate a compliant 256-hex-char (128-byte) NCCL unique ID.
+resolve_nccl_unique_id() {
+  local uid="${TV_NCCL_UNIQUE_ID:-}"
+  if [[ -z "$uid" ]]; then
+    uid="$(python3 -c 'import secrets; print(secrets.token_hex(128))')"
+  fi
+  if [[ "${#uid}" -ne 256 ]] || ! [[ "$uid" =~ ^[0-9a-fA-F]+$ ]]; then
+    echo "ERROR: TV_NCCL_UNIQUE_ID must be exactly 256 hex characters (128 bytes), got length ${#uid}" >&2
+    return 1
+  fi
+  echo "$uid"
+}
+
 stage0_surgery() {
   echo "=== [Stage 0] Base Surgery (residual.ortho_project.v1 + attn.sink_calibrate.v1) ==="
   local out="$WORK_DIR/stage0_surgery"
@@ -181,7 +232,7 @@ stage0_surgery() {
     --repo "$REPO_DIR" \
     --base-model "$BASE_MODEL_EFF" \
     --out-dir "$out" \
-    "${dry_args[@]}"
+    ${dry_args[@]+"${dry_args[@]}"}
 }
 
 stage1_sft() {
@@ -217,7 +268,8 @@ stage1_sft() {
 
   if [[ "$CFG_WORLD_SIZE" -ge 2 ]]; then
     echo "Launching multi-GPU NCCL DDP SFT across world_size=$CFG_WORLD_SIZE dp_size=$CFG_DP_SIZE"
-    local uid="${TV_NCCL_UNIQUE_ID:-phase2a-${CFG_PROFILE}-s1}"
+    local uid
+    uid="$(resolve_nccl_unique_id)"
     local pids=()
     for ((r = 0; r < CFG_WORLD_SIZE; r++)); do
       if [[ "$DRY_RUN" == "1" ]]; then
@@ -268,18 +320,27 @@ EOF
   fi
 
   local extract_adapter_args=()
-  if [[ -f "$WORK_DIR/stage1_sft_lora/tv-lora-v2-manifest.json" ]]; then
-    extract_adapter_args+=(--adapter "$WORK_DIR/stage1_sft_lora")
+  local train_adapter_args=()
+  if [[ -d "$WORK_DIR/stage1_sft_lora" ]]; then
+    local resolved_s1=""
+    if resolved_s1="$(resolve_adapter_dir "$WORK_DIR/stage1_sft_lora")"; then
+      extract_adapter_args+=(--adapter "$resolved_s1")
+      train_adapter_args+=(--adapter "$resolved_s1")
+    elif [[ "$DRY_RUN" == "0" ]]; then
+      echo "ERROR: Stage 1 directory exists ($WORK_DIR/stage1_sft_lora) but has no resolvable adapter manifest" >&2
+      return 1
+    fi
   fi
 
   run_cmd "$TV_TRAIN_BIN" compose extract \
     --model "$COMPOSE_MODEL_EFF" \
-    "${extract_adapter_args[@]}" \
+    ${extract_adapter_args[@]+"${extract_adapter_args[@]}"} \
     --steps "$steps_jsonl" \
     --out "$feat_dir"
 
   run_cmd "$TV_TRAIN_BIN" compose train \
     --model "$COMPOSE_MODEL_EFF" \
+    ${train_adapter_args[@]+"${train_adapter_args[@]}"} \
     --features "$feat_dir" \
     --spec "$spec_json" \
     --jev-mor \
@@ -427,13 +488,43 @@ stage5_ctx1m_and_release() {
   [[ -d "$jev_head_path" ]] && env_args+=("TV_JEV_HEAD_PATH=$jev_head_path")
   [[ -n "$patch_sha" ]] && env_args+=("TV_ABLITERATION_PATCH_SHA256=$patch_sha")
   local lora_args=()
-  if [[ -f "$WORK_DIR/stage1_sft_lora/tv-lora-v2-manifest.json" ]]; then
-    lora_args+=(--adapter "$WORK_DIR/stage1_sft_lora")
+  local resolved_serve_adapter=""
+  if [[ -d "$WORK_DIR/stage1_sft_lora" ]]; then
+    if resolved_serve_adapter="$(resolve_adapter_dir "$WORK_DIR/stage1_sft_lora")"; then
+      lora_args+=(--adapter "$resolved_serve_adapter")
+    else
+      echo "ERROR: Stage 5 cannot resolve Stage 1 adapter manifest from $WORK_DIR/stage1_sft_lora" >&2
+      return 1
+    fi
   fi
+
+  # F06: Record explicit candidate lineage separating served bundle from parallel Stage 3/4 outputs.
+  local lineage_manifest="$receipts_dir/lineage_manifest.json"
+  python3 - "$lineage_manifest" "$WORK_DIR" "$BASE_MODEL_EFF" "${resolved_serve_adapter:-}" "$jev_head_path" <<'PY'
+import json, pathlib, sys
+out_p, work_dir, base_m, s1_adp, jev_dir = sys.argv[1:6]
+wd = pathlib.Path(work_dir)
+lineage = {
+    "schema": "tv-phase2a-lineage/v1",
+    "served_release_candidate": {
+        "base_model": base_m,
+        "sft_adapter": s1_adp or None,
+        "jev_head_dir": jev_dir if pathlib.Path(jev_dir).is_dir() else None,
+    },
+    "parallel_stage_artifacts": {
+        "stage3_grpo_lora_present": (wd / "stage3_rl" / "grpo_lora").is_dir(),
+        "stage3_dpo_lora_present": (wd / "stage3_rl" / "dpo_lora").is_dir(),
+        "stage4_calib_stats_present": (wd / "stage4_quant" / "calib_stats.json").is_file(),
+        "stage4_qat_recovery_present": (wd / "stage4_quant" / "qat_recovery").is_dir(),
+    },
+    "note": "Stage 3 GRPO/DPO and Stage 4 QAT artifacts are evaluated independently as parallel outputs unless explicitly selected as the served release package.",
+}
+pathlib.Path(out_p).write_text(json.dumps(lineage, indent=2) + "\n", encoding="utf-8")
+PY
 
   env "${env_args[@]}" "$TV_BIN" serve \
     --model "$BASE_MODEL_EFF" \
-    "${lora_args[@]}" \
+    ${lora_args[@]+"${lora_args[@]}"} \
     --require-real-model \
     --host 127.0.0.1 \
     --port "$SERVE_PORT" \

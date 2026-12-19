@@ -31,12 +31,85 @@ pub const REAL_MODEL_PROVENANCE: &str = "real_model_extracted";
 pub const REAL_OBSERVER_SPEC: &[u8] = b"epilogue.post_mix_norm:LastValid:real-model-v1";
 
 /// Result of extracting real hidden states from an external model checkpoint.
+#[derive(Debug)]
 pub struct RealExtractionOutcome {
     pub hidden_dim: usize,
     pub rows: Vec<ExtractedFeatureRow>,
     pub lm_head_gemv_calls: u64,
     pub source_family: String,
     pub extraction_backend: String,
+    pub adapter_content_sha256: Option<String>,
+}
+
+/// Computes a deterministic SHA-256 content digest over all files in an adapter directory (`T07`).
+pub fn compute_adapter_dir_sha256(adapter_dir: &Path) -> CoreResult<String> {
+    use tensvode_model_ir::sha256_hex;
+
+    if !adapter_dir.exists() {
+        return Err(CoreError::Config(
+            "compose --adapter path does not exist",
+        ));
+    }
+    if adapter_dir.is_file() {
+        let bytes = std::fs::read(adapter_dir).map_err(|e| {
+            CoreError::IoError(format!("read adapter file {}: {e}", adapter_dir.display()))
+        })?;
+        return Ok(sha256_hex(&bytes));
+    }
+    let mut stack = vec![adapter_dir.to_path_buf()];
+    let mut rel_files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let rd = std::fs::read_dir(&dir)
+            .map_err(|e| CoreError::IoError(format!("read_dir {}: {e}", dir.display())))?;
+        for entry in rd {
+            let entry = entry
+                .map_err(|e| CoreError::IoError(format!("dir entry {}: {e}", dir.display())))?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(adapter_dir)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                rel_files.push((rel, path));
+            }
+        }
+    }
+    if rel_files.is_empty() {
+        return Err(CoreError::Config(
+            "compose --adapter directory contains no files",
+        ));
+    }
+    rel_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut ledger = String::new();
+    for (rel, path) in rel_files {
+        let bytes = std::fs::read(&path)
+            .map_err(|e| CoreError::IoError(format!("read adapter {}: {e}", path.display())))?;
+        ledger.push_str(&rel);
+        ledger.push(':');
+        ledger.push_str(&sha256_hex(&bytes));
+        ledger.push('\n');
+    }
+    Ok(sha256_hex(ledger.as_bytes()))
+}
+
+/// Computes the canonical observer specification digest, binding `adapter_sha` when present (`T07`).
+#[must_use]
+pub fn observer_spec_digest_with_adapter(base_spec: &[u8], adapter_sha: Option<&str>) -> String {
+    use tensvode_model_ir::sha256_hex;
+
+    match adapter_sha {
+        Some(sha) if !sha.is_empty() => {
+            let mut buf = Vec::with_capacity(base_spec.len() + 9 + sha.len());
+            buf.extend_from_slice(base_spec);
+            buf.extend_from_slice(b":adapter=");
+            buf.extend_from_slice(sha.as_bytes());
+            sha256_hex(&buf)
+        }
+        _ => sha256_hex(base_spec),
+    }
 }
 
 /// Extracts real final-norm / `epilogue.post_mix_norm` hidden vectors for every decision step
@@ -51,6 +124,11 @@ pub fn extract_real_model_features(
     }
     match idx.family_hint {
         ComposeFamilyId::Inkling2Fixed | ComposeFamilyId::Inkling2VarLoop => {
+            if adapter_dir.is_some() {
+                return Err(CoreError::Unsupported(
+                    "compose extract --adapter is not supported for Inkling-2 models yet",
+                ));
+            }
             extract_inkling2_features(idx, steps)
         }
         ComposeFamilyId::DenseHf | ComposeFamilyId::Qwen4Reference => {
@@ -152,6 +230,7 @@ fn extract_inkling2_features(
         lm_head_gemv_calls: 0,
         source_family: idx.family_hint.as_str().to_string(),
         extraction_backend: "inkling2_host_tap".to_string(),
+        adapter_content_sha256: None,
     })
 }
 
@@ -160,6 +239,9 @@ fn extract_hf_eval_api_features(
     steps: &[DecisionStepRecord],
     adapter_dir: Option<&Path>,
 ) -> CoreResult<RealExtractionOutcome> {
+    let adapter_content_sha256 = adapter_dir
+        .map(compute_adapter_dir_sha256)
+        .transpose()?;
     let engine = match adapter_dir {
         Some(adp) => load_hf_engine_with_any_lora(&idx.root_path, adp)?.0,
         None => load_local_model_engine(&idx.root_path)?,
@@ -224,6 +306,7 @@ fn extract_hf_eval_api_features(
         lm_head_gemv_calls: 0,
         source_family: idx.family_hint.as_str().to_string(),
         extraction_backend,
+        adapter_content_sha256,
     })
 }
 
@@ -237,14 +320,37 @@ pub fn train_jev_mor_v2_head(
     steps_n: usize,
     lr: f32,
 ) -> CoreResult<(JevMoRDecisionHead, f32, f32, Option<f32>)> {
+    train_jev_mor_v2_head_from_opt(hidden_dim, action_dim, train_rows, val_rows, steps_n, lr, None)
+}
+
+/// Resumable variant of [`train_jev_mor_v2_head`] supporting `--resume-ckpt` (`T06`).
+pub fn train_jev_mor_v2_head_from_opt(
+    hidden_dim: usize,
+    action_dim: usize,
+    train_rows: &[&ExtractedFeatureRow],
+    val_rows: &[&ExtractedFeatureRow],
+    steps_n: usize,
+    lr: f32,
+    resume_head: Option<JevMoRDecisionHead>,
+) -> CoreResult<(JevMoRDecisionHead, f32, f32, Option<f32>)> {
     // Deterministic seeded symmetry-breaking initialization across all 8 MoR experts (`T05`).
-    let mut head = JevMoRDecisionHead::try_new_seeded(
-        hidden_dim,
-        action_dim,
-        1.0,
-        0.35,
-        0x4A45_565F_4D4F_5232,
-    )?;
+    let mut head = match resume_head {
+        Some(h) => {
+            if h.hidden_dim != hidden_dim || h.action_dim != action_dim {
+                return Err(CoreError::ArtifactVerify(
+                    "resumed JevMoRDecisionHead dimensions do not match training features",
+                ));
+            }
+            h
+        }
+        None => JevMoRDecisionHead::try_new_seeded(
+            hidden_dim,
+            action_dim,
+            1.0,
+            0.35,
+            0x4A45_565F_4D4F_5232,
+        )?,
+    };
     let cand_basis: Vec<Vec<f32>> = (0..action_dim)
         .map(|i| {
             let mut v = vec![0.0_f32; action_dim];
@@ -853,5 +959,104 @@ mod tests {
         let reloaded = JevMoRDecisionHead::from_head_bundle(&bundle).unwrap();
         let dec_rel = reloaded.prejudge_bounded(&rows[0].hidden, &req0).unwrap();
         assert_eq!(dec0.probs, dec_rel.probs);
+    }
+
+    #[test]
+    fn audit19_t06_t07_jev_mor_v2_checkpoint_resume_parity_and_adapter_identity_binding() {
+        use super::{
+            ArtifactIndex, ComposeFamilyId, CoreError, DecisionStepRecord, ExtractedFeatureRow,
+            REAL_OBSERVER_SPEC, compute_adapter_dir_sha256, extract_real_model_features,
+            observer_spec_digest_with_adapter, train_jev_mor_v2_head_from_opt,
+        };
+        let rows = [
+            ExtractedFeatureRow {
+                step_id: "s0".into(),
+                episode_id: "e0".into(),
+                split: "train".into(),
+                chosen_index: 0,
+                candidate_count: 3,
+                candidate_actions: vec!["allow".into(), "escalate".into(), "deny".into()],
+                outcome_reward: 1.0,
+                hidden: vec![0.9, -0.4, 0.2, 0.7, -0.1, 0.3, 0.5, -0.6],
+                next_state_id: None,
+                next_hidden: None,
+            },
+            ExtractedFeatureRow {
+                step_id: "s1".into(),
+                episode_id: "e1".into(),
+                split: "train".into(),
+                chosen_index: 2,
+                candidate_count: 3,
+                candidate_actions: vec!["allow".into(), "escalate".into(), "deny".into()],
+                outcome_reward: 1.0,
+                hidden: vec![-0.7, 0.8, -0.3, 0.2, 0.9, -0.5, -0.2, 0.4],
+                next_state_id: None,
+                next_hidden: None,
+            },
+        ];
+        let train_refs: Vec<&ExtractedFeatureRow> = rows.iter().collect();
+
+        // T06: 10 steps + resumed 10 steps MUST equal 20 uninterrupted steps bit-for-bit!
+        let (h20, _, _, _) =
+            train_jev_mor_v2_head_from_opt(8, 3, &train_refs, &[], 20, 0.1, None).unwrap();
+        let (h10, _, _, _) =
+            train_jev_mor_v2_head_from_opt(8, 3, &train_refs, &[], 10, 0.1, None).unwrap();
+        let (h10_resumed, _, _, _) =
+            train_jev_mor_v2_head_from_opt(8, 3, &train_refs, &[], 10, 0.1, Some(h10)).unwrap();
+        assert_eq!(h20.router_weight, h10_resumed.router_weight);
+        assert_eq!(h20.expert_proj, h10_resumed.expert_proj);
+        assert_eq!(h20.domain_weight, h10_resumed.domain_weight);
+
+        // T07: Adapter digest changes observer_spec_digest so adapted features cannot cross-load with base!
+        let tmp = std::env::temp_dir().join(format!("tv_audit19_t07_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let adp_a = tmp.join("adp_a");
+        let adp_b = tmp.join("adp_b");
+        std::fs::create_dir_all(&adp_a).unwrap();
+        std::fs::create_dir_all(&adp_b).unwrap();
+        std::fs::write(adp_a.join("weights.bin"), b"lora_a_v1").unwrap();
+        std::fs::write(adp_b.join("weights.bin"), b"lora_b_v2").unwrap();
+
+        let sha_a = compute_adapter_dir_sha256(&adp_a).unwrap();
+        let sha_b = compute_adapter_dir_sha256(&adp_b).unwrap();
+        assert_ne!(sha_a, sha_b);
+        let obs_base = observer_spec_digest_with_adapter(REAL_OBSERVER_SPEC, None);
+        let obs_a = observer_spec_digest_with_adapter(REAL_OBSERVER_SPEC, Some(&sha_a));
+        let obs_b = observer_spec_digest_with_adapter(REAL_OBSERVER_SPEC, Some(&sha_b));
+        assert_ne!(obs_base, obs_a, "T07: adapted observer digest must differ from base");
+        assert_ne!(obs_a, obs_b, "T07: distinct adapters must produce distinct observer digests");
+
+        // T07: Inkling-2 extract with --adapter must fail closed with Unsupported!
+        let fake_idx = ArtifactIndex {
+            model_name: "inkling2_test".to_string(),
+            root_path: tmp.clone(),
+            format: "gguf".to_string(),
+            family_hint: ComposeFamilyId::Inkling2VarLoop,
+            content_sha256: "0".repeat(64),
+            tokenizer_sha256: "0".repeat(64),
+            hidden_dim: 2304,
+            vocab_size: 151936,
+            num_layers: 24,
+            max_context_len: 1_048_576,
+            tensors: Vec::new(),
+            metadata: std::collections::BTreeMap::new(),
+        };
+        let dummy_step = DecisionStepRecord {
+            schema: "tv-decision-step-v1".to_string(),
+            step_id: "s0".to_string(),
+            episode_id: "e0".to_string(),
+            split: "train".to_string(),
+            prompt_text: "hello".to_string(),
+            candidate_actions: vec!["allow".to_string(), "deny".to_string()],
+            chosen_index: 0,
+            outcome_reward: 1.0,
+            next_state_id: None,
+        };
+        let err = extract_real_model_features(&fake_idx, &[dummy_step], Some(&adp_a)).unwrap_err();
+        assert!(
+            matches!(err, CoreError::Unsupported(_)),
+            "T07: Inkling-2 extract with --adapter must return Unsupported, got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

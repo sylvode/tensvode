@@ -28,8 +28,9 @@ use tensvode_model_ir::{
 };
 
 use crate::compose_train_real::{
-    FEATURE_SCHEMA_REAL, REAL_MODEL_PROVENANCE, REAL_OBSERVER_SPEC, extract_real_model_features,
-    resolve_compose_model_arg, train_jev_mor_v2_head,
+    FEATURE_SCHEMA_REAL, REAL_MODEL_PROVENANCE, REAL_OBSERVER_SPEC, compute_adapter_dir_sha256,
+    extract_real_model_features, observer_spec_digest_with_adapter, resolve_compose_model_arg,
+    train_jev_mor_v2_head_from_opt,
 };
 
 // Version the fixture cache separately from real extracted features so fixture rows can never
@@ -97,6 +98,7 @@ pub struct FeatureSource {
     pub base_content_sha256: String,
     pub graph_semantic_digest: String,
     pub observer_spec_digest: String,
+    pub adapter_content_sha256: Option<String>,
     pub hidden_dim: usize,
     pub fixture_only: bool,
     pub source_family: String,
@@ -270,6 +272,12 @@ impl FeatureSource {
             "observer_spec_digest".to_string(),
             DocValue::Str(self.observer_spec_digest.clone()),
         );
+        if let Some(ref adp_sha) = self.adapter_content_sha256 {
+            meta.insert(
+                "adapter_content_sha256".to_string(),
+                DocValue::Str(adp_sha.clone()),
+            );
+        }
         meta.insert(
             "row_count".to_string(),
             DocValue::Int(self.rows.len() as i64),
@@ -447,10 +455,16 @@ impl FeatureSource {
                 "real_model"
             })
             .to_string();
+        let adapter_content_sha256 = meta
+            .get("adapter_content_sha256")
+            .and_then(DocValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let mut source = Self {
             base_content_sha256: req("base_content_sha256")?,
             graph_semantic_digest: req("graph_semantic_digest")?,
             observer_spec_digest: req("observer_spec_digest")?,
+            adapter_content_sha256,
             hidden_dim,
             fixture_only,
             source_family,
@@ -570,6 +584,7 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
             base_content_sha256: idx.content_sha256,
             graph_semantic_digest: verified.semantic_digest().to_string(),
             observer_spec_digest: sha256_hex(OBSERVER),
+            adapter_content_sha256: None,
             hidden_dim: model.config.hidden_dim,
             fixture_only: true,
             source_family: idx.family_hint.as_str().to_string(),
@@ -578,10 +593,15 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
         (src, calls, "cpu_fixture".to_string())
     } else {
         let outcome = extract_real_model_features(&idx, &steps, adapter_path)?;
+        let obs_digest = observer_spec_digest_with_adapter(
+            REAL_OBSERVER_SPEC,
+            outcome.adapter_content_sha256.as_deref(),
+        );
         let src = FeatureSource {
             base_content_sha256: idx.content_sha256,
             graph_semantic_digest: verified.semantic_digest().to_string(),
-            observer_spec_digest: sha256_hex(REAL_OBSERVER_SPEC),
+            observer_spec_digest: obs_digest,
+            adapter_content_sha256: outcome.adapter_content_sha256,
             hidden_dim: outcome.hidden_dim,
             fixture_only: false,
             source_family: outcome.source_family,
@@ -633,6 +653,7 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
     let save_ckpt = find_flag_val(args, "--save-ckpt");
     let resume_ckpt = find_flag_val(args, "--resume-ckpt");
     let export_readout = find_flag_val(args, "--export-readout");
+    let adapter_arg = find_flag_val(args, "--adapter");
     let use_jev_mor_v2 = args.iter().any(|a| a == "--jev-mor")
         || find_flag_val(args, "--head-schema").is_some_and(|s| {
             s.eq_ignore_ascii_case("v2") || s.eq_ignore_ascii_case(TV_COMPOSE_JEV_SCHEMA_V2)
@@ -687,20 +708,24 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
     let verified = verify_graph(&graph)?;
     let train_plan = compile_training(&verified, tier, &backend, &["jev_head.weight".to_string()])?;
 
+    let expected_adapter_sha = adapter_arg
+        .map(|p| compute_adapter_dir_sha256(Path::new(p)))
+        .transpose()?;
     let expected_observer = if is_fixture {
         sha256_hex(OBSERVER)
     } else {
-        sha256_hex(REAL_OBSERVER_SPEC)
+        observer_spec_digest_with_adapter(REAL_OBSERVER_SPEC, expected_adapter_sha.as_deref())
     };
     let feats = FeatureSource::load_dir(Path::new(features_dir))?;
     if feats.fixture_only != is_fixture
         || feats.base_content_sha256 != idx.content_sha256
         || feats.graph_semantic_digest != verified.semantic_digest()
         || feats.observer_spec_digest != expected_observer
+        || feats.adapter_content_sha256 != expected_adapter_sha
         || feats.hidden_dim != idx.hidden_dim
     {
         return Err(CoreError::ArtifactVerify(
-            "features do not match expected model, graph, observer or dimensions",
+            "features do not match expected model, adapter, graph, observer or dimensions",
         ));
     }
     let train_rows: Vec<&ExtractedFeatureRow> =
@@ -730,14 +755,74 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
     };
     let (bundle, head_schema_str, loss_start, loss_end, eval_acc, eff_rank, total_steps) =
         if use_jev_mor_v2 {
-            let (mor_head, ls, le, ev_acc) = train_jev_mor_v2_head(
+            // T06: Implement real verified checkpoint resume & save for JevMoRDecisionHead v2.
+            let mut start_step = 0_u64;
+            let resume_head = if let Some(rk) = resume_ckpt {
+                let ckpt = ComposeTapeCheckpoint::load_verified(
+                    Path::new(rk),
+                    &train_plan.semantic_digest,
+                    &train_plan.checkpoint_signature,
+                )?;
+                let mut h = tensvode_model_head::JevMoRDecisionHead::try_new_zero_init(
+                    feats.hidden_dim,
+                    action_dim,
+                    1.0,
+                    0.35,
+                )?;
+                let load_vec = |key: &str, dst: &mut Vec<f32>| -> CoreResult<()> {
+                    let v = ckpt.params.get(key).ok_or(CoreError::ArtifactCorrupted(
+                        "missing JevMoRDecisionHead tensor in resume checkpoint",
+                    ))?;
+                    if v.len() != dst.len() {
+                        return Err(CoreError::ArtifactVerify(
+                            "JevMoRDecisionHead checkpoint tensor length mismatch",
+                        ));
+                    }
+                    *dst = v.clone();
+                    Ok(())
+                };
+                load_vec("router_weight", &mut h.router_weight)?;
+                load_vec("router_bias", &mut h.router_bias)?;
+                load_vec("expert_proj", &mut h.expert_proj)?;
+                load_vec("expert_bias", &mut h.expert_bias)?;
+                load_vec("domain_weight", &mut h.domain_weight)?;
+                load_vec("domain_bias", &mut h.domain_bias)?;
+                load_vec("query_weight", &mut h.query_weight)?;
+                load_vec("query_bias", &mut h.query_bias)?;
+                start_step = ckpt.step;
+                Some(h)
+            } else {
+                None
+            };
+            let (mor_head, ls, le, ev_acc) = train_jev_mor_v2_head_from_opt(
                 feats.hidden_dim,
                 action_dim,
                 &train_rows,
                 &val_rows,
                 steps_n,
                 lr,
+                resume_head,
             )?;
+            let next_total_steps = start_step + steps_n as u64;
+            if let Some(sk) = save_ckpt {
+                let ckpt = ComposeTapeCheckpoint {
+                    graph_semantic_digest: train_plan.semantic_digest.clone(),
+                    plan_digest: train_plan.plan_digest.clone(),
+                    checkpoint_signature: train_plan.checkpoint_signature.clone(),
+                    step: next_total_steps,
+                    params: BTreeMap::from([
+                        ("router_weight".to_string(), mor_head.router_weight.clone()),
+                        ("router_bias".to_string(), mor_head.router_bias.clone()),
+                        ("expert_proj".to_string(), mor_head.expert_proj.clone()),
+                        ("expert_bias".to_string(), mor_head.expert_bias.clone()),
+                        ("domain_weight".to_string(), mor_head.domain_weight.clone()),
+                        ("domain_bias".to_string(), mor_head.domain_bias.clone()),
+                        ("query_weight".to_string(), mor_head.query_weight.clone()),
+                        ("query_bias".to_string(), mor_head.query_bias.clone()),
+                    ]),
+                };
+                ckpt.save_json(Path::new(sk))?;
+            }
             let bundle = mor_head.to_head_bundle(
                 "jev_mor_decision_head",
                 &feats.base_content_sha256,
@@ -752,7 +837,7 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
                 le,
                 ev_acc,
                 None,
-                steps_n as u64,
+                next_total_steps,
             )
         } else {
             let mut head =

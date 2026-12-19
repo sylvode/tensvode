@@ -29,21 +29,58 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+WEIGHT_EXTENSIONS = (".safetensors", ".gguf", ".bin", ".pt", ".tvqpack")
+METADATA_NAMES = (
+    "config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "model.safetensors.index.json",
+    "manifest.json",
+)
+
+
 def collect_base_digests(base_model: Path) -> dict[str, Any]:
     if not base_model.exists():
-        return {"present": False, "path": str(base_model), "files": {}}
-    files: dict[str, dict[str, Any]] = {}
-    if base_model.is_file():
-        files[base_model.name] = {
-            "bytes": base_model.stat().st_size,
-            "sha256": sha256_file(base_model),
+        return {
+            "present": False,
+            "path": str(base_model),
+            "files": {},
+            "weight_shards": {},
+            "base_weights_sha256": None,
         }
+    files: dict[str, dict[str, Any]] = {}
+    weight_shards: dict[str, dict[str, Any]] = {}
+    if base_model.is_file():
+        digest = sha256_file(base_model)
+        rec = {"bytes": base_model.stat().st_size, "sha256": digest}
+        files[base_model.name] = rec
+        weight_shards[base_model.name] = rec
     else:
-        for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors.index.json"):
+        for name in METADATA_NAMES:
             p = base_model / name
             if p.is_file():
                 files[name] = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
-    return {"present": True, "path": str(base_model), "files": files}
+        # F03: Stream-hash EVERY weight shard file in sorted relative-path order so any 1-byte
+        # weight mutation changes both `base_weights_sha256` and `abliteration_patch_sha256`.
+        shard_paths = sorted(
+            p
+            for p in base_model.rglob("*")
+            if p.is_file() and p.name.lower().endswith(WEIGHT_EXTENSIONS)
+        )
+        for p in shard_paths:
+            rel = p.relative_to(base_model).as_posix()
+            rec = {"bytes": p.stat().st_size, "sha256": sha256_file(p)}
+            files[rel] = rec
+            weight_shards[rel] = rec
+    weights_ledger = json.dumps(weight_shards, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    base_weights_sha256 = hashlib.sha256(weights_ledger).hexdigest() if weight_shards else None
+    return {
+        "present": True,
+        "path": str(base_model),
+        "files": files,
+        "weight_shards": weight_shards,
+        "base_weights_sha256": base_weights_sha256,
+    }
 
 
 def main() -> int:
@@ -115,14 +152,26 @@ def main() -> int:
     for cmd in verify_cmds:
         subprocess.run(cmd, cwd=args.repo, env=env, check=True)
 
-    base_digests = collect_base_digests(Path(args.base_model)) if args.base_model else {"present": False, "files": {}}
-    canonical_spec = json.dumps(
+    base_digests = (
+        collect_base_digests(Path(args.base_model))
+        if args.base_model
+        else {"present": False, "files": {}, "weight_shards": {}, "base_weights_sha256": None}
+    )
+    plan_spec = json.dumps(
         {
             "profile": cfg["profile"],
             "context_baseline_tokens": ctx_baseline,
             "operators": s0["operators"],
             "ortho_project": s0["ortho_project"],
             "sink_calibrate": s0["sink_calibrate"],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    plan_id = hashlib.sha256(plan_spec).hexdigest()
+    canonical_spec = json.dumps(
+        {
+            "plan_id": plan_id,
             "base_digests": base_digests,
         },
         sort_keys=True,
@@ -138,8 +187,12 @@ def main() -> int:
         "operators": s0["operators"],
         "ortho_project": s0["ortho_project"],
         "sink_calibrate": s0["sink_calibrate"],
+        "plan_id": plan_id,
         "base_digests": base_digests,
+        "base_weights_sha256": base_digests.get("base_weights_sha256"),
         "abliteration_patch_sha256": patch_sha256,
+        "weights_applied": False,
+        "post_apply_model_sha256": None,
         "operator_self_tests": "PASS",
     }
     manifest_path = out_dir / "stage0_surgery_manifest.json"
