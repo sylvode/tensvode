@@ -1,0 +1,21 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D08",
+  "op": "decode.sample_filtered_distribution",
+  "version": "v1",
+  "primary_source": "decode/decode-logits/src/lib.rs",
+  "rng_source": "decode/decode-sampling/src/lib.rs",
+  "symbols": [
+    "SamplingPolicyV1",
+    "RepetitionPenaltyMode",
+    "FilteredDistributionResult",
+    "compute_filtered_distribution_with_policy_f64",
+    "compute_filtered_distribution_f64",
+    "RollbackableChaCha8Stream"
+  ],
+  "invariants": [
+    "per_occurrence_penalty_on_hist_0_0_logits_4_1p5_p2_selects_token_1_while_unique_selects_0",
+    "256_equal_candidates_yield_support_256_uncapped_and_128_when_capped_at_128",
+    "empty_legal_mask_returns_grammar_deadlock_error"
+  ]
+}

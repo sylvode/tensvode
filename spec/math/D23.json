@@ -1,0 +1,23 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D23",
+  "op": "bench.decode_round_probe_gate",
+  "version": "v1",
+  "primary_source": "benchmark/bench-correctness/src/decode_gate.rs",
+  "binding_source": "benchmark/bench-report/src/math_archive.rs",
+  "symbols": [
+    "DecodeRoundProbe",
+    "DecodeProbeIdentity",
+    "NumericToleranceBudget",
+    "verify_decode_round_probe",
+    "DecodeQualityOutcome"
+  ],
+  "invariants": [
+    "double_sided_finiteness_and_duplicate_expert_validation_before_comparison",
+    "exact_mode_bitwise_comparison_catches_kv_pos_vs_neg_zero",
+    "quality_tradeoff_never_bypasses_identity_or_finiteness",
+    "legacy_probes_without_identity_do_not_fabricate_defaults",
+    "passed_flag_strictly_derived_from_verdict_eq_pass"
+  ],
+  "oracle_ref": "tests/math/D23/verify_d23.py"
+}

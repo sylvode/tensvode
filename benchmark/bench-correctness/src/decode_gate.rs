@@ -4,6 +4,8 @@
 //! the exact same forward pass, strictly separating `BlockFp32Reference`, `FixedInputTrace`,
 //! and `FreeGeneration` verification modes.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use tensvode_bench_core::trial::TuningMode;
 use tensvode_core_error::{CoreError, CoreResult};
@@ -12,6 +14,22 @@ pub use crate::math_verdict::{
     MathGateVerdict, MathVerdictKind, TV_MATH_VERDICT_SCHEMA_V1, TV_MATH_VERIFIER_VERSION_V1,
     VerdictEvaluationInput,
 };
+
+/// Current schema version for `D23` decode round probes.
+pub const DECODE_ROUND_PROBE_SCHEMA_V2: &str = "tv.decode.round_probe.v2";
+
+/// Optional same-round request/prefix/routing identity bound to a [`DecodeRoundProbe`] (`D23A`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodeProbeIdentity {
+    #[serde(default)]
+    pub schema_version: String,
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub prefix_digest: String,
+    #[serde(default)]
+    pub routing_policy: String,
+}
 
 /// Verification scope separating block-level reference, fixed-token trace, and free generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +57,9 @@ pub struct DecodeRoundProbe {
     pub scale_digest: String,
     /// Newly written KV values for this step.
     pub new_kv_rows: Vec<f32>,
+    /// Optional v2 probe identity (`D23A`); legacy probes leave this `None` and cannot fabricate defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<DecodeProbeIdentity>,
 }
 
 /// Calibrated numeric error budget for `TuningMode::Numeric` (§7.2).
@@ -103,11 +124,15 @@ pub struct DecodeQualityOutcome {
     pub verifier_version: String,
     pub scope: DecodeVerificationScope,
     pub bitwise_exact_logits: bool,
+    #[serde(default)]
+    pub bitwise_exact_kv: bool,
     pub top1_match: bool,
     pub median_abs_logit_err: f64,
     pub p99_abs_logit_err: f64,
     pub max_kv_abs_err: f64,
     pub kl_divergence: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_divergence: Option<String>,
     #[serde(default)]
     pub missing_evidence_reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,53 +189,205 @@ pub fn verify_decode_round_probe(
     let mut failures = Vec::new();
     let mut ref_invalid = Vec::new();
     let mut missing_evidence = Vec::new();
+    let mut first_divergence: Option<String> = None;
+    let mut set_div = |msg: String| {
+        if first_divergence.is_none() {
+            first_divergence = Some(msg);
+        }
+    };
 
-    // 0. Budget and reference integrity checks (`B04` fail-closed InvalidReference).
+    // 0. Budget and double-sided reference/identity integrity checks (`B04` / `D23A`).
     if let Err(err) = budget.validate() {
-        ref_invalid.push(format!("invalid NumericToleranceBudget: {err}"));
+        let msg = format!("invalid NumericToleranceBudget: {err}");
+        set_div(msg.clone());
+        ref_invalid.push(msg);
     }
-    if !reference.logits.iter().all(|v| v.is_finite()) {
-        ref_invalid.push("reference logits contain NaN or Inf".to_string());
+    if let Some((idx, v)) = reference
+        .logits
+        .iter()
+        .enumerate()
+        .find(|(_, v)| !v.is_finite())
+    {
+        let msg = format!(
+            "reference.logits[{idx}] non-finite (bits=0x{:08x})",
+            v.to_bits()
+        );
+        set_div(msg.clone());
+        ref_invalid.push(msg);
     }
-    if !reference.new_kv_rows.iter().all(|v| v.is_finite()) {
-        ref_invalid.push("reference new_kv_rows contain NaN or Inf".to_string());
+    if let Some((idx, v)) = reference
+        .new_kv_rows
+        .iter()
+        .enumerate()
+        .find(|(_, v)| !v.is_finite())
+    {
+        let msg = format!(
+            "reference.new_kv_rows[{idx}] non-finite (bits=0x{:08x})",
+            v.to_bits()
+        );
+        set_div(msg.clone());
+        ref_invalid.push(msg);
     }
-    if !reference.top_k_routes.iter().all(|(_, w)| w.is_finite()) {
-        ref_invalid.push("reference top_k_routes contain non-finite weight".to_string());
+    if let Some((idx, (eid, w))) = reference
+        .top_k_routes
+        .iter()
+        .enumerate()
+        .find(|(_, (_, w))| !w.is_finite())
+    {
+        let msg = format!(
+            "reference.top_k_routes[{idx}] (expert={eid}) non-finite weight (bits=0x{:08x})",
+            w.to_bits()
+        );
+        set_div(msg.clone());
+        ref_invalid.push(msg);
+    }
+    if has_duplicate_experts(&reference.top_k_routes) {
+        let msg = "reference.top_k_routes contains duplicate expert ID".to_string();
+        set_div(msg.clone());
+        ref_invalid.push(msg);
+    }
+    if reference.top_k_routes.len() != reference.expected_top_k {
+        let msg = format!(
+            "reference.top_k_routes count {} != expected_top_k {}",
+            reference.top_k_routes.len(),
+            reference.expected_top_k
+        );
+        set_div(msg.clone());
+        ref_invalid.push(msg);
     }
     if reference.from_retokenized_text {
-        ref_invalid
-            .push("reference probe used re-tokenized text token ID; reference invalid".to_string());
+        let msg = "reference probe used re-tokenized text token ID; reference invalid".to_string();
+        set_div(msg.clone());
+        ref_invalid.push(msg);
     }
     if reference.scale_digest.trim().is_empty() {
-        missing_evidence.push("reference probe missing scale_digest".to_string());
+        let msg = "reference probe missing scale_digest".to_string();
+        set_div(msg.clone());
+        missing_evidence.push(msg);
     }
     if candidate.scale_digest.trim().is_empty() {
-        missing_evidence.push("candidate probe missing scale_digest".to_string());
+        let msg = "candidate probe missing scale_digest".to_string();
+        set_div(msg.clone());
+        missing_evidence.push(msg);
     }
     if reference.step_idx != candidate.step_idx {
-        missing_evidence.push(format!(
+        let msg = format!(
             "step_idx mismatch: ref={} cand={}",
             reference.step_idx, candidate.step_idx
-        ));
+        );
+        set_div(msg.clone());
+        missing_evidence.push(msg);
+    }
+    if reference.expected_top_k != candidate.expected_top_k {
+        let msg = format!(
+            "expected_top_k mismatch: ref={} cand={}",
+            reference.expected_top_k, candidate.expected_top_k
+        );
+        set_div(msg.clone());
+        missing_evidence.push(msg);
+    }
+    let mut incompatible_version_reason: Option<String> = None;
+    match (&reference.identity, &candidate.identity) {
+        (Some(ri), Some(ci)) => {
+            if !ri.schema_version.is_empty() && ri.schema_version != DECODE_ROUND_PROBE_SCHEMA_V2 {
+                incompatible_version_reason = Some(format!(
+                    "reference probe schema '{}' incompatible with '{}'",
+                    ri.schema_version, DECODE_ROUND_PROBE_SCHEMA_V2
+                ));
+            }
+            if !ci.schema_version.is_empty() && ci.schema_version != DECODE_ROUND_PROBE_SCHEMA_V2 {
+                incompatible_version_reason = Some(format!(
+                    "candidate probe schema '{}' incompatible with '{}'",
+                    ci.schema_version, DECODE_ROUND_PROBE_SCHEMA_V2
+                ));
+            }
+            if ri.request_id != ci.request_id {
+                let msg = format!(
+                    "request_id mismatch: ref={} cand={}",
+                    ri.request_id, ci.request_id
+                );
+                set_div(msg.clone());
+                missing_evidence.push(msg);
+            }
+            if ri.prefix_digest != ci.prefix_digest {
+                let msg = format!(
+                    "prefix_digest mismatch: ref={} cand={}",
+                    ri.prefix_digest, ci.prefix_digest
+                );
+                set_div(msg.clone());
+                missing_evidence.push(msg);
+            }
+            if ri.routing_policy != ci.routing_policy {
+                let msg = format!(
+                    "routing_policy mismatch: ref={} cand={}",
+                    ri.routing_policy, ci.routing_policy
+                );
+                set_div(msg.clone());
+                missing_evidence.push(msg);
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            let msg =
+                "asymmetric probe identity: one side carries v2 identity while the other is legacy"
+                    .to_string();
+            set_div(msg.clone());
+            missing_evidence.push(msg);
+        }
+        (None, None) => {}
     }
 
     // 1. Re-tokenization forgery check.
     if candidate.from_retokenized_text {
-        failures.push(
-            "re-tokenized text token ID forbidden; must capture same-pass token ID".to_string(),
-        );
+        let msg = "candidate re-tokenized text token ID forbidden; must capture same-pass token ID"
+            .to_string();
+        set_div(msg.clone());
+        failures.push(msg);
     }
 
-    // 2. Non-finite check on candidate logits, KV, and route weights.
-    if !candidate.logits.iter().all(|v| v.is_finite()) {
-        failures.push("candidate logits contain NaN or Inf".to_string());
+    // 2. Non-finite and duplicate-expert checks on candidate logits, KV, and route weights.
+    if let Some((idx, v)) = candidate
+        .logits
+        .iter()
+        .enumerate()
+        .find(|(_, v)| !v.is_finite())
+    {
+        let msg = format!(
+            "candidate.logits[{idx}] non-finite (bits=0x{:08x})",
+            v.to_bits()
+        );
+        set_div(msg.clone());
+        failures.push(msg);
     }
-    if !candidate.new_kv_rows.iter().all(|v| v.is_finite()) {
-        failures.push("candidate new_kv_rows contain NaN or Inf".to_string());
+    if let Some((idx, v)) = candidate
+        .new_kv_rows
+        .iter()
+        .enumerate()
+        .find(|(_, v)| !v.is_finite())
+    {
+        let msg = format!(
+            "candidate.new_kv_rows[{idx}] non-finite (bits=0x{:08x})",
+            v.to_bits()
+        );
+        set_div(msg.clone());
+        failures.push(msg);
     }
-    if !candidate.top_k_routes.iter().all(|(_, w)| w.is_finite()) {
-        failures.push("candidate top_k_routes contain non-finite weight".to_string());
+    if let Some((idx, (eid, w))) = candidate
+        .top_k_routes
+        .iter()
+        .enumerate()
+        .find(|(_, (_, w))| !w.is_finite())
+    {
+        let msg = format!(
+            "candidate.top_k_routes[{idx}] (expert={eid}) non-finite weight (bits=0x{:08x})",
+            w.to_bits()
+        );
+        set_div(msg.clone());
+        failures.push(msg);
+    }
+    if has_duplicate_experts(&candidate.top_k_routes) {
+        let msg = "candidate.top_k_routes contains duplicate expert ID".to_string();
+        set_div(msg.clone());
+        failures.push(msg);
     }
 
     // 3. Dropped expert / Top-K route count check.
@@ -262,13 +439,21 @@ pub fn verify_decode_round_probe(
     let top1_match = argmax_idx(&reference.logits) == argmax_idx(&candidate.logits)
         && reference.sampled_token_id == candidate.sampled_token_id;
 
-    // 6. KV new-row verification.
+    // 6. KV new-row verification (bitwise check catches +0.0 vs -0.0 in Exact mode, `D23A`).
+    let bitwise_exact_kv = reference.new_kv_rows.len() == candidate.new_kv_rows.len()
+        && reference
+            .new_kv_rows
+            .iter()
+            .zip(candidate.new_kv_rows.iter())
+            .all(|(r, c)| r.to_bits() == c.to_bits());
     let max_kv_abs_err = if reference.new_kv_rows.len() != candidate.new_kv_rows.len() {
-        failures.push(format!(
+        let msg = format!(
             "new_kv_rows length mismatch: ref={} cand={}",
             reference.new_kv_rows.len(),
             candidate.new_kv_rows.len()
-        ));
+        );
+        set_div(msg.clone());
+        failures.push(msg);
         f64::INFINITY
     } else {
         reference
@@ -279,23 +464,52 @@ pub fn verify_decode_round_probe(
             .fold(0.0_f64, f64::max)
     };
 
+    let bitwise_exact_routes = reference.top_k_routes.len() == candidate.top_k_routes.len()
+        && reference
+            .top_k_routes
+            .iter()
+            .zip(candidate.top_k_routes.iter())
+            .all(|((re, rw), (ce, cw))| re == ce && rw.to_bits() == cw.to_bits());
+
     match mode {
         TuningMode::Exact => {
             if !bitwise_exact_logits {
-                failures.push(format!(
+                let msg = format!(
                     "Exact mode requires bitwise-identical logits (median_err={median_err:.3e}, p99={p99_err:.3e})"
-                ));
+                );
+                set_div(msg.clone());
+                failures.push(msg);
             }
             if !top1_match {
-                failures.push("Exact mode sampled_token_id / top-1 mismatch".to_string());
+                let msg = "Exact mode sampled_token_id / top-1 mismatch".to_string();
+                set_div(msg.clone());
+                failures.push(msg);
             }
-            if max_kv_abs_err > 0.0 {
-                failures.push(format!(
-                    "Exact mode requires bitwise-identical new_kv_rows (max_kv_err={max_kv_abs_err:.3e})"
-                ));
+            if !bitwise_exact_kv {
+                let first_kv_diff = reference
+                    .new_kv_rows
+                    .iter()
+                    .zip(candidate.new_kv_rows.iter())
+                    .enumerate()
+                    .find(|(_, (r, c))| r.to_bits() != c.to_bits())
+                    .map(|(i, (r, c))| {
+                        format!(
+                            "new_kv_rows[{i}] bits ref=0x{:08x} cand=0x{:08x}",
+                            r.to_bits(),
+                            c.to_bits()
+                        )
+                    })
+                    .unwrap_or_else(|| "new_kv_rows bitwise mismatch".to_string());
+                let msg = format!(
+                    "Exact mode requires bitwise-identical new_kv_rows ({first_kv_diff}, max_kv_err={max_kv_abs_err:.3e})"
+                );
+                set_div(msg.clone());
+                failures.push(msg);
             }
-            if candidate.top_k_routes != reference.top_k_routes {
-                failures.push("Exact mode Top-K routing table mismatch".to_string());
+            if !bitwise_exact_routes {
+                let msg = "Exact mode Top-K routing table bitwise mismatch".to_string();
+                set_div(msg.clone());
+                failures.push(msg);
             }
         }
         TuningMode::Numeric => {
@@ -333,7 +547,7 @@ pub fn verify_decode_round_probe(
         }
     }
 
-    let verdict = if !ref_invalid.is_empty() {
+    let verdict = if incompatible_version_reason.is_some() || !ref_invalid.is_empty() {
         failures.splice(0..0, ref_invalid);
         MathVerdictKind::InvalidReference
     } else if !missing_evidence.is_empty() {
@@ -350,15 +564,27 @@ pub fn verify_decode_round_probe(
         verifier_version: TV_MATH_VERIFIER_VERSION_V1.to_string(),
         scope: reference.scope,
         bitwise_exact_logits,
+        bitwise_exact_kv,
         top1_match,
         median_abs_logit_err: median_err,
         p99_abs_logit_err: p99_err,
         max_kv_abs_err,
         kl_divergence: kl,
+        first_divergence,
         missing_evidence_reasons: missing_evidence,
-        incompatible_version_reason: None,
+        incompatible_version_reason,
         failure_reasons: failures,
     })
+}
+
+fn has_duplicate_experts(routes: &[(usize, f32)]) -> bool {
+    let mut seen = BTreeSet::new();
+    for &(eid, _) in routes {
+        if !seen.insert(eid) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -377,6 +603,12 @@ mod tests {
             expected_top_k: 2,
             scale_digest: "scale_sha_v1".to_string(),
             new_kv_rows: vec![0.25, -0.5, 1.0, 0.75],
+            identity: Some(DecodeProbeIdentity {
+                schema_version: DECODE_ROUND_PROBE_SCHEMA_V2.to_string(),
+                request_id: "req-d23-001".to_string(),
+                prefix_digest: "pref_sha_v1".to_string(),
+                routing_policy: "ds41_shrink_v1".to_string(),
+            }),
         }
     }
 
@@ -452,5 +684,81 @@ mod tests {
         let out_m = verify_decode_round_probe(&r, &no_scale, TuningMode::Numeric, &budget).unwrap();
         assert_eq!(out_m.verdict, MathVerdictKind::Inconclusive);
         assert!(!out_m.passed);
+    }
+
+    #[test]
+    fn d23_single_mutation_matrix_catches_kv_zero_sign_dup_expert_route_nan_and_quality_bypass() {
+        let mut r = base_probe();
+        r.step_idx = 2;
+        r.new_kv_rows[0] = 0.0_f32;
+        let budget = NumericToleranceBudget::default();
+
+        let ok = verify_decode_round_probe(&r, &r, TuningMode::Exact, &budget).unwrap();
+        assert_eq!(ok.verdict, MathVerdictKind::Pass);
+        assert!(ok.passed && ok.bitwise_exact_kv);
+
+        // 1. Exact mode detects KV +0.0 vs -0.0 sign bit flip.
+        let mut neg_zero_kv = r.clone();
+        neg_zero_kv.new_kv_rows[0] = -0.0_f32;
+        let out_z =
+            verify_decode_round_probe(&r, &neg_zero_kv, TuningMode::Exact, &budget).unwrap();
+        assert_eq!(out_z.verdict, MathVerdictKind::Fail);
+        assert!(!out_z.passed && !out_z.bitwise_exact_kv);
+
+        // 2. Candidate route weight NaN -> Fail with localization.
+        let mut route_nan = r.clone();
+        route_nan.top_k_routes[1].1 = f32::NAN;
+        let out_rn =
+            verify_decode_round_probe(&r, &route_nan, TuningMode::Numeric, &budget).unwrap();
+        assert_eq!(out_rn.verdict, MathVerdictKind::Fail);
+        assert!(!out_rn.passed);
+        assert!(
+            out_rn
+                .first_divergence
+                .as_deref()
+                .unwrap()
+                .contains("top_k_routes")
+        );
+
+        // 3. Duplicate expert ID -> Fail.
+        let mut dup_exp = r.clone();
+        dup_exp.top_k_routes = vec![(3, 0.5), (3, 0.5)];
+        let out_dup =
+            verify_decode_round_probe(&r, &dup_exp, TuningMode::Numeric, &budget).unwrap();
+        assert_eq!(out_dup.verdict, MathVerdictKind::Fail);
+        assert!(!out_dup.passed);
+
+        // 4. QualityTradeoff NEVER bypasses reference NaN or step 2 vs 9 identity mismatch.
+        let mut ref_nan = r.clone();
+        ref_nan.new_kv_rows[1] = f32::NAN;
+        let out_qt_ref =
+            verify_decode_round_probe(&ref_nan, &r, TuningMode::QualityTradeoff, &budget).unwrap();
+        assert_eq!(out_qt_ref.verdict, MathVerdictKind::InvalidReference);
+        assert!(!out_qt_ref.passed);
+
+        let mut step9 = r.clone();
+        step9.step_idx = 9;
+        let out_qt_step =
+            verify_decode_round_probe(&r, &step9, TuningMode::QualityTradeoff, &budget).unwrap();
+        assert_eq!(out_qt_step.verdict, MathVerdictKind::Inconclusive);
+        assert!(!out_qt_step.passed);
+
+        // 5. Numeric boundary check: inside budget passes, just outside budget fails.
+        let mut inside = r.clone();
+        inside.new_kv_rows[1] += 5e-4;
+        assert_eq!(
+            verify_decode_round_probe(&r, &inside, TuningMode::Numeric, &budget)
+                .unwrap()
+                .verdict,
+            MathVerdictKind::Pass
+        );
+        let mut outside = r.clone();
+        outside.new_kv_rows[1] += 2e-3;
+        assert_eq!(
+            verify_decode_round_probe(&r, &outside, TuningMode::Numeric, &budget)
+                .unwrap()
+                .verdict,
+            MathVerdictKind::Fail
+        );
     }
 }

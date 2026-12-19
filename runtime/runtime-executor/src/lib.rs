@@ -546,57 +546,76 @@ impl RuntimeExecutor {
             } else {
                 let proposal =
                     propose_mtp_chain(model, frontier_token, &mat_state, draft_k, backend)?;
-                let mut step_input = Vec::with_capacity(1 + draft_k);
-                step_input.push(frontier_token);
-                step_input.extend_from_slice(&proposal.draft_tokens);
-                let staged = model.forward_causal_staged(
-                    &step_input,
-                    &mat_state,
-                    None,
-                    backend,
-                    &mut ctx,
-                )?;
+                let v = model.config.vocab_size;
+                let has_valid_proposal_q = proposal.draft_conditional_probs.len() == draft_k
+                    && proposal
+                        .draft_conditional_probs
+                        .iter()
+                        .all(|q| q.len() == v);
+                if !has_valid_proposal_q {
+                    // D07A fail-closed compatibility fallback: when true conditional `q` is absent,
+                    // fall back to standard single-step decoding on the identical prefix BEFORE any emit.
+                    let staged = model.forward_causal_staged(
+                        &[frontier_token],
+                        &mat_state,
+                        None,
+                        backend,
+                        &mut ctx,
+                    )?;
+                    let (z, _) = sample_next_token(
+                        &staged.lm_logits,
+                        &history,
+                        None,
+                        &req.sampling,
+                        &mut rng,
+                    )?;
+                    (Vec::new(), 0_usize, z, staged)
+                } else {
+                    let mut step_input = Vec::with_capacity(1 + draft_k);
+                    step_input.push(frontier_token);
+                    step_input.extend_from_slice(&proposal.draft_tokens);
+                    let staged = model.forward_causal_staged(
+                        &step_input,
+                        &mat_state,
+                        None,
+                        backend,
+                        &mut ctx,
+                    )?;
 
-                let v = staged.vocab_size;
-                let mut draft_dists = Vec::with_capacity(draft_k);
-                let mut target_dists = Vec::with_capacity(draft_k + 1);
-                let mut temp_hist = history.clone();
-                for i in 0..draft_k {
-                    let q_dist = compute_filtered_distribution_f64(
-                        &proposal.draft_raw_logits[i],
+                    let v = staged.vocab_size;
+                    let mut target_dists = Vec::with_capacity(draft_k + 1);
+                    let mut temp_hist = history.clone();
+                    for i in 0..draft_k {
+                        let p_dist = compute_filtered_distribution_f64(
+                            &staged.lm_logits[i * v..(i + 1) * v],
+                            &temp_hist,
+                            None,
+                            &req.sampling,
+                        )?;
+                        target_dists.push(p_dist);
+                        temp_hist.push(proposal.draft_tokens[i]);
+                    }
+                    target_dists.push(compute_filtered_distribution_f64(
+                        &staged.lm_logits[draft_k * v..(draft_k + 1) * v],
                         &temp_hist,
                         None,
                         &req.sampling,
+                    )?);
+
+                    // D07A/B: consume the proposer's TRUE per-slot conditional `q` (never rebuild fake `q` from raw logits).
+                    let ver = verify_speculative_chain(
+                        &proposal.draft_tokens,
+                        &proposal.draft_conditional_probs,
+                        &target_dists,
+                        &mut rng,
                     )?;
-                    let p_dist = compute_filtered_distribution_f64(
-                        &staged.lm_logits[i * v..(i + 1) * v],
-                        &temp_hist,
-                        None,
-                        &req.sampling,
-                    )?;
-                    draft_dists.push(q_dist);
-                    target_dists.push(p_dist);
-                    temp_hist.push(proposal.draft_tokens[i]);
+                    (
+                        proposal.draft_tokens,
+                        ver.accepted_count,
+                        ver.final_token,
+                        staged,
+                    )
                 }
-                target_dists.push(compute_filtered_distribution_f64(
-                    &staged.lm_logits[draft_k * v..(draft_k + 1) * v],
-                    &temp_hist,
-                    None,
-                    &req.sampling,
-                )?);
-
-                let ver = verify_speculative_chain(
-                    &proposal.draft_tokens,
-                    &draft_dists,
-                    &target_dists,
-                    &mut rng,
-                )?;
-                (
-                    proposal.draft_tokens,
-                    ver.accepted_count,
-                    ver.final_token,
-                    staged,
-                )
             };
 
             let (report, next_mat) = commit_staged_model_step(

@@ -216,30 +216,48 @@ pub fn linear_recurrent_scan_f32(
     Ok((outputs, trajectory))
 }
 
-/// Numerically stable FP64 Softmax used by `decode-verify` and loss verification.
+/// Numerically stable FP64 Softmax used by `decode-verify` and loss verification (`D04B`).
+/// Subtracts `max_l` and keeps `log_z = sum_exp.ln()` shifted without adding `max_l` back.
 pub fn stable_softmax_f64(logits: &[f64]) -> CoreResult<Vec<f64>> {
     if logits.is_empty() {
         return Err(CoreError::InvalidLayout(
             "empty logits in stable_softmax_f64",
         ));
     }
-    if logits.iter().any(|x| x.is_nan()) {
-        return Err(CoreError::NumericalFault("NaN detected in logits"));
+    if logits.iter().any(|x| x.is_nan() || (*x == f64::INFINITY)) {
+        return Err(CoreError::NumericalFault(
+            "NaN or +Inf detected in stable_softmax_f64 logits",
+        ));
     }
     let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     if !max_l.is_finite() {
         return Err(CoreError::GrammarDeadlock("all logits are -infinity"));
     }
-    let sum_exp: f64 = logits.iter().map(|&x| (x - max_l).exp()).sum();
+    let sum_exp: f64 = logits
+        .iter()
+        .map(|&x| {
+            if x.is_finite() {
+                (x - max_l).exp()
+            } else {
+                0.0
+            }
+        })
+        .sum();
     if !sum_exp.is_finite() || sum_exp <= 0.0 {
         return Err(CoreError::NumericalFault(
             "non-positive or non-finite softmax partition function",
         ));
     }
-    let lse = max_l + sum_exp.ln();
+    let log_z = sum_exp.ln();
     Ok(logits
         .iter()
-        .map(|&x| if x.is_finite() { (x - lse).exp() } else { 0.0 })
+        .map(|&x| {
+            if x.is_finite() {
+                ((x - max_l) - log_z).exp()
+            } else {
+                0.0
+            }
+        })
         .collect())
 }
 
@@ -259,5 +277,14 @@ mod tests {
         // Linear recurrence h' = 10*h + t: h_0 = 0, inputs [2, 4] -> trajectory [2, 24]
         let (_, traj) = linear_recurrent_scan_f32(&[0.0], &[2.0, 4.0], &[10.0], 2, 1).unwrap();
         assert_eq!(traj, vec![vec![2.0], vec![24.0]]);
+
+        // D04B: 2^53 and 2^54 equal logits MUST yield [0.5, 0.5] summing to 1.0 (not [1.0, 1.0]).
+        for shift in [(1_u64 << 53) as f64, (1_u64 << 54) as f64] {
+            let p = stable_softmax_f64(&[shift, shift]).unwrap();
+            assert!((p[0] - 0.5).abs() < 1e-14 && (p[1] - 0.5).abs() < 1e-14);
+            assert!(((p[0] + p[1]) - 1.0).abs() < 1e-14);
+        }
+        assert!(stable_softmax_f64(&[f64::INFINITY, 0.0]).is_err());
+        assert!(stable_softmax_f64(&[f64::NEG_INFINITY, f64::NEG_INFINITY]).is_err());
     }
 }

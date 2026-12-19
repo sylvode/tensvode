@@ -1,0 +1,18 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D22",
+  "op": "bench.service_regression_and_holm",
+  "version": "v1",
+  "primary_source": "benchmark/bench-runtime/src/service_regression.rs",
+  "binding_sources": [
+    "benchmark/bench-core/src/trial.rs::compute_stream_tps",
+    "benchmark/bench-correctness/src/lib.rs::holm_bonferroni_stepdown"
+  ],
+  "invariants": [
+    "unique_logical_request_settlement_against_preregistered_manifest",
+    "reject_duplicate_terminal_id_and_unknown_id_never_clamp_ratio",
+    "event_difference_stream_tps_6_tok_s_for_4_then_10_over_1s_and_none_for_single_batch",
+    "ascending_holm_stepdown_stops_at_first_non_rejection_retaining_2126_3832_6042_8000_at_0p01"
+  ],
+  "oracle_ref": "tests/math/D22/verify_d22.py"
+}

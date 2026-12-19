@@ -1,0 +1,21 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D14",
+  "op": "autodiff.central_finite_diff_check",
+  "version": "v1",
+  "primary_source": "autodiff/autodiff-check/src/lib.rs",
+  "binding_source": "distillation/distillation-kl/src/lib.rs::verify_single_temperature_scaling",
+  "symbols": [
+    "verify_central_finite_diff",
+    "verify_central_finite_diff_detailed",
+    "verify_directional_vjp_inner_product",
+    "verify_single_temperature_scaling"
+  ],
+  "invariants": [
+    "reject_non_finite_x_grad_step_h_tol_and_loss_evals",
+    "divide_by_actual_representable_effective_dx",
+    "report_step_collapsed_never_ok_zero_on_2pow54_h_1e_6",
+    "verify_both_observed_and_reference_in_temperature_scaling_check"
+  ],
+  "oracle_ref": "tests/math/D14/verify_d14.py"
+}

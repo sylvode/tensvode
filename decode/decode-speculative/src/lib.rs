@@ -487,6 +487,9 @@ mod tests {
             let mtp_prop = MtpProposal {
                 draft_tokens: vec![mtp_tok],
                 draft_raw_logits: vec![mtp_logits],
+                draft_conditional_probs: vec![
+                    MtpProposal::point_mass_distribution(vocab, mtp_tok).unwrap(),
+                ],
                 used_hidden_tap_conditioning: has_hidden_tap,
             };
 

@@ -196,6 +196,10 @@ mod tests {
         let prop = MtpProposal {
             draft_tokens: draft.to_vec(),
             draft_raw_logits: vec![vec![0.0; VOCAB], vec![0.0; VOCAB]],
+            draft_conditional_probs: draft
+                .iter()
+                .map(|&t| MtpProposal::point_mass_distribution(VOCAB, t).unwrap())
+                .collect(),
             used_hidden_tap_conditioning: true,
         };
         let stochastic = SamplingParams {

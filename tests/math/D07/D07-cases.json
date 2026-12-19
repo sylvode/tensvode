@@ -1,0 +1,11 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D07",
+  "cases": [
+    { "id": "D07-01", "case": "rational_tree_vocab_2_to_4_draft_k_1_to_4", "expected": "EXACT_STRING_PARITY" },
+    { "id": "D07-02", "case": "bimodal_tie_delta_0_vs_buggy_softmax_q", "expected": "FIXED_HALF_HALF_OLD_COLLAPSED" },
+    { "id": "D07-03", "case": "target_masks_draft_p0_u0", "expected": "HARD_REJECT" },
+    { "id": "D07-04", "case": "zero_residual_mass_p_eq_q", "expected": "NO_RESAMPLE_EXACT" },
+    { "id": "D07-05", "case": "eos_and_budget_truncation", "expected": "EXACT_LENGTH_PARITY" }
+  ]
+}

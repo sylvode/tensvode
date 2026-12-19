@@ -274,9 +274,9 @@ pub fn multi_root_vjp(tape: &AutodiffTape, roots: &[(VarId, Vec<f64>)]) -> CoreR
                         let slice = &lv[row * (*vocab)..(row + 1) * (*vocab)];
                         let max_l = slice.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                         let sum_exp: f64 = slice.iter().map(|&x| (x - max_l).exp()).sum();
-                        let lse = max_l + sum_exp.ln();
+                        let log_z = sum_exp.ln();
                         for c in 0..*vocab {
-                            let prob = (slice[c] - lse).exp();
+                            let prob = ((slice[c] - max_l) - log_z).exp();
                             let indicator = if c == tgt { 1.0 } else { 0.0 };
                             dl[row * (*vocab) + c] = scale * (prob - indicator);
                         }

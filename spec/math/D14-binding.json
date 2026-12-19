@@ -1,0 +1,8 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D14",
+  "production_entrypoint": "autodiff/autodiff-check/src/lib.rs::verify_central_finite_diff",
+  "detailed_entrypoint": "autodiff/autodiff-check/src/lib.rs::verify_central_finite_diff_detailed",
+  "directional_entrypoint": "autodiff/autodiff-check/src/lib.rs::verify_directional_vjp_inner_product",
+  "temp_scaling_binding": "distillation/distillation-kl/src/lib.rs::verify_single_temperature_scaling"
+}

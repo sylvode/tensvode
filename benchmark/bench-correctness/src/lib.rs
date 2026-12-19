@@ -2,6 +2,7 @@
 //! unbiased speculative probability identity enumeration, and pre-registered Holm-Bonferroni
 //! multiple-hypothesis statistical regression gate.
 
+use serde::{Deserialize, Serialize};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_shape::{DenseViewSpec, Shape, Strides};
 use tensvode_core_types::TokenId;
@@ -15,6 +16,108 @@ pub use math_verdict::{
     MathGateVerdict, MathVerdictKind, TV_MATH_VERDICT_SCHEMA_V1, TV_MATH_VERIFIER_VERSION_V1,
     VerdictEvaluationInput,
 };
+
+/// Result of an ascending step-down Holm-Bonferroni family-wise error test (`D22B`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HolmStepdownResult {
+    pub rule_version: String,
+    pub alpha_fwer: f64,
+    pub raw_p_values: Vec<f64>,
+    pub rejected_indices: Vec<usize>,
+    pub null_retained: bool,
+}
+
+/// High-precision complementary error function `erfc(x)` for `x >= 0`.
+fn erfc_nonneg(x: f64) -> f64 {
+    if x == 0.0 {
+        return 1.0;
+    }
+    if x > 27.5 {
+        return 0.0;
+    }
+    let t = 1.0 / (1.0 + 0.5 * x);
+    let poly = -1.265_512_23
+        + t * (1.000_023_68
+            + t * (0.374_091_96
+                + t * (0.096_784_18
+                    + t * (-0.186_288_06
+                        + t * (0.278_868_07
+                            + t * (-1.135_203_98
+                                + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77))))))));
+    (t * (-x * x + poly).exp()).clamp(0.0, 1.0)
+}
+
+/// Computes two-sided normal-approximation p-values for category counts against `expected_probs` (`D22B`).
+pub fn two_sided_binomial_z_pvalues(
+    counts: &[usize],
+    expected_probs: &[f64],
+) -> CoreResult<Vec<f64>> {
+    if counts.is_empty() || counts.len() != expected_probs.len() {
+        return Err(CoreError::InvalidLayout(
+            "counts and expected_probs must be non-empty and identical length",
+        ));
+    }
+    let n_total: usize = counts.iter().sum();
+    if n_total == 0 {
+        return Err(CoreError::Config("total sample count must be > 0"));
+    }
+    let nf = n_total as f64;
+    let mut pvals = Vec::with_capacity(counts.len());
+    for (&c, &p0) in counts.iter().zip(expected_probs.iter()) {
+        if !p0.is_finite() || p0 <= 0.0 || p0 >= 1.0 {
+            return Err(CoreError::Config(
+                "expected null probability must be finite and in (0, 1)",
+            ));
+        }
+        let emp = (c as f64) / nf;
+        let se = (p0 * (1.0 - p0) / nf).sqrt();
+        let z = (emp - p0).abs() / se;
+        pvals.push(erfc_nonneg(z / std::f64::consts::SQRT_2));
+    }
+    Ok(pvals)
+}
+
+/// Ascending step-down Holm-Bonferroni test (`D22B`): sorts `p_values` ascending, compares
+/// `p_(k) <= alpha_fwer / (m - k)`, and **stops immediately at the first non-rejection**.
+pub fn holm_bonferroni_stepdown(
+    p_values: &[f64],
+    alpha_fwer: f64,
+) -> CoreResult<HolmStepdownResult> {
+    if p_values.is_empty() || !alpha_fwer.is_finite() || alpha_fwer <= 0.0 || alpha_fwer >= 1.0 {
+        return Err(CoreError::Config(
+            "holm_bonferroni_stepdown requires non-empty p_values and 0 < alpha_fwer < 1",
+        ));
+    }
+    for &p in p_values {
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            return Err(CoreError::NumericalFault(
+                "p-value must be finite and in [0, 1]",
+            ));
+        }
+    }
+    let m = p_values.len();
+    let mut indexed: Vec<(usize, f64)> = p_values.iter().copied().enumerate().collect();
+    indexed.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut rejected = Vec::new();
+    for (rank, &(orig_idx, p_val)) in indexed.iter().enumerate() {
+        let thresh = alpha_fwer / ((m - rank) as f64);
+        if p_val <= thresh {
+            rejected.push(orig_idx);
+        } else {
+            break;
+        }
+    }
+    rejected.sort_unstable();
+    let null_retained = rejected.is_empty();
+    Ok(HolmStepdownResult {
+        rule_version: "d22.holm_stepdown.v1".to_string(),
+        alpha_fwer,
+        raw_p_values: p_values.to_vec(),
+        rejected_indices: rejected,
+        null_retained,
+    })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeculativeVerificationReport {
@@ -223,23 +326,16 @@ pub fn run_full_correctness_and_statistical_gate() -> CoreResult<SpeculativeVeri
         }
     }
 
-    // Two-sided z-statistics sorted descending for step-down Holm-Bonferroni at FWER alpha = 0.01
-    let mut z_scores = Vec::with_capacity(4);
+    // True ascending step-down Holm-Bonferroni at FWER alpha = 0.01 (`D22B`)
     let mut tvd = 0.0_f64;
     let nf = n_samples as f64;
     for i in 0..4 {
         let emp = (counts[i] as f64) / nf;
         tvd += 0.5 * (emp - p_target[i]).abs();
-        let se = (p_target[i] * (1.0 - p_target[i]) / nf).sqrt();
-        z_scores.push((emp - p_target[i]).abs() / se);
     }
-    z_scores.sort_by(|a, b| b.total_cmp(a));
-    // Critical two-sided normal z values for alpha / (4 - rank): alpha=0.01 -> 0.0025 (z=3.023), 0.0033 (z=2.935), 0.005 (z=2.807), 0.01 (z=2.576)
-    let holm_z_thresholds = [3.023_f64, 2.935, 2.807, 2.576];
-    let holm_bonferroni_null_retained = z_scores
-        .iter()
-        .zip(holm_z_thresholds.iter())
-        .all(|(&z, &crit)| z <= crit);
+    let pvals = two_sided_binomial_z_pvalues(&counts, &p_target)?;
+    let holm = holm_bonferroni_stepdown(&pvals, 0.01)?;
+    let holm_bonferroni_null_retained = holm.null_retained;
 
     Ok(SpeculativeVerificationReport {
         frontier_transitions_verified: transitions,
@@ -265,5 +361,20 @@ mod tests {
         assert!(rep.analytical_max_mass_identity_error < 1e-15);
         assert!(rep.holm_bonferroni_null_retained);
         assert!(rep.max_empirical_tvd < 0.015);
+    }
+
+    #[test]
+    fn d22_holm_stepdown_stops_at_first_non_rejection_for_2126_3832_6042_8000_and_rejects_shifted()
+    {
+        let null_p = [0.10_f64, 0.20, 0.30, 0.40];
+        let pvals = two_sided_binomial_z_pvalues(&[2126, 3832, 6042, 8000], &null_p).unwrap();
+        let holm = holm_bonferroni_stepdown(&pvals, 0.01).unwrap();
+        assert!(holm.null_retained);
+        assert!(holm.rejected_indices.is_empty());
+
+        let bad_pvals = two_sided_binomial_z_pvalues(&[2300, 3700, 6000, 8000], &null_p).unwrap();
+        let bad_holm = holm_bonferroni_stepdown(&bad_pvals, 0.01).unwrap();
+        assert!(!bad_holm.null_retained);
+        assert!(!bad_holm.rejected_indices.is_empty());
     }
 }

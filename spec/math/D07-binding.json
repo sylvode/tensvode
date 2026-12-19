@@ -1,0 +1,11 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D07",
+  "entrypoints": [
+    "decode/decode-mtp/src/lib.rs::propose_mtp_chain",
+    "decode/decode-mtp/src/lib.rs::MtpProposal::point_mass_distribution",
+    "decode/decode-verify/src/lib.rs::verify_speculative_chain_with_draws",
+    "runtime/runtime-executor/src/lib.rs::RuntimeExecutor::execute_generate"
+  ],
+  "scope_note": "Generic RuntimeExecutor path verification does not certify DS41, Qwen, or fused specialized draft paths."
+}

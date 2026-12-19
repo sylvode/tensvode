@@ -1,0 +1,10 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D22",
+  "entrypoints": [
+    "benchmark/bench-runtime/src/service_regression.rs::evaluate_service_regression_with_manifest",
+    "benchmark/bench-core/src/trial.rs::compute_stream_tps",
+    "benchmark/bench-correctness/src/lib.rs::holm_bonferroni_stepdown",
+    "benchmark/bench-correctness/src/lib.rs::two_sided_binomial_z_pvalues"
+  ]
+}

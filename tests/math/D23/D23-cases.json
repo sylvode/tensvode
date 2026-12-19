@@ -1,0 +1,18 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D23",
+  "cases": [
+    { "id": "D23-01", "mutation": "none", "mode": "exact", "expected_verdict": "PASS" },
+    { "id": "D23-02", "mutation": "reference_kv_nan", "mode": "numeric", "expected_verdict": "INVALID_REFERENCE" },
+    { "id": "D23-03", "mutation": "candidate_kv_nan", "mode": "numeric", "expected_verdict": "FAIL" },
+    { "id": "D23-04", "mutation": "candidate_route_nan", "mode": "numeric", "expected_verdict": "FAIL" },
+    { "id": "D23-05", "mutation": "duplicate_expert_id", "mode": "numeric", "expected_verdict": "FAIL" },
+    { "id": "D23-06", "mutation": "step_2_vs_9", "mode": "exact", "expected_verdict": "INCONCLUSIVE" },
+    { "id": "D23-07", "mutation": "kv_pos_vs_neg_zero", "mode": "exact", "expected_verdict": "FAIL" },
+    { "id": "D23-08", "mutation": "negative_budget", "mode": "numeric", "expected_verdict": "INVALID_REFERENCE" },
+    { "id": "D23-09", "mutation": "missing_scale_digest", "mode": "numeric", "expected_verdict": "INCONCLUSIVE" },
+    { "id": "D23-10", "mutation": "retokenized_token", "mode": "numeric", "expected_verdict": "FAIL" },
+    { "id": "D23-11", "mutation": "quality_tradeoff_ref_kv_nan", "mode": "quality_tradeoff", "expected_verdict": "INVALID_REFERENCE" },
+    { "id": "D23-12", "mutation": "quality_tradeoff_step_2_vs_9", "mode": "quality_tradeoff", "expected_verdict": "INCONCLUSIVE" }
+  ]
+}

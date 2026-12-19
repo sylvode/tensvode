@@ -31,3 +31,6 @@ tensvode-decode-stream.workspace = true
 tensvode-runtime-request.workspace = true
 tensvode-runtime-sequence.workspace = true
 tensvode-decode-mtp.workspace = true
+
+[dev-dependencies]
+tensvode-backend-device.workspace = true

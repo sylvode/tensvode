@@ -1,0 +1,19 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D04",
+  "op": "info.log_softmax_kl_ce",
+  "version": "v1",
+  "primary_source": "distillation/distillation-kl/src/lib.rs",
+  "binding_sources": [
+    "cpu/cpu-scalar/src/lib.rs::stable_softmax_f64",
+    "autodiff/autodiff-nn/src/lib.rs::var_global_cross_entropy",
+    "autodiff/autodiff-grad/src/lib.rs::TapeOp::MeanCrossEntropy"
+  ],
+  "invariants": [
+    "subtract_max_before_temperature_scaling_and_never_readd_max_into_log_z",
+    "equal_2pow53_and_2pow54_logits_yield_half_probs_sum_1_ce_ln2_grad_neg_half_pos_half",
+    "same_distribution_kl_and_grad_equal_zero_without_negative_clamping",
+    "loss_scaled_by_t2_and_grad_scaled_by_t_once"
+  ],
+  "oracle_ref": "tests/math/D04/verify_d04.py"
+}

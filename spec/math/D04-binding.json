@@ -1,0 +1,12 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D04",
+  "entrypoints": [
+    "distillation/distillation-kl/src/lib.rs::log_softmax_temp",
+    "distillation/distillation-kl/src/lib.rs::distill_kl_loss_and_grad",
+    "distillation/distillation-kl/src/lib.rs::chunked_vocab_kl_loss_and_grad",
+    "cpu/cpu-scalar/src/lib.rs::stable_softmax_f64",
+    "autodiff/autodiff-nn/src/lib.rs::var_global_cross_entropy",
+    "autodiff/autodiff-grad/src/lib.rs::backward"
+  ]
+}

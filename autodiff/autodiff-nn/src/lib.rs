@@ -73,10 +73,15 @@ pub fn var_global_cross_entropy(
             return Err(CoreError::InvalidLayout("target token exceeds vocab"));
         }
         let slice = &nl.values[row * vocab..(row + 1) * vocab];
+        if slice.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::NumericalFault(
+                "non-finite logit in var_global_cross_entropy",
+            ));
+        }
         let max_l = slice.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let sum_exp: f64 = slice.iter().map(|&x| (x - max_l).exp()).sum();
-        let lse = max_l + sum_exp.ln();
-        nll_sum += lse - slice[tgt];
+        let log_z = sum_exp.ln();
+        nll_sum += log_z - (slice[tgt] - max_l);
     }
     let loss = nll_sum * inv_denom;
     let req = nl.requires_grad;

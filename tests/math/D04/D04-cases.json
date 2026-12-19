@@ -1,0 +1,11 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D04",
+  "cases": [
+    { "id": "D04-01", "shift": 9007199254740992.0, "expected_probs": [0.5, 0.5], "expected_ce_nats": 0.6931471805599453, "expected_ce_grad": [-0.5, 0.5] },
+    { "id": "D04-02", "shift": 18014398509481984.0, "expected_probs": [0.5, 0.5], "expected_kl": 0.0, "expected_kl_grad": [0.0, 0.0] },
+    { "id": "D04-03", "case": "empty_logits", "expected": "ERROR" },
+    { "id": "D04-04", "case": "nan_logit", "expected": "ERROR" },
+    { "id": "D04-05", "case": "non_positive_temp", "expected": "ERROR" }
+  ]
+}

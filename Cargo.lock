@@ -3617,6 +3617,7 @@ name = "tensvode-runtime-executor"
 version = "0.5.0"
 dependencies = [
  "tensvode-backend-core",
+ "tensvode-backend-device",
  "tensvode-core-error",
  "tensvode-core-traits",
  "tensvode-core-types",

@@ -1,0 +1,12 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D22",
+  "cases": [
+    { "id": "D22-01", "case": "duplicate_terminal_request_id", "expected": "ERROR" },
+    { "id": "D22-02", "case": "unknown_request_id", "expected": "ERROR" },
+    { "id": "D22-03", "case": "first_batch_4_then_10_after_1s", "expected_stream_tps": 6.0 },
+    { "id": "D22-04", "case": "single_batch_only", "expected_stream_tps": null },
+    { "id": "D22-05", "case": "holm_counts_2126_3832_6042_8000_alpha_0p01", "expected_rejected": [] },
+    { "id": "D22-06", "case": "holm_counts_2300_3700_6000_8000_alpha_0p01", "expected_rejected_non_empty": true }
+  ]
+}

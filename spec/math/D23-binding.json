@@ -1,0 +1,8 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D23",
+  "production_entrypoint": "benchmark/bench-correctness/src/decode_gate.rs::verify_decode_round_probe",
+  "archive_binding": "benchmark/bench-report/src/tune_report.rs::write_sealed_tune_archive",
+  "math_receipt_binding": "benchmark/bench-report/src/math_archive.rs::write_sealed_math_receipt",
+  "verdict_separation": ["PASS", "FAIL", "INVALID_REFERENCE", "INCONCLUSIVE", "BLOCKED", "NOT_RUN", "NOT_APPLICABLE"]
+}

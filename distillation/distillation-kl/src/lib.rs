@@ -34,14 +34,25 @@ pub fn distill_kl_loss_and_grad(
     direction: KlDirection,
 ) -> CoreResult<(f64, Vec<f64>)> {
     let v = teacher_logits.len();
-    if v == 0 || v != student_logits.len() || !temperature.is_finite() || temperature <= 0.0 {
+    if v == 0
+        || v != student_logits.len()
+        || !temperature.is_finite()
+        || temperature <= 0.0
+        || teacher_logits.iter().any(|x| !x.is_finite())
+        || student_logits.iter().any(|x| !x.is_finite())
+    {
         return Err(CoreError::InvalidLayout(
             "invalid inputs to distill_kl_loss_and_grad",
         ));
     }
-    let (log_pt, pt) = log_softmax_temp(teacher_logits, temperature);
-    let (log_ps, ps) = log_softmax_temp(student_logits, temperature);
+    let (log_pt, pt) = log_softmax_temp(teacher_logits, temperature)?;
+    let (log_ps, ps) = log_softmax_temp(student_logits, temperature)?;
     let t2 = temperature * temperature;
+    if !t2.is_finite() {
+        return Err(CoreError::NumericalFault(
+            "non-finite temperature^2 in distill_kl_loss_and_grad",
+        ));
+    }
 
     match direction {
         KlDirection::ForwardKl => {
@@ -206,10 +217,16 @@ pub fn chunked_vocab_kl_loss_and_grad(
         ));
     }
 
-    let inv_t = 1.0 / temperature;
-    let lse_t = chunked_global_logsumexp(teacher_logits, inv_t, chunk_size)?;
-    let lse_s = chunked_global_logsumexp(student_logits, inv_t, chunk_size)?;
+    let (max_t, log_z_t) =
+        chunked_global_shifted_logsumexp(teacher_logits, temperature, chunk_size)?;
+    let (max_s, log_z_s) =
+        chunked_global_shifted_logsumexp(student_logits, temperature, chunk_size)?;
     let t2 = temperature * temperature;
+    if !t2.is_finite() {
+        return Err(CoreError::NumericalFault(
+            "non-finite temperature^2 in chunked_vocab_kl_loss_and_grad",
+        ));
+    }
 
     match direction {
         KlDirection::ForwardKl => {
@@ -218,8 +235,8 @@ pub fn chunked_vocab_kl_loss_and_grad(
             for start in (0..v).step_by(chunk_size) {
                 let end = (start + chunk_size).min(v);
                 for i in start..end {
-                    let log_pt = f64::from(teacher_logits[i]) * inv_t - lse_t;
-                    let log_ps = f64::from(student_logits[i]) * inv_t - lse_s;
+                    let log_pt = (f64::from(teacher_logits[i]) - max_t) / temperature - log_z_t;
+                    let log_ps = (f64::from(student_logits[i]) - max_s) / temperature - log_z_s;
                     let pt = log_pt.exp();
                     let ps = log_ps.exp();
                     if pt > 0.0 {
@@ -228,34 +245,44 @@ pub fn chunked_vocab_kl_loss_and_grad(
                     grad[i] = temperature * (ps - pt);
                 }
             }
-            Ok((kl * t2, grad))
+            let loss = kl * t2;
+            if !loss.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+                return Err(CoreError::NumericalFault(
+                    "non-finite chunked ForwardKl result",
+                ));
+            }
+            Ok((loss, grad))
         }
         KlDirection::ReverseKl => {
-            // Pass 2a: compute exact scalar expectation rkl = E_{p_S}[log_ps - log_pt] chunkwise.
             let mut rkl = 0.0_f64;
             for start in (0..v).step_by(chunk_size) {
                 let end = (start + chunk_size).min(v);
                 for i in start..end {
-                    let log_pt = f64::from(teacher_logits[i]) * inv_t - lse_t;
-                    let log_ps = f64::from(student_logits[i]) * inv_t - lse_s;
+                    let log_pt = (f64::from(teacher_logits[i]) - max_t) / temperature - log_z_t;
+                    let log_ps = (f64::from(student_logits[i]) - max_s) / temperature - log_z_s;
                     let ps = log_ps.exp();
                     if ps > 0.0 {
                         rkl += ps * (log_ps - log_pt);
                     }
                 }
             }
-            // Pass 2b: chunkwise analytical gradient.
             let mut grad = vec![0.0_f64; v];
             for start in (0..v).step_by(chunk_size) {
                 let end = (start + chunk_size).min(v);
                 for i in start..end {
-                    let log_pt = f64::from(teacher_logits[i]) * inv_t - lse_t;
-                    let log_ps = f64::from(student_logits[i]) * inv_t - lse_s;
+                    let log_pt = (f64::from(teacher_logits[i]) - max_t) / temperature - log_z_t;
+                    let log_ps = (f64::from(student_logits[i]) - max_s) / temperature - log_z_s;
                     let ps = log_ps.exp();
                     grad[i] = temperature * ps * ((log_ps - log_pt) - rkl);
                 }
             }
-            Ok((rkl * t2, grad))
+            let loss = rkl * t2;
+            if !loss.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+                return Err(CoreError::NumericalFault(
+                    "non-finite chunked ReverseKl result",
+                ));
+            }
+            Ok((loss, grad))
         }
         KlDirection::JensenShannon => {
             let mut jsd = 0.0_f64;
@@ -263,8 +290,8 @@ pub fn chunked_vocab_kl_loss_and_grad(
             for start in (0..v).step_by(chunk_size) {
                 let end = (start + chunk_size).min(v);
                 for i in start..end {
-                    let log_pt = f64::from(teacher_logits[i]) * inv_t - lse_t;
-                    let log_ps = f64::from(student_logits[i]) * inv_t - lse_s;
+                    let log_pt = (f64::from(teacher_logits[i]) - max_t) / temperature - log_z_t;
+                    let log_ps = (f64::from(student_logits[i]) - max_s) / temperature - log_z_s;
                     let pt = log_pt.exp();
                     let ps = log_ps.exp();
                     let m = (0.5 * (pt + ps)).max(1e-300);
@@ -283,8 +310,8 @@ pub fn chunked_vocab_kl_loss_and_grad(
             for start in (0..v).step_by(chunk_size) {
                 let end = (start + chunk_size).min(v);
                 for i in start..end {
-                    let log_pt = f64::from(teacher_logits[i]) * inv_t - lse_t;
-                    let log_ps = f64::from(student_logits[i]) * inv_t - lse_s;
+                    let log_pt = (f64::from(teacher_logits[i]) - max_t) / temperature - log_z_t;
+                    let log_ps = (f64::from(student_logits[i]) - max_s) / temperature - log_z_s;
                     let pt = log_pt.exp();
                     let ps = log_ps.exp();
                     let m = (0.5 * (pt + ps)).max(1e-300);
@@ -292,26 +319,42 @@ pub fn chunked_vocab_kl_loss_and_grad(
                     grad[i] = 0.5 * temperature * ps * (r_sm - mean_r);
                 }
             }
-            Ok((jsd * t2, grad))
+            let loss = jsd * t2;
+            if !loss.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+                return Err(CoreError::NumericalFault("non-finite chunked JSD result"));
+            }
+            Ok((loss, grad))
         }
     }
 }
 
-/// Online two-pass globally synchronized logsumexp across arbitrary vocab chunks.
-fn chunked_global_logsumexp(logits: &[f32], inv_t: f64, chunk_size: usize) -> CoreResult<f64> {
+/// Online two-pass globally synchronized shifted log-normalizer `(global_max, log_z_shifted)`
+/// across arbitrary vocab chunks (`D04A`). Subtracts `global_max` BEFORE temperature division
+/// and never adds `global_max` back into `log_z`, preserving shift invariance at `2^53`/`2^54`.
+fn chunked_global_shifted_logsumexp(
+    logits: &[f32],
+    temperature: f64,
+    chunk_size: usize,
+) -> CoreResult<(f64, f64)> {
     let mut global_max = f64::NEG_INFINITY;
     let mut chunk_stats: Vec<(f64, f64)> = Vec::new();
     for chunk in logits.chunks(chunk_size) {
         let mut c_max = f64::NEG_INFINITY;
         for &x in chunk {
-            let s = f64::from(x) * inv_t;
-            if s > c_max {
-                c_max = s;
+            let v = f64::from(x);
+            if v > c_max {
+                c_max = v;
             }
         }
         let mut c_sum = 0.0_f64;
         for &x in chunk {
-            c_sum += (f64::from(x) * inv_t - c_max).exp();
+            let scaled = (f64::from(x) - c_max) / temperature;
+            if !scaled.is_finite() {
+                return Err(CoreError::NumericalFault(
+                    "non-finite temperature-scaled shifted logit in chunked_global_shifted_logsumexp",
+                ));
+            }
+            c_sum += scaled.exp();
         }
         if c_max > global_max {
             global_max = c_max;
@@ -320,18 +363,24 @@ fn chunked_global_logsumexp(logits: &[f32], inv_t: f64, chunk_size: usize) -> Co
     }
     let mut global_sum = 0.0_f64;
     for (c_max, c_sum) in chunk_stats {
-        global_sum += c_sum * (c_max - global_max).exp();
+        let shift = (c_max - global_max) / temperature;
+        if !shift.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "non-finite chunk shift in chunked_global_shifted_logsumexp",
+            ));
+        }
+        global_sum += c_sum * shift.exp();
     }
     if !global_sum.is_finite() || global_sum <= 0.0 {
         return Err(CoreError::NumericalFault(
             "non-finite global chunked logsumexp",
         ));
     }
-    Ok(global_max + global_sum.ln())
+    Ok((global_max, global_sum.ln()))
 }
 
 /// Validates that temperature scaling `T^2` on loss and `T` on gradient was applied EXACTLY ONCE
-/// (rejects callers that mistakenly multiply by `T^2` a second time when `T != 1.0`).
+/// and that BOTH observed and reference values are strictly finite (`D14B` / `D04A`).
 pub fn verify_single_temperature_scaling(
     observed_loss: f64,
     observed_grad: &[f64],
@@ -339,12 +388,22 @@ pub fn verify_single_temperature_scaling(
     student_logits: &[f32],
     temperature: f64,
 ) -> CoreResult<()> {
+    if !observed_loss.is_finite() || observed_grad.iter().any(|g| !g.is_finite()) {
+        return Err(CoreError::NumericalFault(
+            "non-finite observed loss or gradient in verify_single_temperature_scaling",
+        ));
+    }
     let (ref_loss, ref_grad) = distill_kl_loss_and_grad(
         teacher_logits,
         student_logits,
         temperature,
         KlDirection::ForwardKl,
     )?;
+    if !ref_loss.is_finite() || ref_grad.iter().any(|g| !g.is_finite()) {
+        return Err(CoreError::NumericalFault(
+            "non-finite reference loss or gradient in verify_single_temperature_scaling",
+        ));
+    }
     if observed_grad.len() != ref_grad.len() {
         return Err(CoreError::InvalidLayout(
             "temperature scaling check grad length mismatch",
@@ -367,20 +426,43 @@ pub fn verify_single_temperature_scaling(
     Ok(())
 }
 
-fn log_softmax_temp(logits: &[f32], temperature: f64) -> (Vec<f64>, Vec<f64>) {
-    let inv_t = 1.0 / temperature;
-    let max_l = logits
+/// Shifted log-softmax `(log_p, p)` subtracting `max_z` BEFORE temperature division and never
+/// adding `max_z` back into `log_z` (`D04A`).
+pub fn log_softmax_temp(logits: &[f32], temperature: f64) -> CoreResult<(Vec<f64>, Vec<f64>)> {
+    if logits.is_empty()
+        || !temperature.is_finite()
+        || temperature <= 0.0
+        || logits.iter().any(|x| !x.is_finite())
+    {
+        return Err(CoreError::InvalidLayout(
+            "invalid logits or temperature in log_softmax_temp",
+        ));
+    }
+    let max_z = logits
         .iter()
-        .map(|&v| f64::from(v) * inv_t)
+        .map(|&v| f64::from(v))
         .fold(f64::NEG_INFINITY, f64::max);
-    let sum_exp: f64 = logits
-        .iter()
-        .map(|&v| (f64::from(v) * inv_t - max_l).exp())
-        .sum();
-    let lse = max_l + sum_exp.ln();
-    let log_p: Vec<f64> = logits.iter().map(|&v| f64::from(v) * inv_t - lse).collect();
+    let mut shifted = Vec::with_capacity(logits.len());
+    let mut sum_exp = 0.0_f64;
+    for &v in logits {
+        let s = (f64::from(v) - max_z) / temperature;
+        if !s.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "non-finite temperature-scaled shifted logit in log_softmax_temp",
+            ));
+        }
+        shifted.push(s);
+        sum_exp += s.exp();
+    }
+    if !sum_exp.is_finite() || sum_exp <= 0.0 {
+        return Err(CoreError::NumericalFault(
+            "non-finite log_softmax_temp partition sum",
+        ));
+    }
+    let log_z = sum_exp.ln();
+    let log_p: Vec<f64> = shifted.iter().map(|&s| s - log_z).collect();
     let p: Vec<f64> = log_p.iter().map(|&lp| lp.exp()).collect();
-    (log_p, p)
+    Ok((log_p, p))
 }
 
 #[cfg(test)]
@@ -513,7 +595,7 @@ mod tests {
         verify_single_temperature_scaling(ch_l, &ch_g, &t_logits, &s_logits, temp).unwrap();
 
         // 3. Single-tail sparse KL equals dense FP64 KL & gradient identically!
-        let (_, pt) = log_softmax_temp(&t_logits, temp);
+        let (_, pt) = log_softmax_temp(&t_logits, temp).unwrap();
         let top_ids: Vec<usize> = (0..t_logits.len() - 1).collect();
         let top_probs: Vec<f64> = top_ids.iter().map(|&i| pt[i]).collect();
         let (sp_l, sp_g) =
@@ -552,5 +634,40 @@ mod tests {
             chunked_vocab_kl_loss_and_grad(&t_logits, &s_logits, 0.0, 2, KlDirection::ForwardKl)
                 .is_err()
         );
+        // D14B: NaN observed loss or grad MUST be rejected by verify_single_temperature_scaling!
+        assert!(
+            verify_single_temperature_scaling(f64::NAN, &g, &t_logits, &s_logits, temp).is_err()
+        );
+        let mut nan_g = g.clone();
+        nan_g[0] = f64::NAN;
+        assert!(verify_single_temperature_scaling(l, &nan_g, &t_logits, &s_logits, temp).is_err());
+    }
+
+    #[test]
+    fn d04_shifted_2pow53_and_2pow54_logits_preserve_half_probs_zero_kl_and_zero_grad() {
+        let s54 = (1_u64 << 54) as f32;
+        let s53 = (1_u64 << 53) as f32;
+        for shift in [s53, s54] {
+            let student = [shift, shift];
+            let teacher = [0.0_f32, 0.0_f32];
+            let (log_p, p) = log_softmax_temp(&student, 1.0).unwrap();
+            assert!((p[0] - 0.5).abs() < 1e-14 && (p[1] - 0.5).abs() < 1e-14);
+            assert!(((p[0] + p[1]) - 1.0).abs() < 1e-14);
+            assert!((-log_p[0] - std::f64::consts::LN_2).abs() < 1e-14);
+
+            for dir in [
+                KlDirection::ForwardKl,
+                KlDirection::ReverseKl,
+                KlDirection::JensenShannon,
+            ] {
+                let (l_full, g_full) =
+                    distill_kl_loss_and_grad(&teacher, &student, 1.0, dir).unwrap();
+                let (l_chunk, g_chunk) =
+                    chunked_vocab_kl_loss_and_grad(&teacher, &student, 1.0, 1, dir).unwrap();
+                assert!(l_full.abs() < 1e-14 && l_chunk.abs() < 1e-14);
+                assert!(g_full.iter().all(|g| g.abs() < 1e-14));
+                assert!(g_chunk.iter().all(|g| g.abs() < 1e-14));
+            }
+        }
     }
 }

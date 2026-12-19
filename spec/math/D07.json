@@ -1,0 +1,17 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D07",
+  "op": "decode.speculative_verify",
+  "version": "v1",
+  "primary_source": "runtime/runtime-executor/src/lib.rs",
+  "proposer_source": "decode/decode-mtp/src/lib.rs",
+  "verifier_source": "decode/decode-verify/src/lib.rs",
+  "invariants": [
+    "proposer_emits_true_per_slot_conditional_q_delta_c_for_deterministic_argmax",
+    "executor_never_reconstructs_fake_q_from_raw_logits",
+    "missing_conditional_q_falls_back_to_standard_decode_before_any_visible_emit",
+    "p_zero_always_rejects_even_when_u_equals_zero",
+    "exact_rational_tree_matches_standard_ar_string_by_string"
+  ],
+  "oracle_ref": "tests/math/D07/verify_d07.py"
+}

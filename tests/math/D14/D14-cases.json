@@ -1,0 +1,12 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D14",
+  "cases": [
+    { "id": "D14-01", "fn": "linear_x", "x": 1.5, "grad": 1.0, "h": 1e-6, "expected": "PASS" },
+    { "id": "D14-02", "fn": "linear_x", "x": 1.5, "grad": 0.0, "h": 1e-6, "expected": "FAIL" },
+    { "id": "D14-03", "fn": "linear_x", "x": 1.5, "grad": "NaN", "h": 1e-6, "expected": "INVALID_INPUT" },
+    { "id": "D14-04", "fn": "linear_x", "x": 18014398509481984.0, "grad": 0.0, "h": 1e-6, "expected": "STEP_COLLAPSED" },
+    { "id": "D14-05", "fn": "quadratic_x2", "x": 3.0, "grad": 6.0, "h": 1e-6, "expected": "PASS" },
+    { "id": "D14-06", "fn": "linear_x", "x": 1.0, "grad": 1.0, "h": 0.0, "expected": "INVALID_INPUT" }
+  ]
+}

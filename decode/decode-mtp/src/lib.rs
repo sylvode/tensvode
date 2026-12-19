@@ -211,7 +211,25 @@ fn argmax_token(logits: &[f32]) -> CoreResult<TokenId> {
 pub struct MtpProposal {
     pub draft_tokens: Vec<TokenId>,
     pub draft_raw_logits: Vec<Vec<f32>>,
+    /// True per-slot conditional proposal distribution `q_i` (`D07A`).
+    /// For deterministic argmax selection of token `c`, this is the exact point mass `delta_c`.
+    pub draft_conditional_probs: Vec<Vec<f64>>,
     pub used_hidden_tap_conditioning: bool,
+}
+
+impl MtpProposal {
+    /// Constructs the exact deterministic point-mass distribution `delta_c` (`q[c] = 1.0`).
+    pub fn point_mass_distribution(vocab_size: usize, token: TokenId) -> CoreResult<Vec<f64>> {
+        let idx = token.0 as usize;
+        if vocab_size == 0 || idx >= vocab_size {
+            return Err(CoreError::InvalidLayout(
+                "point_mass_distribution token out of vocabulary bounds",
+            ));
+        }
+        let mut q = vec![0.0_f64; vocab_size];
+        q[idx] = 1.0;
+        Ok(q)
+    }
 }
 
 /// Auxiliary multi-step MTP projection bank (`step_heads[s]: [hidden_dim, vocab_size]`) predicting
@@ -238,6 +256,7 @@ impl MtpAuxiliaryHeadBank {
         let steps = draft_k.min(self.step_proj_weights.len());
         let mut draft_tokens = Vec::with_capacity(steps);
         let mut draft_raw_logits = Vec::with_capacity(steps);
+        let mut draft_conditional_probs = Vec::with_capacity(steps);
         let mut ctx = ExecutionContext::eager();
 
         for w in self.step_proj_weights.iter().take(steps) {
@@ -262,12 +281,16 @@ impl MtpAuxiliaryHeadBank {
                     best_id = idx;
                 }
             }
-            draft_tokens.push(TokenId(best_id as u32));
+            let tok = TokenId(best_id as u32);
+            let q_point = MtpProposal::point_mass_distribution(logits.len(), tok)?;
+            draft_tokens.push(tok);
             draft_raw_logits.push(logits);
+            draft_conditional_probs.push(q_point);
         }
         Ok(MtpProposal {
             draft_tokens,
             draft_raw_logits,
+            draft_conditional_probs,
             used_hidden_tap_conditioning: true,
         })
     }
@@ -314,6 +337,7 @@ pub fn propose_mtp_chain(
 ) -> CoreResult<MtpProposal> {
     let mut draft_tokens = Vec::with_capacity(draft_k);
     let mut draft_raw_logits = Vec::with_capacity(draft_k);
+    let mut draft_conditional_probs = Vec::with_capacity(draft_k);
     let mut scratch_state = base_state.clone();
     let mut cur_tok = frontier_token;
     let mut ctx = ExecutionContext::eager();
@@ -341,14 +365,17 @@ pub fn propose_mtp_chain(
             }
         }
         let next_tok = TokenId(best_id as u32);
+        let q_point = MtpProposal::point_mass_distribution(staged.lm_logits.len(), next_tok)?;
         draft_tokens.push(next_tok);
         draft_raw_logits.push(staged.lm_logits);
+        draft_conditional_probs.push(q_point);
         cur_tok = next_tok;
     }
 
     Ok(MtpProposal {
         draft_tokens,
         draft_raw_logits,
+        draft_conditional_probs,
         used_hidden_tap_conditioning: false,
     })
 }
@@ -451,9 +478,11 @@ mod tests {
         assert_eq!(first.token, TokenId(1));
         assert!(first.has_exact_conditional_q);
 
+        let q0 = MtpProposal::point_mass_distribution(first.raw_logits.len(), first.token).unwrap();
         let mtp_prop = MtpProposal {
             draft_tokens: vec![first.token],
             draft_raw_logits: vec![first.raw_logits],
+            draft_conditional_probs: vec![q0],
             used_hidden_tap_conditioning: true,
         };
         let dflash_tokens = vec![TokenId(2), TokenId(3), TokenId(0)];

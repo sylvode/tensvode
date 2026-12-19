@@ -33,6 +33,32 @@ pub fn verify_speculative_chain_with_draws(
             "speculative verify requires k draft distributions and k+1 target distributions",
         ));
     }
+    let validate_dist = |dist: &[f64]| -> CoreResult<()> {
+        if dist.is_empty() {
+            return Err(CoreError::InvalidLayout("empty probability distribution"));
+        }
+        let mut sum = 0.0_f64;
+        for &v in dist {
+            if !v.is_finite() || v < 0.0 {
+                return Err(CoreError::NumericalFault(
+                    "negative or non-finite probability in speculative verify distribution",
+                ));
+            }
+            sum += v;
+        }
+        if !sum.is_finite() || (sum - 1.0).abs() > 1e-4 {
+            return Err(CoreError::NumericalFault(
+                "unnormalized probability distribution in speculative verify",
+            ));
+        }
+        Ok(())
+    };
+    for p in target_probs {
+        validate_dist(p)?;
+    }
+    for q in draft_probs {
+        validate_dist(q)?;
+    }
 
     for step in 0..k {
         let c = draft_tokens[step].0 as usize;
