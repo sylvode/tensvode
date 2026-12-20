@@ -725,6 +725,8 @@ mod serve_anthropic_http;
 mod serve_candidate_parse;
 #[path = "serve_decisions_http.rs"]
 mod serve_decisions_http;
+#[path = "serve_forecasts_http.rs"]
+mod serve_forecasts_http;
 #[path = "serve_realtime_bridge.rs"]
 mod serve_realtime_bridge;
 #[path = "serve_security.rs"]
@@ -1106,6 +1108,9 @@ fn handle_connection(
         }
         ("POST", "/v1/decisions") => {
             serve_decisions_http::handle_decisions_http(&mut stream, &state, &req.body);
+        }
+        ("POST", "/v1/forecasts") => {
+            serve_forecasts_http::handle_forecasts_http(&mut stream, &state, &req.body);
         }
         ("POST", "/v1/completions") => ext::handle_completions(&mut stream, &state, &req.body),
         ("POST", "/v1/embeddings") => ext::handle_embeddings(&mut stream, &state, &req.body),

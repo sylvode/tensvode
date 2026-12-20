@@ -466,6 +466,36 @@ impl TvqPackRuntimeEngine {
         )
     }
 
+    /// Domain-isolated streaming, barge-in cancellable `TVQPACK` v1.0 token generation with full
+    /// sampling, stop-sequence, and schema option propagation.
+    #[allow(clippy::type_complexity)]
+    pub fn generate_tokens_streaming_with_options(
+        &self,
+        domain: tensvode_core_types::IsolationDomainId,
+        prompt: &str,
+        opts: &crate::inkling2_fused_tvqpack::TvqPackGenerateOptions,
+        cancel: Option<&CancellationToken>,
+        on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> CoreResult<TvqPackGenerateReport> {
+        if let Some(ref ink2) = self.real_inkling2 {
+            return ink2
+                .generate_tokens_streaming_with_options(domain, prompt, opts, cancel, on_delta);
+        }
+        if opts.json_schema.is_some() || opts.json_grammar {
+            return Err(CoreError::Unsupported(
+                "json_schema/json_grammar constrained decoding is not supported on this TVQPACK backend",
+            ));
+        }
+        self.generate_tokens_streaming_with_domain(
+            domain,
+            prompt,
+            opts.max_tokens,
+            opts.temperature,
+            cancel,
+            on_delta,
+        )
+    }
+
     /// Domain-isolated streaming, barge-in cancellable `TVQPACK` v1.0 token generation.
     #[allow(clippy::type_complexity)]
     pub fn generate_tokens_streaming_with_domain(

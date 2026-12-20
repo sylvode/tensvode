@@ -34,12 +34,16 @@ pub(super) struct LiveSnapshotPayload {
     pub(super) receipt: ModelIdentityReceipt,
     pub(super) schema_version: String,
     pub(super) target_count: usize,
+    pub(super) decision_lease: Arc<super::serve_forecasts_http::GenerationDecisionLease>,
 }
 
 pub(super) struct LiveHotSwapRuntime {
     pub(super) manager: HotSwapSnapshotManager<Arc<LiveSnapshotPayload>>,
     pub(super) fallback_base: Arc<LiveSnapshotPayload>,
     pub(super) hotswap_supported: bool,
+    pub(super) cli_head_path: Option<PathBuf>,
+    pub(super) allow_builtin_jev: bool,
+    pub(super) compose_semantic_digest: String,
     key_seq: AtomicU64,
 }
 
@@ -135,22 +139,32 @@ impl ServerState {
             &base_sha_for_compose,
             &sem_for_compose,
         );
+        let init_cache_ns = format!("gen-0:{art_id}");
+        let init_lease = Arc::new(
+            super::serve_forecasts_http::resolve_generation_decision_lease(
+                &sem_for_compose,
+                jev_head_path,
+                allow_builtin_jev,
+                &backend,
+                0,
+                init_cache_ns,
+            )?,
+        );
         let payload = Arc::new(LiveSnapshotPayload {
             backend: Arc::new(backend),
             receipt,
             schema_version: init_schema,
             target_count: init_targets,
+            decision_lease: Arc::clone(&init_lease),
         });
         let manager =
             HotSwapSnapshotManager::new_base(&init_snap_id, &art_id, id, Arc::clone(&payload));
-        let decisions = super::serve_decisions_http::LiveDecisionRuntime::from_options_backend_and_compose_checked(
-            &sem_for_compose,
-            jev_head_path,
-            allow_builtin_jev,
-            payload.backend.as_ref(),
-        )?;
-        let compose_hotswap =
-            super::compose_http::LiveComposeHotSwap::new(base_sha_for_compose, sem_for_compose);
+        let decisions =
+            super::serve_decisions_http::LiveDecisionRuntime::from_generation_lease(init_lease);
+        let compose_hotswap = super::compose_http::LiveComposeHotSwap::new(
+            base_sha_for_compose,
+            sem_for_compose.clone(),
+        );
         let realtime = Arc::new(super::serve_realtime_bridge::ServeRealtimeRuntime::new(
             &art_id,
         ));
@@ -161,6 +175,9 @@ impl ServerState {
                 manager,
                 fallback_base: payload,
                 hotswap_supported,
+                cli_head_path: jev_head_path.map(Path::to_path_buf),
+                allow_builtin_jev,
+                compose_semantic_digest: sem_for_compose,
                 key_seq: AtomicU64::new(1),
             },
             compose_hotswap,
@@ -218,11 +235,26 @@ impl ServerState {
             "quant-gen-{generation}-{}",
             &snapshot_id_hex[..snapshot_id_hex.len().min(12)]
         );
+        let cache_ns = format!(
+            "quant-gen-{generation}:{}",
+            &binding_id_hex[..binding_id_hex.len().min(12)]
+        );
+        let next_lease = Arc::new(
+            super::serve_forecasts_http::resolve_generation_decision_lease(
+                &self.hotswap.compose_semantic_digest,
+                self.hotswap.cli_head_path.as_deref(),
+                self.hotswap.allow_builtin_jev,
+                backend.as_ref(),
+                generation,
+                cache_ns,
+            )?,
+        );
         let payload = Arc::new(LiveSnapshotPayload {
             backend,
             receipt,
             schema_version: format!("quant-gen-{generation}"),
             target_count: cur.target_count,
+            decision_lease: next_lease,
         });
         let _ = self.hotswap.manager.publish_quant_generation(
             &snap_label,
@@ -531,11 +563,24 @@ fn stage_adapter_internal(
         format!("stage-{n}-{snap_id}")
     });
 
+    let next_gen = cur.active_generation.saturating_add(1);
+    let next_lease = Arc::new(
+        super::serve_forecasts_http::resolve_generation_decision_lease(
+            &state.hotswap.compose_semantic_digest,
+            state.hotswap.cli_head_path.as_deref(),
+            state.hotswap.allow_builtin_jev,
+            &backend,
+            next_gen,
+            format!("adapter-gen-{next_gen}:{art_id}"),
+        )
+        .map_err(|e| (422, e.to_string()))?,
+    );
     let payload = Arc::new(LiveSnapshotPayload {
         backend: Arc::new(backend),
         receipt,
         schema_version: schema_ver,
         target_count: target_cnt,
+        decision_lease: next_lease,
     });
     let gen_id = state
         .hotswap
@@ -694,11 +739,23 @@ fn handle_rollback(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
         .map_err(|e| (500, e.to_string()))?;
         let identity = identity_from_receipt(&receipt);
         let n = state.hotswap.key_seq.fetch_add(1, Ordering::Relaxed);
+        let base_lease = Arc::new(
+            super::serve_forecasts_http::resolve_generation_decision_lease(
+                &state.hotswap.compose_semantic_digest,
+                state.hotswap.cli_head_path.as_deref(),
+                state.hotswap.allow_builtin_jev,
+                &backend,
+                0,
+                "gen-0:base-g0".to_string(),
+            )
+            .map_err(|e| (500, e.to_string()))?,
+        );
         let payload = Arc::new(LiveSnapshotPayload {
             backend: Arc::new(backend),
             receipt,
             schema_version: "base".to_string(),
             target_count: 0,
+            decision_lease: base_lease,
         });
         state
             .hotswap

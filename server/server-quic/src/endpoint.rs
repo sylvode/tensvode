@@ -9,7 +9,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +33,143 @@ use crate::webtransport_h3::{
     H3_STREAM_TYPE_CONTROL, H3_STREAM_TYPE_WEBTRANSPORT_UNI, WT_BIDI_STREAM_TYPE,
     accept_webtransport_session, read_varint_async,
 };
+
+struct PendingQuicStateTick {
+    ticket: u64,
+    session_id: String,
+    seq: u32,
+    payload: Vec<u8>,
+    enqueued_at: Instant,
+}
+
+/// Non-blocking latest-frame coalescing `StateTick` coordinator for QUIC/WebTransport control
+/// streams so slow ticks never block `ControlInterrupt` and superseded results are never written.
+struct QuicStateTickWorker {
+    latest_ticket: Arc<AtomicU64>,
+    pending: Arc<Mutex<Option<PendingQuicStateTick>>>,
+    notify: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn attach_quic_tick_timing_json(raw: &str, queue_wait_ms: f64, compute_ms: f64) -> String {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("queue_wait_ms".to_string(), json!(queue_wait_ms));
+                obj.insert("compute_ms".to_string(), json!(compute_ms));
+            }
+            v.to_string()
+        }
+        Err(_) => raw.to_string(),
+    }
+}
+
+impl QuicStateTickWorker {
+    fn spawn(
+        executor: Arc<dyn RealtimeTurnExecutor>,
+        send: Arc<tokio::sync::Mutex<SendStream>>,
+    ) -> Self {
+        let latest_ticket = Arc::new(AtomicU64::new(0));
+        let pending: Arc<Mutex<Option<PendingQuicStateTick>>> = Arc::new(Mutex::new(None));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let lt_cl = Arc::clone(&latest_ticket);
+        let p_cl = Arc::clone(&pending);
+        let n_cl = Arc::clone(&notify);
+        let task = tokio::spawn(async move {
+            loop {
+                n_cl.notified().await;
+                let item = p_cl.lock().ok().and_then(|mut g| g.take());
+                let Some(item) = item else {
+                    continue;
+                };
+                let queue_wait_ms = item.enqueued_at.elapsed().as_secs_f64() * 1000.0;
+                if lt_cl.load(Ordering::Acquire) != item.ticket {
+                    continue;
+                }
+                let exec_cl = Arc::clone(&executor);
+                let sid = item.session_id.clone();
+                let payload = item.payload;
+                let t_compute = Instant::now();
+                let res =
+                    tokio::task::spawn_blocking(move || exec_cl.on_state_tick(&sid, &payload))
+                        .await;
+                let compute_ms = t_compute.elapsed().as_secs_f64() * 1000.0;
+                if lt_cl.load(Ordering::Acquire) != item.ticket {
+                    continue;
+                }
+                match res {
+                    Ok(Ok(outcome)) => {
+                        let pj_json = attach_quic_tick_timing_json(
+                            &outcome.prejudge_json,
+                            queue_wait_ms,
+                            compute_ms,
+                        );
+                        if let Ok(pj_frame) = WireFrame::text(
+                            FrameKind::JevPreJudge,
+                            0,
+                            TRACK_CONTROL,
+                            item.seq,
+                            now_us(),
+                            pj_json,
+                        ) {
+                            let mut s = send.lock().await;
+                            let _ = write_quic_wire_frame(&mut s, &pj_frame).await;
+                            if let Some(action_json) = outcome.action_line_json
+                                && lt_cl.load(Ordering::Acquire) == item.ticket
+                                && let Ok(act_frame) = WireFrame::text(
+                                    FrameKind::ActionStreamLine,
+                                    0,
+                                    tensvode_server_stream::TRACK_TEXT_OUT,
+                                    item.seq,
+                                    now_us(),
+                                    action_json,
+                                )
+                            {
+                                let _ = write_quic_wire_frame(&mut s, &act_frame).await;
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let _ = send_quic_error(&send, &e, item.seq).await;
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+        Self {
+            latest_ticket,
+            pending,
+            notify,
+            task,
+        }
+    }
+
+    fn submit(&self, session_id: String, seq: u32, payload: Vec<u8>) {
+        let ticket = self.latest_ticket.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut guard) = self.pending.lock() {
+            *guard = Some(PendingQuicStateTick {
+                ticket,
+                session_id,
+                seq,
+                payload,
+                enqueued_at: Instant::now(),
+            });
+        }
+        self.notify.notify_one();
+    }
+
+    fn cancel_pending(&self) {
+        self.latest_ticket.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.pending.lock() {
+            *guard = None;
+        }
+    }
+
+    fn abort(self) {
+        self.cancel_pending();
+        self.task.abort();
+    }
+}
 
 /// Configuration for starting the isolated QUIC/WebTransport server.
 #[derive(Clone, Debug)]
@@ -375,6 +512,7 @@ async fn handle_native_quic_connection(
 
     // Channel 1 + Channel 2: Process Control Stream 0 frames & stream responses
     let ctrl_send = Arc::new(tokio::sync::Mutex::new(ctrl_send));
+    let tick_worker = QuicStateTickWorker::spawn(Arc::clone(&executor), Arc::clone(&ctrl_send));
     let mut actor_cur = actor;
     let mut sid_cur = active_sid;
     let mut pending_text = String::new();
@@ -389,6 +527,7 @@ async fn handle_native_quic_connection(
             &mut actor_cur,
             &mut sid_cur,
             &mut pending_text,
+            &tick_worker,
         )
         .await?
         {
@@ -406,6 +545,7 @@ async fn handle_native_quic_connection(
                     &mut actor_cur,
                     &mut sid_cur,
                     &mut pending_text,
+                    &tick_worker,
                 )
                 .await?
                 {
@@ -417,6 +557,7 @@ async fn handle_native_quic_connection(
     }
     .await;
 
+    tick_worker.abort();
     dgram_task.abort();
     uni_task.abort();
     if let Ok(guard) = actor_cur.lock() {
@@ -581,6 +722,8 @@ async fn handle_webtransport_connection(
                 write_quic_wire_frame(&mut bi_send, &ready).await?;
 
                 let bi_send = Arc::new(tokio::sync::Mutex::new(bi_send));
+                let wt_tick_worker =
+                    QuicStateTickWorker::spawn(Arc::clone(&executor), Arc::clone(&bi_send));
                 let mut pending = String::new();
                 while let Ok(frame) = read_quic_wire_frame(&mut bi_recv).await {
                     if process_quic_control_frame(
@@ -592,12 +735,14 @@ async fn handle_webtransport_connection(
                         &mut actor_cur,
                         &mut sid_mut,
                         &mut pending,
+                        &wt_tick_worker,
                     )
                     .await?
                     {
                         break;
                     }
                 }
+                wt_tick_worker.abort();
             }
         }
         Ok(())
@@ -624,6 +769,7 @@ async fn process_quic_control_frame(
     actor: &mut Arc<Mutex<RealtimeSessionActor>>,
     active_sid: &mut String,
     pending_text: &mut String,
+    tick_worker: &QuicStateTickWorker,
 ) -> CoreResult<bool> {
     match frame.header.kind {
         FrameKind::Ping => {
@@ -716,6 +862,7 @@ async fn process_quic_control_frame(
         }
         FrameKind::ControlInterrupt => {
             let t_barge = Instant::now();
+            tick_worker.cancel_pending();
             let body: Value = serde_json::from_slice(&frame.payload).unwrap_or(Value::Null);
             let audio_end_ms = body.get("audio_end_ms").and_then(Value::as_u64);
             let (res, turn_idx) = {
@@ -784,34 +931,7 @@ async fn process_quic_control_frame(
             Ok(false)
         }
         FrameKind::StateTick => {
-            match executor.on_state_tick(active_sid, &frame.payload) {
-                Ok(outcome) => {
-                    let pj_frame = WireFrame::text(
-                        FrameKind::JevPreJudge,
-                        0,
-                        TRACK_CONTROL,
-                        frame.header.seq,
-                        now_us(),
-                        outcome.prejudge_json,
-                    )?;
-                    let mut s = send.lock().await;
-                    write_quic_wire_frame(&mut s, &pj_frame).await?;
-                    if let Some(action_json) = outcome.action_line_json {
-                        let act_frame = WireFrame::text(
-                            FrameKind::ActionStreamLine,
-                            0,
-                            tensvode_server_stream::TRACK_TEXT_OUT,
-                            frame.header.seq,
-                            now_us(),
-                            action_json,
-                        )?;
-                        write_quic_wire_frame(&mut s, &act_frame).await?;
-                    }
-                }
-                Err(e) => {
-                    send_quic_error(send, &e, frame.header.seq).await?;
-                }
-            }
+            tick_worker.submit(active_sid.clone(), frame.header.seq, frame.payload);
             Ok(false)
         }
         FrameKind::TextInputDelta => {

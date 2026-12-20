@@ -293,11 +293,16 @@ pub(super) fn format_health_json(state: &ServerState) -> String {
         ),
         None => "null".to_string(),
     };
-    let ext_id = state.decisions.identity_digests(&r.quantization);
+    let ext_id = snap.decision_lease.identity_digests(&r.quantization);
     let push_opt_str = |dst: &mut String, opt: Option<&str>| match opt {
         Some(v) => write_json_string(dst, v),
         None => dst.push_str("null"),
     };
+    body.push_str(&format!(
+        ",\"generation_id\":{},\"cache_namespace\":",
+        snap.decision_lease.generation_id
+    ));
+    write_json_string(&mut body, &snap.decision_lease.cache_namespace);
     body.push_str(",\"source\":");
     write_json_string(&mut body, &r.model_source);
     body.push_str(",\"compose_graph_sha256\":");
@@ -359,11 +364,16 @@ pub(super) fn format_models_json(state: &ServerState) -> String {
     write_json_string(&mut body, &r.template_sha256);
     body.push_str(",\"run_id\":");
     write_json_string(&mut body, &r.run_id);
-    let ext_id = state.decisions.identity_digests(&r.quantization);
+    let ext_id = snap.decision_lease.identity_digests(&r.quantization);
     let push_opt_str = |dst: &mut String, opt: Option<&str>| match opt {
         Some(v) => write_json_string(dst, v),
         None => dst.push_str("null"),
     };
+    body.push_str(&format!(
+        ",\"generation_id\":{},\"cache_namespace\":",
+        snap.decision_lease.generation_id
+    ));
+    write_json_string(&mut body, &snap.decision_lease.cache_namespace);
     body.push_str(",\"source\":");
     write_json_string(&mut body, &r.model_source);
     body.push_str(",\"compose_graph_sha256\":");

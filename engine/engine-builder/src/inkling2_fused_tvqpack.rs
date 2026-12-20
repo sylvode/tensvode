@@ -889,7 +889,181 @@ impl Inkling2FusedRuntime {
             .forward_fused_logits_with_mode(prompt, Inkling2WritebackEvalMode::TrainedEmbedded)?
             .logits)
     }
+}
 
+/// Options for fused `Inkling-2` TVQPACK causal streaming generation (`temperature`, `top_p`,
+/// deterministic `seed`, `stop_sequences`, and explicit fail-closed schema checks).
+#[derive(Clone, Debug)]
+pub struct TvqPackGenerateOptions {
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: Option<u64>,
+    pub stop_sequences: Vec<String>,
+    pub json_schema: Option<String>,
+    pub json_grammar: bool,
+}
+
+impl Default for TvqPackGenerateOptions {
+    fn default() -> Self {
+        Self {
+            max_tokens: 64,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: None,
+            stop_sequences: Vec::new(),
+            json_schema: None,
+            json_grammar: false,
+        }
+    }
+}
+
+/// Incremental UTF-8 byte buffer that retains incomplete trailing multibyte code points across
+/// token boundaries so CJK, Georgian, and emoji sequences decode losslessly in streaming mode.
+#[derive(Default, Debug)]
+pub struct Utf8StreamByteBuffer {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamByteBuffer {
+    pub fn push_and_drain(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        if let Ok(prefix) = std::str::from_utf8(&self.pending[..valid_len]) {
+                            out.push_str(prefix);
+                        }
+                        self.pending.drain(..valid_len);
+                    }
+                    match e.error_len() {
+                        None => break,
+                        Some(invalid_len) => {
+                            out.push('\u{FFFD}');
+                            let drop_n = invalid_len.min(self.pending.len());
+                            self.pending.drain(..drop_n);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn flush_remaining(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        tail
+    }
+}
+
+fn next_xorshift64(state: &mut u64) -> f64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    ((x >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+}
+
+fn sample_token_from_logits(
+    logits: &[f32],
+    unpadded_vocab: usize,
+    temperature: f32,
+    top_p: f32,
+    rng_state: &mut u64,
+) -> usize {
+    let limit = unpadded_vocab.min(logits.len()).max(1);
+    let slice = &logits[..limit];
+    if temperature <= 0.0 {
+        return slice
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(idx, _)| idx);
+    }
+    let inv_t = 1.0_f64 / f64::from(temperature);
+    let max_logit = slice
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_logit.is_finite() {
+        return 0;
+    }
+    let mut probs: Vec<(usize, f64)> = slice
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &v)| {
+            if !v.is_finite() {
+                return None;
+            }
+            let p = ((f64::from(v) - f64::from(max_logit)) * inv_t).exp();
+            (p > 0.0 && p.is_finite()).then_some((idx, p))
+        })
+        .collect();
+    if probs.is_empty() {
+        return 0;
+    }
+    let sum: f64 = probs.iter().map(|(_, p)| *p).sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        return probs[0].0;
+    }
+    for (_, p) in &mut probs {
+        *p /= sum;
+    }
+    let effective_top_p = if top_p.is_finite() && top_p > 0.0 && top_p < 1.0 {
+        f64::from(top_p)
+    } else {
+        1.0
+    };
+    if effective_top_p < 1.0 {
+        probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut cum = 0.0_f64;
+        let mut keep = 0_usize;
+        for (_, p) in &probs {
+            cum += *p;
+            keep += 1;
+            if cum >= effective_top_p {
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+        let renorm: f64 = probs.iter().map(|(_, p)| *p).sum();
+        if renorm > 0.0 {
+            for (_, p) in &mut probs {
+                *p /= renorm;
+            }
+        }
+    }
+    let u = next_xorshift64(rng_state);
+    let mut acc = 0.0_f64;
+    for &(idx, p) in &probs {
+        acc += p;
+        if u <= acc {
+            return idx;
+        }
+    }
+    probs.last().map_or(0, |&(idx, _)| idx)
+}
+
+/// Domain-isolated causal autoregressive generation with optional SSD KV paging & eviction.
+impl Inkling2FusedRuntime {
     /// Generates tokens autoregressively through the full causal `Inkling-2` graph with optional
     /// lease-protected SSD KV prefix paging (`--kv-cache-dir` / `--kv-cache-max-mib`).
     #[allow(clippy::type_complexity)]
@@ -920,15 +1094,44 @@ impl Inkling2FusedRuntime {
         max_tokens: usize,
         temperature: f32,
         cancel: Option<&CancellationToken>,
+        on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> CoreResult<TvqPackGenerateReport> {
+        self.generate_tokens_streaming_with_options(
+            domain,
+            prompt,
+            &TvqPackGenerateOptions {
+                max_tokens,
+                temperature,
+                ..TvqPackGenerateOptions::default()
+            },
+            cancel,
+            on_delta,
+        )
+    }
+
+    /// Domain-isolated causal autoregressive generation honoring sampling temperature, top-p,
+    /// deterministic seed, stop sequences, byte-buffered UTF-8 streaming, and pure decode timing.
+    #[allow(clippy::type_complexity)]
+    pub fn generate_tokens_streaming_with_options(
+        &self,
+        domain: IsolationDomainId,
+        prompt: &str,
+        opts: &TvqPackGenerateOptions,
+        cancel: Option<&CancellationToken>,
         mut on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
     ) -> CoreResult<TvqPackGenerateReport> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(CoreError::Cancelled("fused Inkling2 TVQPACK cancelled"));
         }
-        if !temperature.is_finite() || temperature < 0.0 {
+        if !opts.temperature.is_finite() || opts.temperature < 0.0 {
             return Err(CoreError::Config("temperature must be finite >= 0.0"));
         }
-        let max_new = max_tokens.max(1);
+        if opts.json_schema.is_some() || opts.json_grammar {
+            return Err(CoreError::Unsupported(
+                "json_schema/json_grammar constrained decoding is not supported on fused Inkling2 TVQPACK",
+            ));
+        }
+        let max_new = opts.max_tokens.max(1);
         let t_start = Instant::now();
         let formatted_prompt;
         let effective_prompt = if self.tokenizer.is_some() && !prompt.contains("<|message_") {
@@ -968,41 +1171,60 @@ impl Inkling2FusedRuntime {
         // 2. Stateful token-by-token autoregressive decode reusing KV + ShortConv cache.
         let eos_id = self.tokenizer.as_ref().map(|t| t.eos_token().0 as usize);
         let has_hf_tok = self.tokenizer.is_some();
-        let mut pieces = Vec::with_capacity(max_new);
+        let unpadded_vocab = self.weights.spec.effective_unpadded_vocab();
+        let mut rng_state = opts.seed.unwrap_or_else(|| {
+            let mut h = 0x517C_C1B7_2722_0A95_u64;
+            for &id in &prompt_ids {
+                h = h.wrapping_mul(0x1000_0000_01B3) ^ u64::from(id);
+            }
+            h | 1
+        });
+        let mut utf8_buf = Utf8StreamByteBuffer::default();
+        let mut emitted_text = String::new();
+        let mut emitted_byte_len = 0_usize;
+        let max_stop_len = opts
+            .stop_sequences
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(String::len)
+            .max()
+            .unwrap_or(0);
         let mut generated_count = 0_usize;
         let mut finish_reason: &'static str = "length";
         let mut ttft_ms = 0.0_f64;
+        let mut first_visible_recorded = false;
+        let mut decode_start: Option<Instant> = None;
 
         for step in 0..max_new {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 finish_reason = "cancelled";
                 break;
             }
-            let best_tok = cur_logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map_or(0, |(idx, _)| idx);
-            if step == 0 {
-                ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-            }
-            let piece = self
+            let best_tok = sample_token_from_logits(
+                &cur_logits,
+                unpadded_vocab,
+                opts.temperature,
+                opts.top_p,
+                &mut rng_state,
+            );
+            let raw_bytes_opt = self
                 .tokenizer
                 .as_ref()
-                .and_then(|t| t.raw_token_bytes(TokenId(best_tok as u32)).ok())
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("tok_{best_tok}"));
-            if (eos_id == Some(best_tok)
-                || piece == "<|end_message|>"
-                || piece == "<|endoftext|>"
-                || best_tok == 200_006)
-                && generated_count > 0
-            {
+                .and_then(|t| t.raw_token_bytes(TokenId(best_tok as u32)).ok());
+            let raw_lossy = raw_bytes_opt.map(|b| String::from_utf8_lossy(b).into_owned());
+            let is_eos = eos_id == Some(best_tok)
+                || raw_lossy.as_deref() == Some("<|end_message|>")
+                || raw_lossy.as_deref() == Some("<|endoftext|>")
+                || best_tok == 200_006;
+            if is_eos && generated_count > 0 {
                 finish_reason = "stop";
                 break;
             }
-            if has_hf_tok && piece.starts_with("<|") && piece.ends_with("|>") {
+            if has_hf_tok
+                && raw_lossy
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("<|") && s.ends_with("|>"))
+            {
                 if step + 1 < max_new {
                     let next = self.step_causal_session(
                         &mut session,
@@ -1014,14 +1236,64 @@ impl Inkling2FusedRuntime {
                 }
                 continue;
             }
-            if let Some(cb) = on_delta.as_deref_mut() {
-                if !has_hf_tok && generated_count > 0 {
-                    cb(" ")?;
+
+            let chunk = if let Some(raw_bytes) = raw_bytes_opt {
+                utf8_buf.push_and_drain(raw_bytes)
+            } else if !has_hf_tok {
+                if generated_count > 0 {
+                    format!(" tok_{best_tok}")
+                } else {
+                    format!("tok_{best_tok}")
                 }
-                cb(&piece)?;
-            }
-            pieces.push(piece);
+            } else {
+                format!("tok_{best_tok}")
+            };
+
             generated_count += 1;
+            if !first_visible_recorded && (!chunk.is_empty() || generated_count == 1) {
+                ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                decode_start = Some(Instant::now());
+                first_visible_recorded = true;
+            }
+            emitted_text.push_str(&chunk);
+
+            // Check stop sequences cleanly without emitting stop suffix in streaming deltas.
+            let mut hit_stop = None;
+            for stop in &opts.stop_sequences {
+                if !stop.is_empty()
+                    && let Some(pos) = emitted_text.find(stop.as_str())
+                {
+                    hit_stop = Some(hit_stop.map_or(pos, |cur: usize| cur.min(pos)));
+                }
+            }
+            if let Some(cut) = hit_stop {
+                emitted_text.truncate(cut);
+                if let Some(cb) = on_delta.as_deref_mut()
+                    && emitted_text.len() > emitted_byte_len
+                {
+                    cb(&emitted_text[emitted_byte_len..])?;
+                    emitted_byte_len = emitted_text.len();
+                }
+                finish_reason = "stop";
+                break;
+            }
+
+            if let Some(cb) = on_delta.as_deref_mut() {
+                let safe_end = if max_stop_len == 0 {
+                    emitted_text.len()
+                } else {
+                    let raw_safe = emitted_text.len().saturating_sub(max_stop_len);
+                    let mut idx = raw_safe;
+                    while idx > emitted_byte_len && !emitted_text.is_char_boundary(idx) {
+                        idx -= 1;
+                    }
+                    idx
+                };
+                if safe_end > emitted_byte_len {
+                    cb(&emitted_text[emitted_byte_len..safe_end])?;
+                    emitted_byte_len = safe_end;
+                }
+            }
 
             if step + 1 < max_new {
                 let next = self.step_causal_session(
@@ -1034,22 +1306,35 @@ impl Inkling2FusedRuntime {
             }
         }
 
+        let tail = utf8_buf.flush_remaining();
+        if !tail.is_empty() && finish_reason != "stop" {
+            emitted_text.push_str(&tail);
+        }
+        if let Some(cb) = on_delta
+            && emitted_text.len() > emitted_byte_len
+        {
+            cb(&emitted_text[emitted_byte_len..])?;
+        }
+
         let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-        let decode_ms = (total_ms - ttft_ms).max(0.001);
+        let pure_decode_ms = decode_start
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         let itl_ms = if generated_count > 1 {
-            decode_ms / ((generated_count - 1) as f64)
+            pure_decode_ms / ((generated_count - 1) as f64)
         } else {
             0.0
         };
-        let decode_tok_s = (generated_count as f64) / (total_ms / 1000.0).max(1e-6);
-        let text = if has_hf_tok {
-            pieces.concat()
+        let decode_tok_s = if generated_count > 1 {
+            ((generated_count - 1) as f64) / (pure_decode_ms / 1000.0).max(1e-6)
+        } else if generated_count == 1 {
+            1.0 / (pure_decode_ms / 1000.0).max(1e-6)
         } else {
-            pieces.join(" ")
+            0.0
         };
 
         Ok(TvqPackGenerateReport {
-            text,
+            text: emitted_text,
             prompt_tokens,
             generated_token_count: generated_count,
             restored_prefix,

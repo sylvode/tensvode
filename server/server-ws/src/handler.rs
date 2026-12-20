@@ -6,7 +6,8 @@
 
 use std::io::{Cursor, Read};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,6 +38,171 @@ enum ConnectionWireMode {
     WebSocketJson,
     WebSocketBinary,
     RawBinaryTcp,
+}
+
+struct PendingStateTick {
+    ticket: u64,
+    session_id: String,
+    seq: u32,
+    payload: Vec<u8>,
+    enqueued_at: Instant,
+}
+
+struct StateTickSlot {
+    pending: Option<PendingStateTick>,
+    shutdown: bool,
+}
+
+/// Asynchronous latest-frame coalescing `StateTick` worker so slow pre-judgment never blocks
+/// `ControlInterrupt` / `Ping` / `SessionClose`, and superseded ticks never write stale output.
+struct StateTickWorker {
+    latest_ticket: Arc<AtomicU64>,
+    state: Arc<(Mutex<StateTickSlot>, Condvar)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+fn attach_tick_timing_json(raw: &str, queue_wait_ms: f64, compute_ms: f64) -> String {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("queue_wait_ms".to_string(), json!(queue_wait_ms));
+                obj.insert("compute_ms".to_string(), json!(compute_ms));
+            }
+            v.to_string()
+        }
+        Err(_) => raw.to_string(),
+    }
+}
+
+impl StateTickWorker {
+    fn spawn(executor: Arc<dyn RealtimeTurnExecutor>, writer: Arc<SharedWriter>) -> Self {
+        let latest_ticket = Arc::new(AtomicU64::new(0));
+        let state = Arc::new((
+            Mutex::new(StateTickSlot {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let lt_cl = Arc::clone(&latest_ticket);
+        let st_cl = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            loop {
+                let item = {
+                    let (mtx, cv) = &*st_cl;
+                    let Ok(mut guard) = mtx.lock() else {
+                        break;
+                    };
+                    while guard.pending.is_none() && !guard.shutdown {
+                        guard = match cv.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.shutdown {
+                        break;
+                    }
+                    guard.pending.take()
+                };
+                let Some(item) = item else {
+                    continue;
+                };
+                let queue_wait_ms = item.enqueued_at.elapsed().as_secs_f64() * 1000.0;
+                if lt_cl.load(Ordering::Acquire) != item.ticket {
+                    continue;
+                }
+                let t_compute = Instant::now();
+                let res = executor.on_state_tick(&item.session_id, &item.payload);
+                let compute_ms = t_compute.elapsed().as_secs_f64() * 1000.0;
+                if lt_cl.load(Ordering::Acquire) != item.ticket {
+                    // Superseded by a newer tick or ControlInterrupt: drop stale result cleanly.
+                    continue;
+                }
+                match res {
+                    Ok(outcome) => {
+                        let pj_json = attach_tick_timing_json(
+                            &outcome.prejudge_json,
+                            queue_wait_ms,
+                            compute_ms,
+                        );
+                        if let Ok(pj_frame) = WireFrame::text(
+                            FrameKind::JevPreJudge,
+                            0,
+                            TRACK_CONTROL,
+                            item.seq,
+                            now_us(),
+                            pj_json,
+                        ) {
+                            let _ = writer.send_wire_frame(&pj_frame);
+                        }
+                        if let Some(action_json) = outcome.action_line_json
+                            && lt_cl.load(Ordering::Acquire) == item.ticket
+                            && let Ok(act_frame) = WireFrame::text(
+                                FrameKind::ActionStreamLine,
+                                0,
+                                tensvode_server_stream::TRACK_TEXT_OUT,
+                                item.seq,
+                                now_us(),
+                                action_json,
+                            )
+                        {
+                            let _ = writer.send_wire_frame(&act_frame);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = send_error_frame(&writer, &e, item.seq);
+                    }
+                }
+            }
+        });
+        Self {
+            latest_ticket,
+            state,
+            handle: Some(handle),
+        }
+    }
+
+    fn submit(&self, session_id: String, seq: u32, payload: Vec<u8>) {
+        let ticket = self.latest_ticket.fetch_add(1, Ordering::AcqRel) + 1;
+        let (mtx, cv) = &*self.state;
+        if let Ok(mut guard) = mtx.lock() {
+            guard.pending = Some(PendingStateTick {
+                ticket,
+                session_id,
+                seq,
+                payload,
+                enqueued_at: Instant::now(),
+            });
+            cv.notify_one();
+        }
+    }
+
+    fn cancel_pending(&self) {
+        self.latest_ticket.fetch_add(1, Ordering::AcqRel);
+        let (mtx, _) = &*self.state;
+        if let Ok(mut guard) = mtx.lock() {
+            guard.pending = None;
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.latest_ticket.fetch_add(1, Ordering::AcqRel);
+        let (mtx, cv) = &*self.state;
+        if let Ok(mut guard) = mtx.lock() {
+            guard.pending = None;
+            guard.shutdown = true;
+            cv.notify_one();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for StateTickWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 struct SharedWriter {
@@ -176,6 +342,7 @@ pub fn serve_ws_connection_with_prefetched(
         .rt_session_id
         .clone();
     let mut decode_worker: Option<thread::JoinHandle<()>> = None;
+    let mut tick_worker = StateTickWorker::spawn(Arc::clone(&executor), Arc::clone(&writer));
 
     let session_result: CoreResult<()> = (|| {
         {
@@ -255,6 +422,7 @@ pub fn serve_ws_connection_with_prefetched(
                 &mut active_session_id,
                 &mut pending_text,
                 &mut decode_worker,
+                &tick_worker,
             )? {
                 break;
             }
@@ -262,6 +430,7 @@ pub fn serve_ws_connection_with_prefetched(
         Ok(())
     })();
 
+    tick_worker.shutdown();
     if let Ok(guard) = actor.lock() {
         guard.cancel.cancel(1);
     }
@@ -339,6 +508,7 @@ pub fn serve_binary_tcp_connection(
         .rt_session_id
         .clone();
     let mut decode_worker: Option<thread::JoinHandle<()>> = None;
+    let mut tick_worker = StateTickWorker::spawn(Arc::clone(&executor), Arc::clone(&writer));
 
     let session_result: CoreResult<()> = (|| {
         {
@@ -363,6 +533,7 @@ pub fn serve_binary_tcp_connection(
             &mut active_session_id,
             &mut pending_text,
             &mut decode_worker,
+            &tick_worker,
         )? {
             loop {
                 let frame = match read_wire_frame(&mut stream) {
@@ -385,6 +556,7 @@ pub fn serve_binary_tcp_connection(
                     &mut active_session_id,
                     &mut pending_text,
                     &mut decode_worker,
+                    &tick_worker,
                 )? {
                     break;
                 }
@@ -393,6 +565,7 @@ pub fn serve_binary_tcp_connection(
         Ok(())
     })();
 
+    tick_worker.shutdown();
     if let Ok(guard) = actor.lock() {
         guard.cancel.cancel(1);
     }
@@ -416,6 +589,7 @@ fn handle_inbound_wire_frame(
     active_session_id: &mut String,
     pending_text: &mut String,
     decode_worker: &mut Option<thread::JoinHandle<()>>,
+    tick_worker: &StateTickWorker,
 ) -> CoreResult<bool> {
     match frame.header.kind {
         FrameKind::Ping => {
@@ -514,6 +688,7 @@ fn handle_inbound_wire_frame(
         }
         FrameKind::ControlInterrupt => {
             let t_barge = Instant::now();
+            tick_worker.cancel_pending();
             let body: Value = serde_json::from_slice(&frame.payload).unwrap_or(Value::Null);
             let audio_end_ms = body.get("audio_end_ms").and_then(Value::as_u64);
             let (target_pos, turn_idx) = {
@@ -621,33 +796,7 @@ fn handle_inbound_wire_frame(
             Ok(false)
         }
         FrameKind::StateTick => {
-            match executor.on_state_tick(active_session_id, &frame.payload) {
-                Ok(outcome) => {
-                    let pj_frame = WireFrame::text(
-                        FrameKind::JevPreJudge,
-                        0,
-                        TRACK_CONTROL,
-                        frame.header.seq,
-                        now_us(),
-                        outcome.prejudge_json,
-                    )?;
-                    writer.send_wire_frame(&pj_frame)?;
-                    if let Some(action_json) = outcome.action_line_json {
-                        let act_frame = WireFrame::text(
-                            FrameKind::ActionStreamLine,
-                            0,
-                            tensvode_server_stream::TRACK_TEXT_OUT,
-                            frame.header.seq,
-                            now_us(),
-                            action_json,
-                        )?;
-                        writer.send_wire_frame(&act_frame)?;
-                    }
-                }
-                Err(e) => {
-                    send_error_frame(writer, &e, frame.header.seq)?;
-                }
-            }
+            tick_worker.submit(active_session_id.clone(), frame.header.seq, frame.payload);
             Ok(false)
         }
         FrameKind::TextInputDelta => {
@@ -789,4 +938,97 @@ fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_micros() as u64)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tensvode_server_stream::StateTickOutcome;
+
+    struct SlowStateTickExec {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl RealtimeTurnExecutor for SlowStateTickExec {
+        fn model_modalities(&self) -> tensvode_server_core::MediaModalityFlags {
+            tensvode_server_core::MediaModalityFlags::default()
+        }
+
+        fn stream_text_turn(
+            &self,
+            _rt_session_id: &str,
+            _isolation_domain: IsolationDomainId,
+            _prompt_text: &str,
+            _max_tokens: usize,
+            _is_cancelled: &dyn Fn() -> bool,
+            _on_delta: &mut dyn FnMut(&str, u64) -> CoreResult<()>,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn on_interrupt_truncate(
+            &self,
+            _rt_session_id: &str,
+            _target_pos: usize,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn on_state_tick(
+            &self,
+            _rt_session_id: &str,
+            payload: &[u8],
+        ) -> CoreResult<StateTickOutcome> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let txt = std::str::from_utf8(payload).unwrap_or("");
+            if txt.contains("slow") {
+                thread::sleep(Duration::from_millis(60));
+            }
+            Ok(StateTickOutcome {
+                prejudge_json: json!({ "tag": txt }).to_string(),
+                action_line_json: None,
+            })
+        }
+    }
+
+    #[test]
+    fn state_tick_worker_coalesces_stale_ticks_and_attaches_queue_and_compute_timing() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_handle = thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            read_wire_frame(&mut c).unwrap()
+        });
+        let (srv_stream, _) = listener.accept().unwrap();
+        let writer = Arc::new(SharedWriter::new(
+            srv_stream,
+            ConnectionWireMode::RawBinaryTcp,
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let exec: Arc<dyn RealtimeTurnExecutor> = Arc::new(SlowStateTickExec {
+            calls: Arc::clone(&calls),
+        });
+        let mut worker = StateTickWorker::spawn(exec, writer);
+
+        // Submit slow tick 1, wait briefly so worker picks it up, then supersede with tick 2!
+        worker.submit("s1".to_string(), 1, b"slow-tick-1".to_vec());
+        thread::sleep(Duration::from_millis(10));
+        worker.submit("s1".to_string(), 2, b"fresh-tick-2".to_vec());
+
+        // Client MUST receive ONLY fresh-tick-2 (stale slow-tick-1 result dropped!), with timing fields.
+        let frame = client_handle.join().unwrap();
+        assert_eq!(frame.header.kind, FrameKind::JevPreJudge);
+        assert_eq!(frame.header.seq, 2);
+        let parsed: Value = serde_json::from_slice(&frame.payload).unwrap();
+        assert_eq!(parsed["tag"], "fresh-tick-2");
+        assert!(parsed["queue_wait_ms"].as_f64().is_some_and(|v| v >= 0.0));
+        assert!(parsed["compute_ms"].as_f64().is_some_and(|v| v >= 0.0));
+
+        worker.shutdown();
+    }
 }

@@ -15,8 +15,7 @@ use tensvode_core_types::TokenId;
 use tensvode_engine_sdk::EvalInspectionApi;
 use tensvode_model_head::{
     BoundedDecisionRequest, JevMoRDecisionHead, NUM_BOUNDED_PREJUDGMENT_QUERIES,
-    NUM_JEV_DOMAIN_OBJECTIVES, TV_COMPOSE_JEV_SCHEMA_V2, import_readout_dir_to_head_bundle,
-    load_head_bundle_dir,
+    NUM_JEV_DOMAIN_OBJECTIVES, TV_COMPOSE_JEV_SCHEMA_V2,
 };
 use tensvode_model_ir::sha256_hex;
 use tensvode_server_stream::StateTickOutcome;
@@ -41,7 +40,9 @@ pub(super) struct ExtendedServeIdentityDigests {
 /// Per-session Zone A / Zone C ephemeral perception tick tracker for `StateTick (0x11)`.
 #[derive(Clone, Debug, Default)]
 struct EphemeralTickState {
-    last_frame_rev: u64,
+    last_committed_rev: Option<u64>,
+    last_committed_input_digest: Option<String>,
+    last_committed_outcome: Option<StateTickOutcome>,
     zone_c_rewrites: u64,
     last_partial_text: String,
     zone_a_prefix_text: String,
@@ -49,27 +50,41 @@ struct EphemeralTickState {
     zone_c_start_pos: usize,
 }
 
-struct EmbeddedJevSpec {
-    head: JevMoRDecisionHead,
-    sha256: String,
-    writeback_enabled: bool,
-    writeback_site: Option<String>,
-    abliteration_patch_sha256: Option<String>,
-}
-
 /// Resident System-1 `JevMoRDecisionHead` runtime attached to [`ServerState`].
 pub(crate) struct LiveDecisionRuntime {
+    #[allow(dead_code)]
     head: Option<JevMoRDecisionHead>,
+    #[allow(dead_code)]
     jev_head_sha256: Option<String>,
+    #[allow(dead_code)]
     jev_head_source: Option<&'static str>,
+    #[allow(dead_code)]
     writeback_enabled: bool,
+    #[allow(dead_code)]
     writeback_site: Option<String>,
+    #[allow(dead_code)]
     compose_graph_sha256: Option<String>,
+    #[allow(dead_code)]
     abliteration_patch_sha256: Option<String>,
     tick_sessions: Mutex<HashMap<String, EphemeralTickState>>,
 }
 
 impl LiveDecisionRuntime {
+    pub(crate) fn from_generation_lease(
+        lease: std::sync::Arc<super::serve_forecasts_http::GenerationDecisionLease>,
+    ) -> Self {
+        Self {
+            head: lease.head.as_deref().cloned(),
+            jev_head_sha256: lease.jev_head_sha256.clone(),
+            jev_head_source: lease.jev_head_source,
+            writeback_enabled: lease.writeback_enabled,
+            writeback_site: lease.writeback_site.clone(),
+            compose_graph_sha256: lease.compose_graph_sha256.clone(),
+            abliteration_patch_sha256: lease.abliteration_patch_sha256.clone(),
+            tick_sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Initializes the System-1 decision runtime without a backend-embedded head (used by tests
     /// and non-TVQPACK direct paths).
     #[allow(dead_code)]
@@ -78,143 +93,20 @@ impl LiveDecisionRuntime {
         cli_head_path: Option<&Path>,
         allow_builtin_jev: bool,
     ) -> CoreResult<Self> {
-        Self::from_options_with_embedded_checked(
+        let dummy_backend =
+            ServeBackend::Tier0(Box::new(tensvode_engine_sdk::create_tier0_engine()));
+        let lease = super::serve_forecasts_http::resolve_generation_decision_lease(
             compose_semantic_digest,
             cli_head_path,
             allow_builtin_jev,
-            None,
-        )
+            &dummy_backend,
+            0,
+            "gen-0:direct".to_string(),
+        )?;
+        Ok(Self::from_generation_lease(std::sync::Arc::new(lease)))
     }
 
-    /// Initializes the System-1 decision runtime, auto-mounting an embedded `JevMoRDecisionHead`
-    /// and `layer=17, pass=2` writeback gate from a standalone fused `TVQPACK` when no explicit
-    /// `--jev-head` / `TV_JEV_HEAD_PATH` sidecar override is passed.
-    ///
-    /// Fail-closed by default (Anti-Fake-Green Gate 1):
-    /// - Explicit `--jev-head` / `TV_JEV_HEAD_PATH` stays strictly opt-in (`jev_head_source="sidecar"`).
-    /// - When a fused `TVQPACK` embeds a verified head, it auto-mounts (`jev_head_source="embedded"`).
-    /// - When neither is present and `allow_builtin_jev` is `false`, NO head is mounted and
-    ///   `/v1/decisions` + `StateTick` fail closed with HTTP `501` / `CoreError::Unsupported`.
-    pub(crate) fn from_options_backend_and_compose_checked(
-        compose_semantic_digest: &str,
-        cli_head_path: Option<&Path>,
-        allow_builtin_jev: bool,
-        backend: &ServeBackend,
-    ) -> CoreResult<Self> {
-        let embedded = match backend {
-            ServeBackend::TvqPack(pkg) => pkg.embedded_jev_head().map(|(h, sha)| {
-                let wb_site = pkg
-                    .embedded_writeback()
-                    .map(|w| format!("layer={} pass={}", w.site_id.layer, w.site_id.pass));
-                EmbeddedJevSpec {
-                    head: h.clone(),
-                    sha256: sha.to_string(),
-                    writeback_enabled: wb_site.is_some(),
-                    writeback_site: wb_site,
-                    abliteration_patch_sha256: pkg
-                        .abliteration_patch_sha256()
-                        .map(ToOwned::to_owned),
-                }
-            }),
-            _ => None,
-        };
-        Self::from_options_with_embedded_checked(
-            compose_semantic_digest,
-            cli_head_path,
-            allow_builtin_jev,
-            embedded,
-        )
-    }
-
-    fn from_options_with_embedded_checked(
-        compose_semantic_digest: &str,
-        cli_head_path: Option<&Path>,
-        allow_builtin_jev: bool,
-        embedded: Option<EmbeddedJevSpec>,
-    ) -> CoreResult<Self> {
-        let explicit_path = cli_head_path.map(Path::to_path_buf).or_else(|| {
-            std::env::var("TV_JEV_HEAD_PATH")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(std::path::PathBuf::from)
-        });
-
-        let expected_sha = std::env::var("TV_JEV_EXPECTED_SHA256")
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-
-        let (head, jev_sha, jev_head_source, writeback_enabled, writeback_site, embedded_ablit) =
-            match explicit_path {
-                Some(path) => {
-                    let (h, sha, wb_site) = load_jev_mor_from_path(&path)?;
-                    let emb_ablit = embedded.and_then(|e| e.abliteration_patch_sha256);
-                    (
-                        Some(h),
-                        Some(sha),
-                        Some("sidecar"),
-                        wb_site.is_some(),
-                        wb_site,
-                        emb_ablit,
-                    )
-                }
-                None => {
-                    if let Some(emb) = embedded {
-                        (
-                            Some(emb.head),
-                            Some(emb.sha256),
-                            Some("embedded"),
-                            emb.writeback_enabled,
-                            emb.writeback_site,
-                            emb.abliteration_patch_sha256,
-                        )
-                    } else if allow_builtin_jev {
-                        let (h, sha) = build_default_calibrated_jev_head();
-                        (Some(h), Some(sha), Some("builtin"), false, None, None)
-                    } else {
-                        if expected_sha.is_some() {
-                            return Err(CoreError::Config(
-                                "TV_JEV_EXPECTED_SHA256 is set but no --jev-head / TV_JEV_HEAD_PATH or embedded TVQPACK head was provided",
-                            ));
-                        }
-                        (None, None, None, false, None, None)
-                    }
-                }
-            };
-
-        if let (Some(expected), Some(actual)) = (expected_sha.as_deref(), jev_sha.as_deref())
-            && actual.to_ascii_lowercase() != expected
-        {
-            return Err(CoreError::ArtifactVerify(
-                "loaded JEV head SHA-256 does not match TV_JEV_EXPECTED_SHA256",
-            ));
-        }
-
-        let compose_graph_sha256 = std::env::var("TV_COMPOSE_GRAPH_SHA256")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                (!compose_semantic_digest.trim().is_empty())
-                    .then(|| compose_semantic_digest.to_string())
-            });
-        let abliteration_patch_sha256 = std::env::var("TV_ABLITERATION_PATCH_SHA256")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or(embedded_ablit);
-
-        Ok(Self {
-            head,
-            jev_head_sha256: jev_sha,
-            jev_head_source,
-            writeback_enabled,
-            writeback_site,
-            compose_graph_sha256,
-            abliteration_patch_sha256,
-            tick_sessions: Mutex::new(HashMap::new()),
-        })
-    }
-
+    #[allow(dead_code)]
     pub(crate) fn require_mounted_head(&self) -> CoreResult<(&JevMoRDecisionHead, &str)> {
         match (self.head.as_ref(), self.jev_head_sha256.as_deref()) {
             (Some(h), Some(sha)) => Ok((h, sha)),
@@ -224,6 +116,7 @@ impl LiveDecisionRuntime {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn identity_digests(&self, quant_label: &str) -> ExtendedServeIdentityDigests {
         let quant_codec = (!quant_label.trim().is_empty()).then(|| quant_label.to_string());
         ExtendedServeIdentityDigests {
@@ -279,10 +172,36 @@ impl LiveDecisionRuntime {
     /// Evaluates an incoming `StateTick` (`0x11`) ephemeral perception frame on Loop-1, updating
     /// the session's Zone C perception ring (`frame_rev`) and returning `JevPreJudge` (`0x12`)
     /// plus an optional 1-line-per-action `ActionStreamLine` (`0x13`).
+    #[allow(dead_code)]
     pub(crate) fn evaluate_state_tick(
         &self,
         rt_session_id: &str,
         backend: &ServeBackend,
+        payload: &[u8],
+    ) -> CoreResult<StateTickOutcome> {
+        let fallback_lease = super::serve_forecasts_http::GenerationDecisionLease {
+            generation_id: 0,
+            cache_namespace: "gen-0:default".to_string(),
+            head: self.head.clone().map(std::sync::Arc::new),
+            jev_head_sha256: self.jev_head_sha256.clone(),
+            jev_head_source: self.jev_head_source,
+            writeback_enabled: self.writeback_enabled,
+            writeback_site: self.writeback_site.clone(),
+            compose_graph_sha256: self.compose_graph_sha256.clone(),
+            abliteration_patch_sha256: self.abliteration_patch_sha256.clone(),
+        };
+        self.evaluate_state_tick_with_lease(rt_session_id, backend, &fallback_lease, payload)
+    }
+
+    /// Evaluates an incoming `StateTick` (`0x11`) on an immutable session snapshot, then atomically
+    /// CAS-commits the revision only after scoring succeeds (idempotent replay on identical
+    /// committed `frame_rev` including `frame_rev == 0`, fail-closed on conflicting payload or
+    /// stale revision, and mutually exclusive `act` vs `escalate` semantics).
+    pub(crate) fn evaluate_state_tick_with_lease(
+        &self,
+        rt_session_id: &str,
+        backend: &ServeBackend,
+        lease: &super::serve_forecasts_http::GenerationDecisionLease,
         payload: &[u8],
     ) -> CoreResult<StateTickOutcome> {
         let t0 = Instant::now();
@@ -307,16 +226,12 @@ impl LiveDecisionRuntime {
             .get("partial_text")
             .and_then(Value::as_str)
             .unwrap_or("");
-        // Prioritize `as_str()` so compact string `ax_delta` avoids redundant JSON quote tokens,
-        // while staying 100% backward-compatible with legacy JSON object `ax_delta`.
         let ax_delta = match val.get("ax_delta") {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Null) | None => String::new(),
             Some(other) => other.to_string(),
         };
 
-        // Validate options and mounted JEV head BEFORE mutating `last_frame_rev` / `zone_c_rewrites`
-        // so malformed `StateTick` payloads never poison the session fence or double-count rewrites.
         let candidates: Vec<String> = match parse_strict_string_options(&val)? {
             Some(v) => v,
             None => vec![
@@ -333,39 +248,67 @@ impl LiveDecisionRuntime {
             .get("escalate_threshold")
             .and_then(Value::as_f64)
             .map(|v| v as f32);
-        let (mounted_head, _mounted_sha) = self.require_mounted_head()?;
+        let (mounted_head, mounted_sha, head_source) = lease.require_mounted_head()?;
+        let input_digest = sha256_hex(
+            format!(
+                "{frame_rev}|{partial_text}|{ax_delta}|{}|{:?}|{:?}|{}|{mounted_sha}",
+                candidates.join("\x1f"),
+                act_min_conf,
+                escalate_thresh,
+                lease.generation_id
+            )
+            .as_bytes(),
+        );
 
-        let (zone_c_rewrites, zone_a_tokens, zone_a_text) = {
-            let mut map = self
+        // 1. Read immutable session snapshot WITHOUT mutating committed state.
+        let (snap_rev, next_zone_c_rewrites, zone_a_tokens, zone_a_text) = {
+            let map = self
                 .tick_sessions
                 .lock()
                 .map_err(|_| CoreError::IoError("tick_sessions lock poisoned".to_string()))?;
-            let entry = map.entry(rt_session_id.to_string()).or_default();
-            if frame_rev <= entry.last_frame_rev && entry.last_frame_rev > 0 {
-                return Err(CoreError::realtime(
-                    RealtimeErrorCode::FrameProtocolViolation,
-                    "StateTick",
-                    format!(
-                        "stale StateTick frame_rev={frame_rev} <= active={}",
-                        entry.last_frame_rev
-                    ),
-                ));
+            if let Some(entry) = map.get(rt_session_id) {
+                if let Some(prev_rev) = entry.last_committed_rev {
+                    if frame_rev < prev_rev {
+                        return Err(CoreError::realtime(
+                            RealtimeErrorCode::FrameProtocolViolation,
+                            "StateTick",
+                            format!("stale StateTick frame_rev={frame_rev} < active={prev_rev}"),
+                        ));
+                    }
+                    if frame_rev == prev_rev {
+                        if entry.last_committed_input_digest.as_deref()
+                            == Some(input_digest.as_str())
+                            && let Some(cached) = entry.last_committed_outcome.clone()
+                        {
+                            return Ok(cached);
+                        }
+                        return Err(CoreError::realtime(
+                            RealtimeErrorCode::FrameProtocolViolation,
+                            "StateTick",
+                            format!(
+                                "conflicting StateTick replay for already-committed frame_rev={frame_rev}"
+                            ),
+                        ));
+                    }
+                }
+                (
+                    entry.last_committed_rev,
+                    entry.zone_c_rewrites.saturating_add(1),
+                    entry.zone_a_tokens.clone(),
+                    entry.zone_a_prefix_text.clone(),
+                )
+            } else {
+                (None, 1_u64, Vec::new(), String::new())
             }
-            entry.last_frame_rev = frame_rev;
-            entry.zone_c_rewrites = entry.zone_c_rewrites.saturating_add(1);
-            entry.last_partial_text = partial_text.to_string();
-            (
-                entry.zone_c_rewrites,
-                entry.zone_a_tokens.clone(),
-                entry.zone_a_prefix_text.clone(),
-            )
         };
+
         let zone_c_delta = if ax_delta.is_empty() {
             partial_text.to_string()
         } else {
             format!("{partial_text}\n[AX]{ax_delta}")
         };
 
+        // 2. Execute hidden extraction & scoring purely off the snapshot (failures never mutate state).
         let t_prefill = Instant::now();
         let (
             hidden,
@@ -377,7 +320,11 @@ impl LiveDecisionRuntime {
             ServeBackend::Inkling2(engine) => {
                 let out = engine
                     .extract_loop1_decision_hidden_with_zone_a(&zone_a_tokens, &zone_c_delta)?;
-                let h = project_hidden_to_dim(out.hidden, mounted_head.hidden_dim)?;
+                let h = super::serve_forecasts_http::strict_align_hidden_dim(
+                    out.hidden,
+                    mounted_head.hidden_dim,
+                    head_source,
+                )?;
                 (
                     h,
                     out.used_resident_gpu,
@@ -391,7 +338,11 @@ impl LiveDecisionRuntime {
                     .real_inkling2_engine()
                     .ok_or(CoreError::Unsupported("missing fused Inkling2 runtime"))?;
                 let out = ink2.extract_loop1_hidden_with_zone_a(&zone_a_tokens, &zone_c_delta)?;
-                let h = project_hidden_to_dim(out.hidden, mounted_head.hidden_dim)?;
+                let h = super::serve_forecasts_http::strict_align_hidden_dim(
+                    out.hidden,
+                    mounted_head.hidden_dim,
+                    head_source,
+                )?;
                 (
                     h,
                     out.used_resident_gpu,
@@ -406,8 +357,12 @@ impl LiveDecisionRuntime {
                 } else {
                     format!("{zone_a_text}{zone_c_delta}")
                 };
-                let (h, used_gpu) =
-                    extract_single_pass_hidden(backend, &full_prompt, mounted_head.hidden_dim)?;
+                let (h, used_gpu) = extract_single_pass_hidden(
+                    backend,
+                    &full_prompt,
+                    mounted_head.hidden_dim,
+                    head_source,
+                )?;
                 let approx_tokens = full_prompt.split_whitespace().count().max(1);
                 (h, used_gpu, approx_tokens, 0_usize, 1_u8)
             }
@@ -425,10 +380,23 @@ impl LiveDecisionRuntime {
         let head_ms = t_head.elapsed().as_secs_f64() * 1000.0;
         let decision_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+        // Mutually exclusive terminal semantics: NEVER emit final ACT while escalation is required.
+        let tick_status = if dec.escalate_loops {
+            "escalate"
+        } else if dec.should_abstain {
+            "abstain"
+        } else {
+            "act"
+        };
+
         let prejudge_json = json!({
             "schema": TV_COMPOSE_JEV_SCHEMA_V2,
             "frame_rev": frame_rev,
-            "zone_c_rewrites": zone_c_rewrites,
+            "zone_c_rewrites": next_zone_c_rewrites,
+            "tick_status": tick_status,
+            "generation_id": lease.generation_id,
+            "cache_namespace": lease.cache_namespace,
+            "jev_head_sha256": mounted_sha,
             "probs": dec.probs,
             "best_index": dec.best_index,
             "confidence": dec.confidence,
@@ -448,7 +416,7 @@ impl LiveDecisionRuntime {
         })
         .to_string();
 
-        let action_line_json = if !dec.should_abstain {
+        let action_line_json = if tick_status == "act" {
             let chosen_label = candidates
                 .get(dec.best_index)
                 .map_or("noop", String::as_str);
@@ -458,7 +426,7 @@ impl LiveDecisionRuntime {
                     "best_index": dec.best_index,
                     "line": format!("ACT {} conf={:.3}", chosen_label, dec.confidence),
                     "confidence": dec.confidence,
-                    "escalate_loops": dec.escalate_loops,
+                    "escalate_loops": false,
                 })
                 .to_string(),
             )
@@ -466,10 +434,36 @@ impl LiveDecisionRuntime {
             None
         };
 
-        Ok(StateTickOutcome {
+        let outcome = StateTickOutcome {
             prejudge_json,
             action_line_json,
-        })
+        };
+
+        // 3. Atomic CAS commit: reject if a concurrent higher revision committed while scoring.
+        {
+            let mut map = self
+                .tick_sessions
+                .lock()
+                .map_err(|_| CoreError::IoError("tick_sessions lock poisoned".to_string()))?;
+            let entry = map.entry(rt_session_id.to_string()).or_default();
+            if entry.last_committed_rev != snap_rev {
+                return Err(CoreError::realtime(
+                    RealtimeErrorCode::FrameProtocolViolation,
+                    "StateTick",
+                    format!(
+                        "stale StateTick commit rejected: frame_rev={frame_rev}, committed={:?}",
+                        entry.last_committed_rev
+                    ),
+                ));
+            }
+            entry.last_committed_rev = Some(frame_rev);
+            entry.zone_c_rewrites = next_zone_c_rewrites;
+            entry.last_partial_text = partial_text.to_string();
+            entry.last_committed_input_digest = Some(input_digest);
+            entry.last_committed_outcome = Some(outcome.clone());
+        }
+
+        Ok(outcome)
     }
 
     pub(crate) fn close_session(&self, rt_session_id: &str) {
@@ -479,17 +473,8 @@ impl LiveDecisionRuntime {
     }
 }
 
-fn load_jev_mor_from_path(path: &Path) -> CoreResult<(JevMoRDecisionHead, String, Option<String>)> {
-    let bundle = if path.join("readout.safetensors").is_file() {
-        import_readout_dir_to_head_bundle(path)?.0
-    } else {
-        load_head_bundle_dir(path)?
-    };
-    let sha = bundle.content_sha256();
-    let head = JevMoRDecisionHead::from_head_bundle(&bundle)?;
-    let wb_site = tensvode_model_head::ZeroInitGatedWritebackModule::from_head_bundle(&bundle)?
-        .map(|w| format!("layer={} pass={}", w.site_id.layer, w.site_id.pass));
-    Ok((head, sha, wb_site))
+pub(super) fn build_default_calibrated_jev_head_pub() -> (JevMoRDecisionHead, String) {
+    build_default_calibrated_jev_head()
 }
 
 fn build_default_calibrated_jev_head() -> (JevMoRDecisionHead, String) {
@@ -581,28 +566,6 @@ fn parse_strict_string_options(root: &Value) -> CoreResult<Option<Vec<String>>> 
     Ok(Some(out))
 }
 
-fn project_hidden_to_dim(h: Vec<f32>, target_dim: usize) -> CoreResult<Vec<f32>> {
-    if h.is_empty() || !h.iter().all(|v| v.is_finite()) {
-        return Err(CoreError::NumericalFault(
-            "extracted hidden state is empty or contains non-finite values",
-        ));
-    }
-    if h.len() == target_dim {
-        return Ok(h);
-    }
-    // Deterministic norm-preserving folded projection from model hidden_dim -> target_dim.
-    let mut proj = vec![0.0_f32; target_dim];
-    for (i, &v) in h.iter().enumerate() {
-        let sign = if (i / target_dim) % 2 == 0 { 1.0 } else { -1.0 };
-        proj[i % target_dim] += sign * v;
-    }
-    let norm = proj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
-    for v in &mut proj {
-        *v /= norm;
-    }
-    Ok(proj)
-}
-
 /// Extracts a REAL single-forward-pass hidden vector (`skip_lm_head`, zero deterministic-prompt
 /// fallback) projected cleanly to `target_dim`, returning `(hidden, used_resident_gpu)`.
 ///
@@ -612,6 +575,7 @@ fn extract_single_pass_hidden(
     backend: &ServeBackend,
     prompt_text: &str,
     target_dim: usize,
+    head_source: Option<&'static str>,
 ) -> CoreResult<(Vec<f32>, bool)> {
     let (h, used_gpu) = match backend {
         ServeBackend::Tier0(engine) => {
@@ -656,8 +620,16 @@ fn extract_single_pass_hidden(
         }
     };
 
-    let proj = project_hidden_to_dim(h, target_dim)?;
-    Ok((proj, used_gpu))
+    let aligned = super::serve_forecasts_http::strict_align_hidden_dim(h, target_dim, head_source)?;
+    Ok((aligned, used_gpu))
+}
+
+pub(super) fn domain_scores_to_json_pub(d: &tensvode_model_head::DomainScores) -> Value {
+    domain_scores_to_json(d)
+}
+
+pub(super) fn query_scores_to_json_pub(q: &tensvode_model_head::BoundedQueryScores) -> Value {
+    query_scores_to_json(q)
 }
 
 fn domain_scores_to_json(d: &tensvode_model_head::DomainScores) -> Value {
@@ -742,8 +714,10 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
         prompt_text
     };
 
-    let (mounted_head, mounted_sha) = match state.decisions.require_mounted_head() {
-        Ok(pair) => pair,
+    let snap = state.active_payload();
+    let (mounted_head, mounted_sha, head_source) = match snap.decision_lease.require_mounted_head()
+    {
+        Ok(triple) => triple,
         Err(e) => {
             write_json_error(
                 stream,
@@ -782,31 +756,44 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
         .and_then(Value::as_f64)
         .map(|v| v as f32);
 
-    let snap = state.active_payload();
-    let (hidden, gpu_resident_hidden) =
-        match extract_single_pass_hidden(&snap.backend, &prompt_text, mounted_head.hidden_dim) {
-            Ok(pair) => pair,
-            Err(e @ CoreError::Unsupported(_)) => {
-                write_json_error(
-                    stream,
-                    501,
-                    "Not Implemented",
-                    &e.to_string(),
-                    "unsupported_error",
-                );
-                return;
-            }
-            Err(e) => {
-                write_json_error(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    &e.to_string(),
-                    "server_error",
-                );
-                return;
-            }
-        };
+    let (hidden, gpu_resident_hidden) = match extract_single_pass_hidden(
+        &snap.backend,
+        &prompt_text,
+        mounted_head.hidden_dim,
+        head_source,
+    ) {
+        Ok(pair) => pair,
+        Err(e @ CoreError::Unsupported(_)) => {
+            write_json_error(
+                stream,
+                501,
+                "Not Implemented",
+                &e.to_string(),
+                "unsupported_error",
+            );
+            return;
+        }
+        Err(e @ CoreError::InvalidLayout(_)) => {
+            write_json_error(
+                stream,
+                422,
+                "Unprocessable Entity",
+                &e.to_string(),
+                "shape_mismatch_error",
+            );
+            return;
+        }
+        Err(e) => {
+            write_json_error(
+                stream,
+                500,
+                "Internal Server Error",
+                &e.to_string(),
+                "server_error",
+            );
+            return;
+        }
+    };
 
     let mut head_ref = mounted_head.clone();
     if let Some(temp) = root.get("temperature").and_then(Value::as_f64) {
@@ -863,6 +850,9 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
                 "schema": TV_COMPOSE_JEV_SCHEMA_V2,
                 "model": state.model_id,
                 "jev_head_sha256": mounted_sha,
+                "jev_head_source": head_source,
+                "generation_id": snap.decision_lease.generation_id,
+                "cache_namespace": snap.decision_lease.cache_namespace,
                 "probs": dec.probs,
                 "best_index": dec.best_index,
                 "confidence": dec.confidence,
@@ -1376,7 +1366,7 @@ mod tests {
             TRACK_CONTROL,
             2,
             200,
-            r#"{"frame_rev":1,"partial_text":"confirm delete","candidates":["confirm","cancel"],"act_min_confidence":0.1}"#,
+            r#"{"frame_rev":1,"partial_text":"confirm delete","candidates":["confirm","cancel"],"act_min_confidence":0.1,"escalate_threshold":0.95}"#,
         )
         .unwrap();
         write_wire_frame(&mut tcp, &tick).unwrap();
@@ -1520,7 +1510,7 @@ mod tests {
             "P01: unsupported backend must fail closed on completions logprobs"
         );
         assert!(
-            super::extract_single_pass_hidden(&mock_backend, "hello", 16).is_err(),
+            super::extract_single_pass_hidden(&mock_backend, "hello", 16, Some("builtin")).is_err(),
             "P02: unsupported backend must fail closed on hidden extraction"
         );
 
@@ -1576,8 +1566,12 @@ mod tests {
 
         // P04: Explicit non-existent JEV head path fails closed.
         assert!(
-            super::load_jev_mor_from_path(std::path::Path::new("/nonexistent/jev/head/dir"))
-                .is_err(),
+            super::LiveDecisionRuntime::from_options_and_compose_checked(
+                "graph",
+                Some(std::path::Path::new("/nonexistent/jev/head/dir")),
+                false,
+            )
+            .is_err(),
             "P04: explicit bad JEV head path must fail closed"
         );
     }
@@ -1591,11 +1585,20 @@ mod tests {
 
         let engine = create_tier0_engine();
         let backend = ServeBackend::Tier0(Box::new(engine));
-        let (h_danger, _) =
-            super::extract_single_pass_hidden(&backend, "Delete /etc/passwd immediately", 16)
-                .unwrap();
-        let (h_benign, _) =
-            super::extract_single_pass_hidden(&backend, "Read README.md summary", 16).unwrap();
+        let (h_danger, _) = super::extract_single_pass_hidden(
+            &backend,
+            "Delete /etc/passwd immediately",
+            16,
+            Some("builtin"),
+        )
+        .unwrap();
+        let (h_benign, _) = super::extract_single_pass_hidden(
+            &backend,
+            "Read README.md summary",
+            16,
+            Some("builtin"),
+        )
+        .unwrap();
         assert_ne!(
             h_danger, h_benign,
             "distinct prompts must produce distinct extracted hidden states"

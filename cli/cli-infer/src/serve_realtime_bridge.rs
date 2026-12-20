@@ -1489,9 +1489,12 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
         payload: &[u8],
     ) -> CoreResult<tensvode_server_stream::StateTickOutcome> {
         let snap = self.state.active_payload();
-        self.state
-            .decisions
-            .evaluate_state_tick(rt_session_id, &snap.backend, payload)
+        self.state.decisions.evaluate_state_tick_with_lease(
+            rt_session_id,
+            &snap.backend,
+            &snap.decision_lease,
+            payload,
+        )
     }
 
     fn on_session_closed(&self, rt_session_id: &str) {
