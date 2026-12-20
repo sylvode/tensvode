@@ -749,10 +749,19 @@ impl Inkling2FusedRuntime {
             Inkling2WritebackEvalMode::PerturbedJevHead { delta: 0.35 },
         )?;
 
-        let (l2_a0, max_a0) = vec_l2_and_max_diff(&trained.logits, &alpha0.logits);
-        let (l2_pert, max_pert) = vec_l2_and_max_diff(&trained.logits, &perturbed.logits);
+        let unpadded = self.weights.spec.effective_unpadded_vocab();
+        let (l2_a0, max_a0) = vec_l2_and_max_diff(
+            &trained.logits[..unpadded.min(trained.logits.len())],
+            &alpha0.logits[..unpadded.min(alpha0.logits.len())],
+        );
+        let (l2_pert, max_pert) = vec_l2_and_max_diff(
+            &trained.logits[..unpadded.min(trained.logits.len())],
+            &perturbed.logits[..unpadded.min(perturbed.logits.len())],
+        );
         let ablation_passed = trained.writeback_applied
             && trained.writeback_gate_alpha.abs() > 1e-4
+            && l2_a0.is_finite()
+            && l2_pert.is_finite()
             && l2_a0 > 1e-4
             && l2_pert > 1e-4;
 
@@ -1005,9 +1014,14 @@ fn vec_l2_and_max_diff(a: &[f32], b: &[f32]) -> (f64, f64) {
     let mut sq = 0.0_f64;
     let mut mx = 0.0_f64;
     for (&x, &y) in a.iter().zip(b.iter()) {
+        // Identically masked `-inf` padding logits contribute zero difference,
+        // while real NaNs or mismatched infinities remain non-finite (fail-closed).
+        if x == f32::NEG_INFINITY && y == f32::NEG_INFINITY {
+            continue;
+        }
         let d = (f64::from(x) - f64::from(y)).abs();
         sq += d * d;
-        if d > mx {
+        if d.is_nan() || d > mx {
             mx = d;
         }
     }

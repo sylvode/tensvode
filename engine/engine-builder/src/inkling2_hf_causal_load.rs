@@ -630,6 +630,23 @@ where
     })
 }
 
+/// De-interleaves HuggingFace `Inkling-2` `mlp.experts.w13_weight` rows from even/odd interleaved
+/// `[gate_0, up_0, gate_1, up_1, ...]` into canonical split `[gate_0..gate_{inter-1}; up_0..up_{inter-1}]`
+/// matching GGUF `ffn_gate_up_exps`, `Inkling2CausalDecodeSession`, and `tv_ink2_moe_g32_situ_w13`.
+#[must_use]
+pub fn deinterleave_hf_w13_gate_up(raw: &[f32], inter: usize, hidden: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; 2 * inter * hidden];
+    for j in 0..inter {
+        let g_src = (2 * j) * hidden;
+        let u_src = (2 * j + 1) * hidden;
+        let g_dst = j * hidden;
+        let u_dst = (inter + j) * hidden;
+        out[g_dst..g_dst + hidden].copy_from_slice(&raw[g_src..g_src + hidden]);
+        out[u_dst..u_dst + hidden].copy_from_slice(&raw[u_src..u_src + hidden]);
+    }
+    out
+}
+
 /// Converts global-layer HF `static_w` `[n_conv, kv_dim]` (lag 0 at row 0 -> lag `n_conv-1` at
 /// last row) into chronological `[kv_dim, n_conv]` matching `CausalShortConvBuf::step`.
 pub fn transpose_and_reverse_static_sconv(

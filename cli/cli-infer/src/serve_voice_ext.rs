@@ -420,6 +420,9 @@ pub(super) fn render_chat_prompt_for_backend(
 ) -> String {
     match backend {
         ServeBackend::Inkling2(_) => ext::render_inkling2_chat_prompt_with_tools(messages, tools),
+        ServeBackend::TvqPack(engine) if engine.real_inkling2_engine().is_some() => {
+            ext::render_inkling2_chat_prompt_with_tools(messages, tools)
+        }
         ServeBackend::Gemma4(engine) => match engine.arch() {
             DenseGgufArch::Gemma4 => render_gemma4_chat_prompt(messages, tools, enable_thinking),
             DenseGgufArch::Gemma3 => render_gemma3_chat_prompt(messages),

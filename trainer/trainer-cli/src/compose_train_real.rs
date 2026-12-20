@@ -783,7 +783,8 @@ pub fn train_stage2b_zero_init_writeback(
         let gp_rms = (grad_proj.iter().map(|v| v * v).sum::<f64>() / (grad_proj.len() as f64))
             .sqrt()
             .max(1e-8);
-        let proj_scale = f64::from(eff_lr) * 0.25 / gp_rms;
+        let dim_norm = ((h_dim as f64) / 16.0).sqrt().max(1.0);
+        let proj_scale = f64::from(eff_lr) * 0.25 / (gp_rms * dim_norm);
         for (w, &gw) in wb.proj_weight.iter_mut().zip(grad_proj.iter()) {
             *w = (f64::from(*w) - proj_scale * gw) as f32;
         }

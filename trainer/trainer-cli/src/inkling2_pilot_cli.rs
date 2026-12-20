@@ -325,7 +325,7 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
         None
     };
     let rank = parse_opt_usize_strict(args, "--rank", 8, 1)?;
-    let lr = parse_opt_f32_strict(args, "--lr", 2e-2, Some(0.0))?;
+    let lr = parse_opt_f32_strict(args, "--lr", 5e-4, Some(0.0))?;
     let skip_subproc = has_flag(args, "--skip-subprocess-verify");
 
     fs::create_dir_all(&out_dir)

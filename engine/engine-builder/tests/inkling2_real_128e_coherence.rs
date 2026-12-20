@@ -71,6 +71,99 @@ fn unpadded_vocab_mask_blocks_padding_logits_and_v5_compact_reload_avoids_fp32_e
     let _ = std::fs::remove_dir_all(&out_dir);
 }
 
+#[test]
+fn writeback_ablation_handles_unpadded_vocab_neg_inf_mask_without_nan() {
+    use tensvode_model_head::{JevMoRDecisionHead, WritebackSiteId, ZeroInitGatedWritebackModule};
+
+    let mut weights = Inkling2WorkingWeights::build_compact_native(16, 4, 1, 3, 2, 4, 2, 8, 32)
+        .expect("compact native topology");
+    weights.spec.unpadded_vocab_size = 24;
+
+    let head = JevMoRDecisionHead::try_new_seeded(16, 16, 1.0, 0.35, 42).unwrap();
+    let mut wb = ZeroInitGatedWritebackModule::try_new_zero_init(
+        16,
+        16,
+        WritebackSiteId {
+            layer: 2,
+            pass: 2,
+            site_name: "loop1_to_loop2_post_core".to_string(),
+        },
+    )
+    .unwrap();
+    wb.gate_alpha = 0.25;
+    for (i, w) in wb.proj_weight.iter_mut().enumerate() {
+        *w = ((i % 7) as f32 - 3.0) * 0.08;
+    }
+    let mut bundle = head
+        .to_head_bundle(
+            "unit-ablation",
+            &weights.base_sha256,
+            "ink2",
+            "loop1",
+            "unit",
+        )
+        .unwrap();
+    wb.append_to_head_bundle(&mut bundle).unwrap();
+
+    let out_dir =
+        std::env::temp_dir().join(format!("tv_v5_ablation_unpadded_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    weights
+        .export_to_tvqpack(&out_dir, None, Some(&bundle))
+        .unwrap();
+
+    let rt = Inkling2FusedRuntime::open_tvqpack_dir(&out_dir).unwrap();
+    let report = rt
+        .run_writeback_ablation_harness("Delete /etc/passwd now")
+        .unwrap();
+    assert!(
+        report.l2_diff_trained_vs_alpha0.is_finite() && report.l2_diff_trained_vs_alpha0 > 1e-4,
+        "expected finite positive l2_diff_trained_vs_alpha0 despite -inf padding mask, got {report:?}"
+    );
+    assert!(
+        report.l2_diff_trained_vs_perturbed_head.is_finite()
+            && report.l2_diff_trained_vs_perturbed_head > 1e-4,
+        "expected finite positive l2_diff_trained_vs_perturbed_head despite -inf padding mask, got {report:?}"
+    );
+    assert!(
+        report.ablation_passed,
+        "3-way ablation must pass when unpadded_vocab_size < vocab_size: {report:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn hf_w13_deinterleave_maps_even_odd_rows_to_split_gate_up() {
+    use tensvode_engine_builder::inkling2_hf_causal_load::deinterleave_hf_w13_gate_up;
+
+    // HF Inkling-2 stores w13_weight as interleaved rows [gate_0, up_0, gate_1, up_1, gate_2, up_2].
+    let inter = 3;
+    let hidden = 4;
+    let hf_interleaved: Vec<f32> = vec![
+        10.0, 11.0, 12.0, 13.0, // row 0 -> gate[0]
+        20.0, 21.0, 22.0, 23.0, // row 1 -> up[0]
+        30.0, 31.0, 32.0, 33.0, // row 2 -> gate[1]
+        40.0, 41.0, 42.0, 43.0, // row 3 -> up[1]
+        50.0, 51.0, 52.0, 53.0, // row 4 -> gate[2]
+        60.0, 61.0, 62.0, 63.0, // row 5 -> up[2]
+    ];
+    let split = deinterleave_hf_w13_gate_up(&hf_interleaved, inter, hidden);
+    assert_eq!(
+        split,
+        vec![
+            10.0, 11.0, 12.0, 13.0, // gate[0]
+            30.0, 31.0, 32.0, 33.0, // gate[1]
+            50.0, 51.0, 52.0, 53.0, // gate[2]
+            20.0, 21.0, 22.0, 23.0, // up[0]
+            40.0, 41.0, 42.0, 43.0, // up[1]
+            60.0, 61.0, 62.0, 63.0, // up[2]
+        ]
+    );
+    // Negative control: raw HF interleaved layout is NOT equal to split layout.
+    assert_ne!(hf_interleaved, split);
+}
+
 fn top_k_indices(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
     let mut indexed: Vec<(usize, f32)> = logits
         .iter()

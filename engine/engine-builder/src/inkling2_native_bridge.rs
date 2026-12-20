@@ -1766,7 +1766,7 @@ fn decode_hf_experts_layer(
     let w2_each = hidden_size * intermediate_size;
 
     // 1. Stacked expert tensor layout (BF16, ModelOpt/Inkling-2 NVFP4 with amax_denominator, or MXFP8 UE8M0).
-    if let (Some(w13), Some(w2)) = (
+    if let (Some(w13_raw), Some(w2)) = (
         decode_stacked_hf_experts_tensor(
             raw_shards,
             parsed_shards,
@@ -1782,6 +1782,16 @@ fn decode_hf_experts_layer(
             w2_each,
         )?,
     ) {
+        let w13 = w13_raw
+            .into_iter()
+            .map(|e| {
+                crate::inkling2_hf_causal_load::deinterleave_hf_w13_gate_up(
+                    &e,
+                    intermediate_size,
+                    hidden_size,
+                )
+            })
+            .collect();
         return Ok((w13, w2));
     }
 
@@ -1797,7 +1807,11 @@ fn decode_hf_experts_layer(
             &format!("{ep}.w13_weight"),
             w13_each,
         )? {
-            v
+            crate::inkling2_hf_causal_load::deinterleave_hf_w13_gate_up(
+                &v[..w13_each],
+                intermediate_size,
+                hidden_size,
+            )
         } else if let (Some(g), Some(u)) = (
             decode_hf_tensor_bf16_or_nvfp4(
                 raw_shards,
