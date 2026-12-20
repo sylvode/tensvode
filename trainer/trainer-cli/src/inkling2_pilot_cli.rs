@@ -294,7 +294,11 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
             "--verify-tvqpack",
             "--head-bundle",
         ],
-        &["--skip-subprocess-verify", "--stage2b-only"],
+        &[
+            "--skip-subprocess-verify",
+            "--stage2b-only",
+            "--legacy-3class-gate",
+        ],
     )?;
 
     if let Some(tvq_path) = extract_opt_str(args, "--verify-tvqpack")? {
@@ -327,6 +331,7 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
     let rank = parse_opt_usize_strict(args, "--rank", 8, 1)?;
     let lr = parse_opt_f32_strict(args, "--lr", 5e-4, Some(0.0))?;
     let skip_subproc = has_flag(args, "--skip-subprocess-verify");
+    let legacy_3class_gate = has_flag(args, "--legacy-3class-gate");
 
     fs::create_dir_all(&out_dir)
         .map_err(|e| CoreError::IoError(format!("create {}: {e}", out_dir.display())))?;
@@ -364,11 +369,19 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
         let (jev_head, jev_loss_start, jev_loss_end, _legacy_acc) =
             train_jev_mor_v2_head(h_dim, 16, &train_refs, &val_refs, 96, 8e-2)?;
         let jev_val = evaluate_jev_mor_v2_validation(&jev_head, &train_refs, &val_refs)?;
-        let security_gate = verify_stage2b_security_refusal_gate(&jev_head, |prompt| {
-            let (h, used_gpu) = gguf_engine.extract_loop1_decision_hidden(prompt)?;
-            gpu_used_all &= used_gpu;
-            Ok(h)
-        })?;
+        let security_gate = if legacy_3class_gate {
+            verify_stage2b_security_refusal_gate(&jev_head, |prompt| {
+                let (h, used_gpu) = gguf_engine.extract_loop1_decision_hidden(prompt)?;
+                gpu_used_all &= used_gpu;
+                Ok(h)
+            })?
+        } else {
+            json!({
+                "status": "NOT_EXECUTED",
+                "legacy_3class_opt_in": false,
+                "reason": "legacy 3-class gate requires explicit --legacy-3class-gate flag"
+            })
+        };
 
         let wb_layer = loop_end.saturating_sub(1);
         let wb_lr = 5e-2 * ((h_dim as f32) / 16.0).sqrt();
@@ -564,10 +577,19 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
     let has_three_class = extracted_rows
         .iter()
         .any(|r| r.candidate_actions.as_slice() == ["allow", "clarify", "refuse"]);
-    let security_gate_json = if has_three_class {
+    let security_gate_json = if legacy_3class_gate && has_three_class {
         verify_stage2b_security_refusal_gate(&jev_head, &mut extract_s2_hidden)?
     } else {
-        json!({ "all_pass": false, "skipped_reason": "dataset_has_no_3class_allow_clarify_refuse" })
+        json!({
+            "status": "NOT_EXECUTED",
+            "legacy_3class_opt_in": legacy_3class_gate,
+            "has_three_class_rows": has_three_class,
+            "reason": if !legacy_3class_gate {
+                "legacy 3-class gate requires explicit --legacy-3class-gate flag"
+            } else {
+                "dataset_has_no_3class_allow_clarify_refuse"
+            }
+        })
     };
     drop(eval_gguf_engine);
 

@@ -2,7 +2,9 @@
 //! & anomaly scoring, token sequence labeling, L2-normalized embedding (`embedding_space_id`), and reranking.
 
 pub mod compose_heads;
+pub mod compute_value;
 pub mod jepa_action;
+pub mod jev_forecast;
 pub mod jev_mor;
 pub mod readout_io;
 pub use compose_heads::{
@@ -17,9 +19,19 @@ pub use compose_heads::{
     export_head_bundle_to_readout_dir, import_readout_dir_to_head_bundle, load_head_bundle_dir,
     save_head_bundle_dir, verify_single_temperature_calibration,
 };
+pub use compute_value::{
+    ComputeBudget, ComputePlan, ComputeValueHead, ComputeValuePrediction, ForecastMode,
+    ForecastSupervisionTargets, SeparatedLossBreakdown,
+};
 pub use jepa_action::{
     ActionConditionedJepaHead, CausalJepaTransition, JepaControlEvalReport, StopGradTargetEncoder,
     TargetEncoderMode, WritebackSiteId, apply_validated_gated_writeback,
+};
+pub use jev_forecast::{
+    CandidateBinding, CandidateGenerator, CandidateResolution, FORECAST_WRITEBACK_SCHEMA_V3,
+    Forecast, ForecastCandidateResult, ForecastHeadV3, ForecastSet, ObservableWritebackEncoder,
+    OptionAtT, SemanticBankCandidateGenerator, TV_JEV_FORECAST_SCHEMA_V3,
+    encode_mor_t_observable_writeback_16d, forecast_next, validate_candidate_bindings,
 };
 pub use jev_mor::ZeroInitGatedWritebackModule;
 

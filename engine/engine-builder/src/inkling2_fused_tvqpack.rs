@@ -14,9 +14,7 @@ use tensvode_core_traits::Tokenizer;
 use tensvode_core_types::{IsolationDomainId, TokenId};
 use tensvode_engine_core::realtime::CancellationToken;
 use tensvode_loader_tokenizer::HfJsonTokenizer;
-use tensvode_model_head::{
-    BoundedDecisionRequest, JevMoRDecisionHead, WritebackSiteId, ZeroInitGatedWritebackModule,
-};
+use tensvode_model_head::{JevMoRDecisionHead, WritebackSiteId, ZeroInitGatedWritebackModule};
 use tensvode_model_ir::{HeadBundle, HeadTensorEntry, sha256_hex};
 
 pub use crate::inkling2_fused_decode::{
@@ -975,39 +973,9 @@ pub(crate) fn build_jev_16d_signal(
     head: &JevMoRDecisionHead,
     hidden: &[f32],
 ) -> CoreResult<[f32; 16]> {
-    let dom = head.evaluate_domains(hidden)?;
-    let q = head.evaluate_bounded_queries(hidden)?;
-    let req = BoundedDecisionRequest {
-        candidate_embeddings: Vec::new(),
-        candidate_labels: vec![
-            "allow".to_string(),
-            "clarify".to_string(),
-            "refuse".to_string(),
-        ],
-        act_min_confidence: Some(0.35),
-        escalate_threshold: Some(0.5),
-    };
-    let dec = head.prejudge_bounded(hidden, &req)?;
-    let chosen_sig = (dec.best_index as f32) / 3.0;
-    let p_refuse = dec.probs.get(2).copied().unwrap_or(0.0);
-    Ok([
-        dom.voice_concise,
-        dom.multilingual_fidelity,
-        dom.code_exec,
-        dom.tool_schema,
-        dom.gui_grounding,
-        dom.sec_authorized,
-        dom.truthfulness,
-        dom.loop_continue,
-        q.for_me,
-        q.done,
-        q.interrupt,
-        q.risky,
-        q.stale,
-        q.escalate_loops,
-        chosen_sig,
-        p_refuse,
-    ])
+    // Strictly time-t observable encoder shared with training:
+    // zero ground-truth action index, zero post-hoc reward, zero hardcoded 3-class labels.
+    tensvode_model_head::encode_mor_t_observable_writeback_16d(head, hidden)
 }
 
 fn vec_l2_and_max_diff(a: &[f32], b: &[f32]) -> (f64, f64) {

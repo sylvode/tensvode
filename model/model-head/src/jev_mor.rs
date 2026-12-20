@@ -594,6 +594,51 @@ impl JevMoRDecisionHead {
         })
     }
 
+    /// Evaluates strictly bound `(action_id, semantic_vector)` candidates without consulting
+    /// label-hash fallbacks. Rejects empty/duplicate IDs, dimension mismatches, and non-finite
+    /// vectors fail-closed; reordering candidates aligns scores strictly by `action_id`, and
+    /// renaming an `action_id` with identical semantic vector preserves its score bit-exact.
+    pub fn prejudge_bound_candidates(
+        &self,
+        hidden: &[f32],
+        candidates: &[crate::jev_forecast::CandidateBinding],
+        act_min_confidence: Option<f32>,
+        escalate_threshold: Option<f32>,
+    ) -> CoreResult<BoundCandidateDecision> {
+        crate::jev_forecast::validate_candidate_bindings(candidates, self.action_dim)?;
+        let embeddings: Vec<Vec<f32>> = candidates
+            .iter()
+            .map(|c| c.semantic_vector.clone())
+            .collect();
+        let req = BoundedDecisionRequest {
+            candidate_embeddings: embeddings.clone(),
+            candidate_labels: Vec::new(),
+            act_min_confidence,
+            escalate_threshold,
+        };
+        let (raw, _) = self.score_candidates_raw(hidden, &embeddings)?;
+        let dec = self.prejudge_bounded(hidden, &req)?;
+        let mut ranked: Vec<BoundCandidateScore> = candidates
+            .iter()
+            .zip(raw.as_slice().iter())
+            .zip(dec.probs.iter())
+            .map(|((c, &raw_score), &prob)| BoundCandidateScore {
+                action_id: c.action_id.clone(),
+                raw_score,
+                prob,
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.raw_score
+                .total_cmp(&a.raw_score)
+                .then_with(|| a.action_id.cmp(&b.action_id))
+        });
+        Ok(BoundCandidateDecision {
+            decision: dec,
+            ranked,
+        })
+    }
+
     /// Serializes this `JevMoRDecisionHead` into a multi-tensor [`HeadBundle`] with
     /// `schema = "tv-compose-jev-v2"`.
     pub fn to_head_bundle(
@@ -727,6 +772,21 @@ impl JevMoRDecisionHead {
         head.validate()?;
         Ok(head)
     }
+}
+
+/// Score entry aligned strictly by `action_id` for bound candidate evaluation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundCandidateScore {
+    pub action_id: String,
+    pub raw_score: f32,
+    pub prob: f32,
+}
+
+/// Output of [`JevMoRDecisionHead::prejudge_bound_candidates`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoundCandidateDecision {
+    pub decision: CalibratedDecisionOutput,
+    pub ranked: Vec<BoundCandidateScore>,
 }
 
 /// Deterministically embeds a candidate action label into a unit-norm `R^{action_dim}` vector.

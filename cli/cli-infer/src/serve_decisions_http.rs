@@ -742,57 +742,6 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
         prompt_text
     };
 
-    let candidate_labels: Vec<String> = match parse_strict_string_options(&root) {
-        Ok(Some(v)) => v,
-        Ok(None) => Vec::new(),
-        Err(e) => {
-            write_json_error(
-                stream,
-                400,
-                "Bad Request",
-                &e.to_string(),
-                "invalid_request_error",
-            );
-            return;
-        }
-    };
-
-    let candidate_embeddings: Vec<Vec<f32>> = root
-        .get("candidate_embeddings")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_array)
-                .map(|row| {
-                    row.iter()
-                        .filter_map(Value::as_f64)
-                        .map(|v| v as f32)
-                        .collect()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if candidate_labels.is_empty() && candidate_embeddings.is_empty() {
-        write_json_error(
-            stream,
-            400,
-            "Bad Request",
-            "/v1/decisions requires non-empty `candidates`, `options`, or `candidate_embeddings`",
-            "invalid_request_error",
-        );
-        return;
-    }
-
-    let act_min_confidence = root
-        .get("act_min_confidence")
-        .and_then(Value::as_f64)
-        .map(|v| v as f32);
-    let escalate_threshold = root
-        .get("escalate_threshold")
-        .and_then(Value::as_f64)
-        .map(|v| v as f32);
-
     let (mounted_head, mounted_sha) = match state.decisions.require_mounted_head() {
         Ok(pair) => pair,
         Err(e) => {
@@ -806,6 +755,32 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
             return;
         }
     };
+
+    let parsed_candidates = match super::serve_candidate_parse::parse_strict_decision_candidates(
+        &root,
+        Some(mounted_head.action_dim),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                &e.to_string(),
+                "invalid_request_error",
+            );
+            return;
+        }
+    };
+
+    let act_min_confidence = root
+        .get("act_min_confidence")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32);
+    let escalate_threshold = root
+        .get("escalate_threshold")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32);
 
     let snap = state.active_payload();
     let (hidden, gpu_resident_hidden) =
@@ -832,13 +807,6 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
                 return;
             }
         };
-    let labels_for_resp = candidate_labels.clone();
-    let req = BoundedDecisionRequest {
-        candidate_embeddings,
-        candidate_labels,
-        act_min_confidence,
-        escalate_threshold,
-    };
 
     let mut head_ref = mounted_head.clone();
     if let Some(temp) = root.get("temperature").and_then(Value::as_f64) {
@@ -855,10 +823,42 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
         head_ref.calibration_temp = temp as f32;
     }
 
-    match head_ref.prejudge_bounded(&hidden, &req) {
-        Ok(dec) => {
+    let eval_result: CoreResult<(
+        tensvode_model_head::CalibratedDecisionOutput,
+        Option<String>,
+        Option<Vec<Value>>,
+    )> = match parsed_candidates {
+        super::serve_candidate_parse::ParsedDecisionCandidates::Bound(bindings) => head_ref
+            .prejudge_bound_candidates(&hidden, &bindings, act_min_confidence, escalate_threshold)
+            .map(|res| {
+                let best_opt = bindings
+                    .get(res.decision.best_index)
+                    .map(|b| b.action_id.clone());
+                let ranked_json = res
+                    .ranked
+                    .into_iter()
+                    .map(|s| json!({ "id": s.action_id, "raw_score": s.raw_score, "prob": s.prob }))
+                    .collect();
+                (res.decision, best_opt, Some(ranked_json))
+            }),
+        super::serve_candidate_parse::ParsedDecisionCandidates::LabelsOnly(labels) => {
+            let labels_for_resp = labels.clone();
+            let req = BoundedDecisionRequest {
+                candidate_embeddings: Vec::new(),
+                candidate_labels: labels,
+                act_min_confidence,
+                escalate_threshold,
+            };
+            head_ref.prejudge_bounded(&hidden, &req).map(|dec| {
+                let best_opt = labels_for_resp.get(dec.best_index).cloned();
+                (dec, best_opt, None)
+            })
+        }
+    };
+
+    match eval_result {
+        Ok((dec, best_option, ranked_candidates)) => {
             let decision_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let best_option = labels_for_resp.get(dec.best_index).cloned();
             let mut resp_obj = json!({
                 "schema": TV_COMPOSE_JEV_SCHEMA_V2,
                 "model": state.model_id,
@@ -878,6 +878,9 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
             if let Some(map) = resp_obj.as_object_mut() {
                 if let Some(opt) = best_option {
                     map.insert("best_option".to_string(), Value::String(opt));
+                }
+                if let Some(ranked) = ranked_candidates {
+                    map.insert("ranked_candidates".to_string(), Value::Array(ranked));
                 }
                 if let Some(qk) = query_kind {
                     map.insert("query_kind".to_string(), Value::String(qk));

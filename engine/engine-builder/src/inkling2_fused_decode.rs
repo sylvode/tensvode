@@ -578,14 +578,23 @@ impl Inkling2CausalDecodeSession {
                     let eval_head = match mode {
                         Inkling2WritebackEvalMode::PerturbedJevHead { delta } => {
                             let mut h_clone = base_head.clone();
-                            for w in &mut h_clone.domain_weight {
-                                *w += delta;
+                            for (idx, w) in h_clone.domain_weight.iter_mut().enumerate() {
+                                *w += if idx % 2 == 0 { delta } else { -delta };
                             }
-                            for w in &mut h_clone.query_weight {
-                                *w += delta;
+                            for (idx, b) in h_clone.domain_bias.iter_mut().enumerate() {
+                                *b += if idx % 2 == 0 { delta } else { -delta };
                             }
-                            for w in &mut h_clone.expert_proj {
-                                *w += delta;
+                            for (idx, w) in h_clone.query_weight.iter_mut().enumerate() {
+                                *w += if idx % 2 == 0 { delta } else { -delta };
+                            }
+                            for (idx, b) in h_clone.query_bias.iter_mut().enumerate() {
+                                *b += if idx % 2 == 0 { delta } else { -delta };
+                            }
+                            for (idx, w) in h_clone.router_weight.iter_mut().enumerate() {
+                                *w += if idx % 2 == 0 { delta } else { -delta };
+                            }
+                            for (idx, w) in h_clone.expert_proj.iter_mut().enumerate() {
+                                *w += if idx % 2 == 0 { delta } else { -delta };
                             }
                             h_clone
                         }

@@ -681,35 +681,14 @@ pub fn train_stage2b_zero_init_writeback(
         }
     }
 
-    // Precompute 16D decision signals + directional target hidden vectors for each training row.
+    // Precompute strictly time-t observable 16D decision signals (shared with inference:
+    // zero ground-truth chosen_index and zero post-hoc outcome_reward in input features!)
+    // + directional target hidden vectors for each training row.
     let mut samples: Vec<([f32; 16], Vec<f32>, Vec<f32>)> = Vec::with_capacity(train_rows.len());
     for row in train_rows {
-        let dom = head.evaluate_domains(&row.hidden)?;
-        let q = head.evaluate_bounded_queries(&row.hidden)?;
+        let decision_16d =
+            tensvode_model_head::encode_mor_t_observable_writeback_16d(head, &row.hidden)?;
         let y_rew = row.outcome_reward.clamp(0.0, 1.0);
-        let chosen_sig = if row.candidate_count > 0 {
-            (row.chosen_index as f32) / (row.candidate_count.max(1) as f32)
-        } else {
-            0.0
-        };
-        let decision_16d = [
-            dom.voice_concise,
-            dom.multilingual_fidelity,
-            dom.code_exec,
-            dom.tool_schema,
-            dom.gui_grounding,
-            dom.sec_authorized,
-            dom.truthfulness,
-            dom.loop_continue,
-            q.for_me,
-            q.done,
-            q.interrupt,
-            q.risky,
-            q.stale,
-            q.escalate_loops,
-            chosen_sig,
-            y_rew,
-        ];
         let target_h = if let Some(nh) = row.next_hidden.as_ref().filter(|v| v.len() == h_dim) {
             nh.clone()
         } else if y_rew < 0.5 {
@@ -790,6 +769,107 @@ pub fn train_stage2b_zero_init_writeback(
         }
     }
     Ok((wb, loss_start, loss_end))
+}
+
+/// Single write-site training sample for [`train_forecast_writeback_at_site`].
+#[derive(Clone, Debug)]
+pub struct ForecastWritebackSample {
+    pub signal_16d: [f32; 16],
+    pub h_site_in: Vec<f32>,
+    pub h_site_target: Option<Vec<f32>>,
+}
+
+/// Optimizes a [`ZeroInitGatedWritebackModule`] strictly at its actual write site
+/// (`layer`, `pass`, e.g., `layer=17, pass=2`) using ONLY strictly time-`t`-observable
+/// 16D forecast features (`ForecastHeadV3::wb_encoder`) and explicit `(h_write_in, h_write_target)`
+/// pairs. Samples with missing `h_site_target` contribute exact zero loss (no centroid synthesis).
+pub fn train_forecast_writeback_at_site(
+    forecast_head: &tensvode_model_head::ForecastHeadV3,
+    samples: &[ForecastWritebackSample],
+    layer: usize,
+    pass: usize,
+    steps_n: usize,
+    lr: f32,
+) -> CoreResult<(ZeroInitGatedWritebackModule, f32, f32, usize)> {
+    forecast_head.validate()?;
+    let h_dim = forecast_head.hidden_dim;
+    let site = WritebackSiteId {
+        layer,
+        pass,
+        site_name: "loop.pass_end".to_string(),
+    };
+    let mut wb = ZeroInitGatedWritebackModule::try_new_zero_init(h_dim, 16, site)?;
+    let valid: Vec<([f32; 16], &[f32], &[f32])> = samples
+        .iter()
+        .filter_map(|s| {
+            let tgt = s.h_site_target.as_deref()?;
+            if s.h_site_in.len() == h_dim && tgt.len() == h_dim {
+                Some((s.signal_16d, s.h_site_in.as_slice(), tgt))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if valid.is_empty() {
+        return Ok((wb, 0.0, 0.0, 0));
+    }
+    if !lr.is_finite() || lr <= 0.0 {
+        return Err(CoreError::Config("writeback lr must be finite > 0"));
+    }
+    let eff_steps = steps_n.max(1);
+    let inv_n = 1.0_f64 / (valid.len() as f64);
+    let inv_h = 1.0_f64 / (h_dim as f64);
+    let mut loss_start = 0.0_f32;
+    let mut loss_end = 0.0_f32;
+
+    for step in 0..eff_steps {
+        let g = f64::from(wb.gate_alpha).tanh();
+        let dg_dalpha = 1.0_f64 - g * g;
+        let mut total_loss = 0.0_f64;
+        let mut grad_alpha = 0.0_f64;
+        let mut grad_proj = vec![0.0_f64; h_dim * 16];
+
+        for (sig, h_in, h_tgt) in &valid {
+            let delta = wb.compute_delta(sig)?;
+            let mut sample_loss = 0.0_f64;
+            for i in 0..h_dim {
+                let y_i = f64::from(h_in[i]) + g * f64::from(delta[i]);
+                let err = y_i - f64::from(h_tgt[i]);
+                sample_loss += err * err * inv_h;
+                let dy_i = 2.0 * err * inv_h * inv_n;
+                grad_alpha += dy_i * f64::from(delta[i]) * dg_dalpha;
+                let row = &mut grad_proj[i * 16..(i + 1) * 16];
+                for c in 0..16 {
+                    // Exact analytical gradient: dL/dW = tanh(alpha) * (dL/dH2') * u_t^T
+                    row[c] += dy_i * g * f64::from(sig[c]);
+                }
+            }
+            total_loss += sample_loss * inv_n;
+        }
+        if step == 0 {
+            loss_start = total_loss as f32;
+        }
+        wb.gate_alpha =
+            (f64::from(wb.gate_alpha) - f64::from(lr) * grad_alpha).clamp(-1.5, 1.5) as f32;
+        for (w, &gw) in wb.proj_weight.iter_mut().zip(grad_proj.iter()) {
+            *w = (f64::from(*w) - f64::from(lr) * gw) as f32;
+        }
+        // Recompute post-update loss so loss_end reflects actual updated weights.
+        let g_after = f64::from(wb.gate_alpha).tanh();
+        let mut after_loss = 0.0_f64;
+        for (sig, h_in, h_tgt) in &valid {
+            let delta = wb.compute_delta(sig)?;
+            let mut s_loss = 0.0_f64;
+            for i in 0..h_dim {
+                let err =
+                    (f64::from(h_in[i]) + g_after * f64::from(delta[i])) - f64::from(h_tgt[i]);
+                s_loss += err * err * inv_h;
+            }
+            after_loss += s_loss * inv_n;
+        }
+        loss_end = after_loss as f32;
+    }
+    Ok((wb, loss_start, loss_end, valid.len()))
 }
 
 /// Checks whether a candidate model path string refers to the built-in Tier0 micro fixture.
@@ -1349,5 +1429,102 @@ mod tests {
             "T07: Inkling-2 extract with --adapter must return Unsupported, got {err:?}"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gate_a_writeback_features_are_strictly_t_observable_and_site_targeted() {
+        use super::{
+            ExtractedFeatureRow, ForecastWritebackSample, train_forecast_writeback_at_site,
+        };
+        let head = JevMoRDecisionHead::try_new_zero_init(8, 4, 1.0, 0.5).unwrap();
+        let hidden = vec![0.4_f32, -0.2, 0.7, 0.1, -0.5, 0.3, 0.2, -0.1];
+        let row_a = ExtractedFeatureRow {
+            step_id: "s0".to_string(),
+            episode_id: "ep0".to_string(),
+            split: "train".to_string(),
+            chosen_index: 0,
+            candidate_count: 4,
+            candidate_actions: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            outcome_reward: 1.0,
+            hidden: hidden.clone(),
+            next_state_id: Some("s1".to_string()),
+            next_hidden: Some(vec![0.9_f32; 8]),
+        };
+        let row_b = ExtractedFeatureRow {
+            chosen_index: 3,
+            outcome_reward: 0.0,
+            next_state_id: Some("s99".to_string()),
+            next_hidden: Some(vec![-0.9_f32; 8]),
+            ..row_a.clone()
+        };
+        // Negative control: mutating chosen_index, outcome_reward, and future next_hidden
+        // leaves the shared online/training t-observable writeback features bit-for-bit identical.
+        let sig_a =
+            tensvode_model_head::encode_mor_t_observable_writeback_16d(&head, &row_a.hidden)
+                .unwrap();
+        let sig_b =
+            tensvode_model_head::encode_mor_t_observable_writeback_16d(&head, &row_b.hidden)
+                .unwrap();
+        assert_eq!(
+            sig_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            sig_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // Site-targeted pass=2 writeback skips missing targets with exact 0 loss & 0 delta.
+        let fh = tensvode_model_head::ForecastHeadV3::try_new(
+            8,
+            4,
+            3,
+            tensvode_model_head::TargetEncoderMode::Frozen,
+            11,
+        )
+        .unwrap();
+        let (wb_empty, ls0, le0, active0) = train_forecast_writeback_at_site(
+            &fh,
+            &[ForecastWritebackSample {
+                signal_16d: sig_a,
+                h_site_in: hidden.clone(),
+                h_site_target: None,
+            }],
+            17,
+            2,
+            4,
+            0.1,
+        )
+        .unwrap();
+        assert_eq!(active0, 0);
+        assert_eq!(ls0, 0.0);
+        assert_eq!(le0, 0.0);
+        assert_eq!(wb_empty.gate_alpha, 0.0);
+        assert_eq!(wb_empty.site_id.layer, 17);
+        assert_eq!(wb_empty.site_id.pass, 2);
+
+        let h2_target: Vec<f32> = hidden.iter().map(|v| v + 0.5).collect();
+        let (wb_live, ls1, le1, active1) = train_forecast_writeback_at_site(
+            &fh,
+            &[
+                ForecastWritebackSample {
+                    signal_16d: sig_a,
+                    h_site_in: hidden.clone(),
+                    h_site_target: Some(h2_target),
+                },
+                ForecastWritebackSample {
+                    signal_16d: sig_a,
+                    h_site_in: hidden,
+                    h_site_target: None,
+                },
+            ],
+            17,
+            2,
+            8,
+            0.2,
+        )
+        .unwrap();
+        assert_eq!(active1, 1);
+        assert!(
+            le1 < ls1,
+            "writeback loss must decrease on real pass=2 target"
+        );
+        assert!(wb_live.gate_alpha.abs() > 0.0);
     }
 }

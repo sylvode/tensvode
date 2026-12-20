@@ -721,6 +721,8 @@ mod identity;
 mod route_admission;
 #[path = "serve_anthropic_http.rs"]
 mod serve_anthropic_http;
+#[path = "serve_candidate_parse.rs"]
+mod serve_candidate_parse;
 #[path = "serve_decisions_http.rs"]
 mod serve_decisions_http;
 #[path = "serve_realtime_bridge.rs"]
