@@ -367,11 +367,11 @@ pub fn verify_fused_tvqpack_independent_reload(
             "TVQPACK missing Stage 2b writeback_enabled=true",
         ));
     }
-    if manifest["protected_layers_verified"].as_u64().unwrap_or(0) == 0
-        || manifest["moe_expert_layers_2bpw"].as_u64().unwrap_or(0) == 0
-    {
+    let moe_quant_layers = manifest["moe_expert_layers_2bpw"].as_u64().unwrap_or(0)
+        + manifest["moe_expert_layers_4bpw"].as_u64().unwrap_or(0);
+    if manifest["protected_layers_verified"].as_u64().unwrap_or(0) == 0 || moe_quant_layers == 0 {
         return Err(CoreError::ArtifactVerify(
-            "TVQPACK missing protected layer or 2-bit MoE expert verification",
+            "TVQPACK missing protected layer or quantized MoE expert verification",
         ));
     }
 
