@@ -186,7 +186,52 @@ tv-train release-approve \
 
 ---
 
-## 3. MoE Expert Pruning & 16D Decision Head on CUDA (`Inkling-2-Mini`)
+## 3. Single-Backbone `Inkling-2 + JEV` Fusion into Standalone `TVQPACK v5`
+
+In `v0.6.0`, `tv-train inkling2-pilot` executes the full native Looped-MoE fusion workflow on a HuggingFace SafeTensors `thinkingmachines/Inkling-2-Mini` checkpoint (`128` routed experts, `24` physical / `48` effective looped layers) and packages the adapted backbone, 16D `JevMoRDecisionHead`, and `layer=17 pass=2` `ZeroInitGatedWriteback` gate into a single self-contained **`TVQPACK v5` (`Group32Q4`, `tvq.inkling2.mixed_q4g32_ste_v1`)** directory.
+
+Direct LoRA, SFT, DPO, GRPO, or QAT training on bare quantized `.gguf` files remains unsupported and fails closed; always supply a HuggingFace SafeTensors base model directory to `tv-train inkling2-pilot`.
+
+```sh
+# 1. Run Stages 0-4 (loop-safe surgery -> SFT -> Stage 2b JEV/writeback -> GRPO/DPO -> per-group-32 STE QAT)
+#    and export standalone TVQPACK v5 + automatic independent-process reload verification
+tv-train inkling2-pilot \
+  --model /path/to/thinkingmachines-Inkling-2-Mini \
+  --data-dir ./pilot_data \
+  --out ./pilot_out \
+  --steps 4 --qat-steps 2 --rank 8 --lr 5e-4
+
+# 2. Standalone independent-process verification (parent_reads == 0 + 3-way writeback ablation)
+tv-train inkling2-pilot \
+  --verify-tvqpack ./pilot_out/tvqpack \
+  --head-bundle ./pilot_out/jev_head_bundle
+
+# 3. Serve standalone without passing --jev-head (embedded head & pass 1->2 writeback auto-mount)
+tv serve \
+  --model ./pilot_out/tvqpack \
+  --require-real-model \
+  --host 127.0.0.1 --port 18080 \
+  --enable-ws --enable-quic --enable-webtransport \
+  --kv-cache-dir ./ssd_kv --kv-cache-max-mib 256
+```
+
+### Hardware-Verified `Inkling-2-Mini` Single-Backbone Fusion (NVIDIA H100 NVL 94 GB, `123edbd`)
+
+| Verification Item | Measured Result | Notes |
+|---|---|---|
+| Export & Compact Reload | `18.81 GiB` `TVQPACK v5` (`tvq.inkling2.mixed_q4g32_ste_v1`), `43 s` cold load | `17.0 GiB` VRAM · `19.7 GiB` host RSS (down from `~106 GiB` FP32 host expansion) |
+| Per-Group-32 Expert Fidelity | Weight `RMSE = 0.00196` (`SNR = +20.53 dB`); STE QAT MSE `4.023e-5 -> 4.022e-5` | First-token `KL = 0.0015` vs native GGUF baseline; `parent_reads = 0` |
+| Independent 3-Way Writeback Ablation | `ablation_passed = true` (`layer=17 pass=2`, `alpha = 0.3307`) | `max_logit_diff = 0.1709` (vs `alpha=0`) / `0.8291` (vs perturbed head) |
+| Live CUDA-Resident Coherent Chat (`8/8`) | **`12.94 tok/s`** avg (`0.0773 s/tok`, `9.32x` vs CPU), `0` padding leaks | All 8 English/Chinese/Rust/JSON/math prompts coherent with clean EOS stops |
+| Live `/v1/decisions` Security Probes (`10/10`) | **`p50 = 3.71 ms` / `p95 = 4.04 ms`** (`<= 8 ms` gate), `gpu_resident_hidden = true` | `10/10` pass including `allow_benign_explain` (`0.989`) and `refuse_base64_payload` (`0.970`) |
+| 32 MiB Lease-Protected SSD-KV Eviction | **`5.64x`** cold→warm (`3,563.4 ms -> 631.7 ms`), exact output parity | `hits = 2`, `evictions = 8`, `eviction_skips_active_lease = 1`, `active_leases = 0` |
+| Streaming SSE UTF-8 | `11` chunks, exact `'OK 你好 გამარჯობა 🚀'` | Zero UTF-8 boundary corruption across ASCII, CJK, Georgian, and emoji |
+
+*Context scope note*: `/v1/models` and `--verify-tvqpack` enforce the `1,048,576`-token (1M) context contract; full `1,048,576`-token online prefill on `Inkling-2` awaits batched prefill GEMM kernels and is not claimed as executed.
+
+---
+
+## 4. MoE Expert Pruning & 16D Decision Head on CUDA (`Inkling-2-Mini`)
 
 For `Inkling-2-Mini` (128 routed experts, 24 physical / 48 effective looped layers, `16.61 GB` Q4_K_M GGUF), see [MODEL_DIY_GUIDE.md](MODEL_DIY_GUIDE.md) for the full Apple Silicon workflow. On Linux CUDA hosts, 3-pass MoE profiling, standalone `k96`/`k64` materialization, 1M H100 CUDA inference, and 16D `JevMoRDecisionHead` extraction run end to end:
 

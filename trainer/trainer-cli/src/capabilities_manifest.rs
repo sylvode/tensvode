@@ -57,6 +57,21 @@ pub const CANONICAL_CAPABILITIES: &[CapabilityRow] = &[
         notes: "Verified end-to-end across standalone TVQPACK v1.0 (11.35 ms TCP barge-in, 11.68 ms WS truncate, 0.080 ms QUIC Datagram RTT) and live 48-shard DeepSeek-V4.1-Flash-1214 (0.086 ms QUIC Datagram RTT) plus Gemma 4, Qwen3.5, and Inkling-2-Mini persistent 1M slots.",
     },
     CapabilityRow {
+        model: "Inkling-2-Mini Single-Backbone Fused TVQPACK v5 (128E Group32Q4 + Embedded JEV & Writeback)",
+        device: "NVIDIA H100 NVL 94 GB (SM90, cuda-resident) / Apple Silicon CPU",
+        operation: "single_backbone_fused_tvqpack_v5_train_verify_and_serve",
+        format: "TVQPACK v5 (tv-tvqpack-inkling2/v1, tvq.inkling2.mixed_q4g32_ste_v1, optional Group32Q2)",
+        actual_backend: "tvqpack-inkling2-fused (cuda-resident)",
+        artifact_kind: "standalone_tvqpack_v5",
+        loadable_by: &[
+            "tv-train inkling2-pilot",
+            "tv-train inkling2-pilot --verify-tvqpack",
+            "tv serve --model <dir> --require-real-model",
+        ],
+        verified_level: "hardware_measured",
+        notes: "Hardware-verified on NVIDIA H100 NVL 94 GB (commit 123edbd): 17.0 GiB VRAM / 19.7 GiB host RSS, 8/8 coherent chat at 12.94 tok/s avg (0 padding leaks), 10/10 security probes at p50=3.71 ms / p95=4.04 ms with gpu_resident_hidden=true, 32 MiB lease-protected SSD-KV 5.64x cold->warm (3563.4->631.7 ms, exact parity, eviction_skips_active_lease=1), independent-process reload parent_reads=0 with 3-way writeback ablation, and 24-way SSE stress (p95=6.28 ms). The 1,048,576-token (1M) context contract is enforced; full 1M online prefill awaits batched prefill GEMM.",
+    },
+    CapabilityRow {
         model: "Dense HF SafeTensors & Direct GGUF (SmolLM2/Qwen2.5/Qwen3/Inkling2/Qwen4)",
         device: "NVIDIA CUDA (SM70 V100 .. SM120 Blackwell, TP=1/2/4/8)",
         operation: "inference_prefill_decode_serve",

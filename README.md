@@ -72,28 +72,53 @@ Tensvode keeps strict boundaries between hardware-verified features and work tha
 
 ## Install
 
-### One-Line Installer
+### Prebuilt Release Archives (Recommended)
+
+Official prebuilt archives containing both `tv` and `tv-train` are published on [GitHub Releases](https://github.com/sylvode/tensvode/releases) for three targets:
+
+- `aarch64-apple-darwin` (Apple Silicon macOS, CPU + Metal)
+- `x86_64-unknown-linux-gnu` (Linux x86\_64, CPU + Zero-SDK CUDA)
+- `aarch64-unknown-linux-gnu` (Linux ARM64, CPU + Zero-SDK CUDA)
+
+Download the archive for your platform along with `SHA256SUMS.txt` and verify the checksum before extracting:
 
 ```sh
-curl -fsSL https://sylvode.org/install.sh | sh
+VERSION=v0.6.0
+TARGET=aarch64-apple-darwin   # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
+BASE="https://github.com/sylvode/tensvode/releases/download/${VERSION}"
+
+curl -fsSLO "${BASE}/tensvode-${VERSION}-${TARGET}.tar.gz"
+curl -fsSLO "${BASE}/SHA256SUMS.txt"
+
+# Verify SHA-256 (macOS: shasum -a 256 --check --ignore-missing; Linux: sha256sum -c --ignore-missing)
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+
+tar -xzf "tensvode-${VERSION}-${TARGET}.tar.gz"
+install -m 755 "tensvode-${VERSION}-${TARGET}/tv" ~/.local/bin/tv
+install -m 755 "tensvode-${VERSION}-${TARGET}/tv-train" ~/.local/bin/tv-train
 ```
 
-Or directly from GitHub:
+### Scripted Installer (Download, Inspect, Then Run)
+
+You can also use `scripts/install.sh`, which verifies `SHA256SUMS.txt` and fails closed without falling back to a source build when `TV_VERSION` is pinned:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sylvode/tensvode/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/sylvode/tensvode/v0.6.0/scripts/install.sh -o install.sh
+# Inspect install.sh, then run with pinned version:
+TV_VERSION=v0.6.0 sh install.sh
 ```
 
 Verify installation and detected GPUs / CPU SIMD capabilities:
 
 ```sh
 tv --version
+tv-train --version
 tv inspect
 ```
 
-### Build from Source
+### Build from Source (Other Targets & Custom Features)
 
-Requires Rust `1.100.1` (pinned in `rust-toolchain.toml`).
+Source builds are required for other targets (such as `x86_64-apple-darwin`) or custom feature combinations (such as enabling `--features "quic"`). Requires Rust `1.100.1` (pinned in `rust-toolchain.toml` and `Cargo.toml`); no vendor GPU SDK is required at build time.
 
 ```sh
 git clone https://github.com/sylvode/tensvode.git
@@ -137,8 +162,25 @@ tv infer --model inkling2-mini \
 ```sh
 # Start OpenAI + Anthropic + WebSocket (/v1/realtime) + Binary TCP (tv-tcp/v1) + UDP QUIC server
 tv serve --model /path/to/model \
+  --require-real-model \
   --host 127.0.0.1 --port 18080 \
-  --enable-ws --enable-quic --quic-port 18081
+  --enable-ws --enable-quic --quic-port 18081 \
+  --enable-webtransport
+
+# Serve a standalone fused Inkling-2 + JEV TVQPACK v5 package (embedded head & writeback, no --jev-head needed)
+tv serve --model /path/to/inkling2-tvqpack \
+  --require-real-model \
+  --host 127.0.0.1 --port 18080 \
+  --kv-cache-dir ./ssd_kv --kv-cache-max-mib 256
+```
+
+### 3b. Verification & Benchmarking (`tv bench`)
+
+```sh
+# Compile and verify mathematical specification plans
+tv bench math plan --registry spec/math --out ./math_plan.json
+tv bench smoke
+tv bench p1p6 --suite default --model /path/to/model
 ```
 
 Query OpenAI `/v1/chat/completions` with strict Structured Outputs:
@@ -229,6 +271,7 @@ All numbers below were measured on real hardware. Complete tables and hardware t
 | **`Qwen4-35B-A3B`** (35B Hybrid MoE) | Apple M5 Max (`128 GB`, Metal 4) | **`212.50 tok/s`** (code) · **`154.19 tok/s`** (prose) | `99.8%` L1 prefix hit at 32K · `7.60 / 10.02 GB/s` NVMe SSD KV |
 | **`Swift-Qwen4-35B-A3B`** (35B MoE) | RTX PRO 6000 / 6000 Ada / H100 | **`135.31` / `131.90` / `112.85 tok/s`** | `19.74 GiB` VRAM · `111–136 ms` TTFT |
 | **`Inkling-2-Mini`** (26B Looped MoE) | Apple M5 Max (Metal 4 NAX) | **`1,600.6 tok/s`** prefill · **`120.40 tok/s`** decode | `139,886`-tok (`140K`) exact needle retrieval at `615.6 tok/s`; lossless K96/K64 MoE pruning & reverse reconstruction |
+| **`Inkling-2-Mini` Fused `TVQPACK v5`** (`Group32Q4`, 128E + Embedded JEV & Writeback) | **NVIDIA H100 NVL 94 GB** (`cuda-resident`, `123edbd`) | **`12.94 tok/s`** avg chat · **`4.04 ms`** Loop-1 p95 | `17.0 GiB` VRAM · `19.7 GiB` RSS · `8/8` coherent chat · `10/10` security probes · `5.64×` 32 MiB SSD-KV cold→warm (`3563 → 632 ms`) · `parent_reads = 0` |
 | **1M Dynamic KV + YaRN NIAH (`8,924` tok)** | NVIDIA RTX 4090 (`sm_89`) | **`3,850 tok/s`** prefill · **`254.01 tok/s`** decode | Boots at `1,250.8 MiB`, grows to `16,384` on demand, exact needle hit |
 | **Live OpenAI Structured Outputs** | M5 Max / V100 / RTX 4090 | **`161.5` / `152.2` / `169.3 tok/s`** | 100% schema-valid JSON on `$defs`/`$ref`/`anyOf`/`allOf`/`const`/bounds |
 

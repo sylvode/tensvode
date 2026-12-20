@@ -23,6 +23,15 @@ A `TVQPACK` package directory contains:
 
 Any corrupted leaf, non-zero alignment tail padding, cross-layer page swap, or invalid signature fails closed with exit code `62` (`E_QUANT_MERKLE_VERIFY`) before unverified bytes enter compute kernels.
 
+## `TVQPACK` v5 Per-Group-32 Streaming Format (`Inkling-2 + JEV` Fusion)
+
+For standalone single-backbone `Inkling-2 + JevMoRDecisionHead + ZeroInitGatedWriteback` packages (`schema = "tv-tvqpack-inkling2/v1"`), Tensvode uses **TVQPACK v5** compact packed expert slabs:
+
+- **Default Codec (`tvq.inkling2.mixed_q4g32_ste_v1`, `Group32Q4`)**: Symmetric 4-bit per-group-32 quantization (`32` weights per IEEE-754 RNE FP16 scale, `4.5 bpw`) over all 128 routed experts across 24 physical layers while keeping attention projections, routers, cross-pass loop controllers, embeddings, and the embedded `JEV` decision head + writeback gate at full protected precision. On real `Inkling-2-Mini` expert weights (`RMS = 0.02083`), `Group32Q4` achieves `RMSE = 0.00196` (`SNR = +20.53 dB`, first-token `KL = 0.0015` vs the native GGUF baseline).
+- **Optional Ultra-Compact Codec (`tvq.inkling2.mixed_q2g32_ste_v1`, `Group32Q2`)**: Enabled explicitly via `TV_INKLING2_EXPORT_BITS=2` (`2.5 bpw`, per-group-32 symmetric 2-bit with FP16 group scales).
+- **Per-Group-32 STE QAT**: Stage 4 expert QAT applies straight-through estimation directly through the matching per-group-32 quantizer before streaming export.
+- **Zero-Expansion Compact Serving**: Streaming Merkle verification and v5 slab loading keep MoE experts packed in memory and upload them directly to the CUDA `tv_ink2_moe_g32_*` kernels without FP32 host expansion, reducing 128-expert `Inkling-2-Mini` serving host RSS from `~106 GiB` to **`19.7 GiB`** (`17.0 GiB` VRAM on H100 NVL, `43 s` cold load). Backward-compatible loaders continue to read v1–v4 packages.
+
 ## DeepSeek-V4.1-Flash-1214 End-to-End Workflow
 
 The `DeepSeek-V4.1-Flash-1214` pipeline streams official multi-shard SafeTensors headers in `u64` without whole-file allocation (handling `F8_E8M0` scales and 101.54 GB Engram shards in bounded memory), separates the four heterogeneous attention classes (`L0/L1` SWA-128 without YaRN, `L2/8/14` ratio-2 compressor with `wgate`, `L20` ratio-1 compressor without `wgate` and candidate block generator, `L24/28/32/36` secondary indexers sharing `L20` keys), preserves conjugate inverse RoPE and 4-stream staggered Sinkhorn hyper-connections, extracts resident Engram dense projections (`q_weight`, `k_weight`, `wkv`) away from paged SSD table rows, binds the asymmetric 3-layer DSpark MTP draft head, and enforces span-isolated prompt tokenization.

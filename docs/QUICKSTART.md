@@ -6,28 +6,54 @@ This guide walks through installing Tensvode (`tv` and `tv-train`), checking det
 
 ## 1. Install Tensvode
 
-### Option A: One-Line Installer (Recommended)
+### Option A: Prebuilt Release Archive + SHA-256 Verification (Recommended)
+
+Prebuilt release tarballs containing both `tv` and `tv-train` are published for:
+
+- `aarch64-apple-darwin` (Apple Silicon macOS)
+- `x86_64-unknown-linux-gnu` (Linux x86\_64)
+- `aarch64-unknown-linux-gnu` (Linux ARM64)
+
+Download the archive and `SHA256SUMS.txt`, verify the digest, then extract and install:
 
 ```sh
-curl -fsSL https://sylvode.org/install.sh | sh
+VERSION=v0.6.0
+TARGET=aarch64-apple-darwin   # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
+BASE="https://github.com/sylvode/tensvode/releases/download/${VERSION}"
+
+curl -fsSLO "${BASE}/tensvode-${VERSION}-${TARGET}.tar.gz"
+curl -fsSLO "${BASE}/SHA256SUMS.txt"
+shasum -a 256 -c --ignore-missing SHA256SUMS.txt   # Linux: sha256sum -c --ignore-missing SHA256SUMS.txt
+
+tar -xzf "tensvode-${VERSION}-${TARGET}.tar.gz"
+install -m 755 "tensvode-${VERSION}-${TARGET}/tv" ~/.local/bin/tv
+install -m 755 "tensvode-${VERSION}-${TARGET}/tv-train" ~/.local/bin/tv-train
 ```
 
-Install a specific version or custom directory:
+### Option B: Scripted Installer (`scripts/install.sh`)
+
+Download and inspect `install.sh` before running it, and pass environment variables directly to `sh` (not to `curl` in a pipeline):
 
 ```sh
-TV_INSTALL_DIR=/usr/local/bin TV_VERSION=v0.2.0 \
-  curl -fsSL https://sylvode.org/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/sylvode/tensvode/v0.6.0/scripts/install.sh -o install.sh
+TV_VERSION=v0.6.0 sh install.sh
 ```
 
-Force compiling from source via the installer:
+Install into a custom directory:
 
 ```sh
-TV_FROM_SOURCE=1 curl -fsSL https://sylvode.org/install.sh | sh
+TV_INSTALL_DIR=/usr/local/bin TV_VERSION=v0.6.0 sh install.sh
 ```
 
-### Option B: Build from Source with Cargo
+Force compiling from source via the installer (required for targets without prebuilt archives, such as `x86_64-apple-darwin`):
 
-Requires Rust `1.85.0` or newer (`1.100.1` pinned in `rust-toolchain.toml`). No vendor GPU SDK is required at build time.
+```sh
+TV_FROM_SOURCE=1 TV_VERSION=v0.6.0 sh install.sh
+```
+
+### Option C: Build from Source with Cargo
+
+Requires Rust `1.100.1` (pinned in `rust-toolchain.toml` and `Cargo.toml`). No vendor GPU SDK is required at build time.
 
 ```sh
 git clone https://github.com/sylvode/tensvode.git
@@ -98,7 +124,26 @@ All resident GPU backends default to a **1M-token (`1,048,576`) logical context*
 ```sh
 TV_QWEN4_SSD_CACHE_DIR="$HOME/.cache/tensvode/kv" \
 TV_QWEN4_THINK_BUDGET=768 \
-tv serve --model /path/to/model --host 127.0.0.1 --port 18080
+tv serve --model /path/to/model --require-real-model --host 127.0.0.1 --port 18080
+```
+
+Serve a standalone fused `Inkling-2 + JEV` `TVQPACK v5` (`Group32Q4`) directory with lease-protected SSD KV paging (no external `--jev-head` flag required; embedded head and pass 1→2 writeback mount automatically):
+
+```sh
+tv serve \
+  --model /path/to/tvqpack \
+  --require-real-model \
+  --host 127.0.0.1 --port 18080 \
+  --enable-ws --enable-quic --enable-webtransport \
+  --kv-cache-dir ./ssd_kv --kv-cache-max-mib 256
+```
+
+Run built-in verification and benchmark commands:
+
+```sh
+tv bench smoke
+tv bench p1p6 --suite default --model /path/to/model
+tv bench math plan --registry spec/math --out ./math_plan.json
 ```
 
 ### Multi-GPU Tensor Parallelism (NVIDIA CUDA)

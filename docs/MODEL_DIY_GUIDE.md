@@ -321,6 +321,33 @@ tv-train ingest \
 
 ---
 
+## Step 6: Single-Backbone `Inkling-2 + JEV` Fusion into Standalone `TVQPACK v5`
+
+Starting in `v0.6.0`, when starting from a HuggingFace SafeTensors `Inkling-2-Mini` base checkpoint (note: direct LoRA/SFT/QAT on bare `.gguf` files is rejected fail-closed), you can fuse Stage 0–4 post-training, the 16D `JevMoRDecisionHead`, and the `layer=17 pass=2` `ZeroInitGatedWriteback` gate into one self-contained `TVQPACK v5` (`Group32Q4`) directory that boots directly in `tv serve` without any external `--jev-head` bundle:
+
+```sh
+# Train SFT -> Stage 2b JEV/writeback -> GRPO/DPO -> per-group-32 STE QAT and export TVQPACK v5
+tv-train inkling2-pilot \
+  --model "$MODELS_ROOT/Inkling-2-Mini-Base" \
+  --data-dir ./pilot_data \
+  --out "$DIY_OUT/fused_pilot" \
+  --steps 4 --qat-steps 2 --rank 8 --lr 5e-4
+
+# Verify zero parent reads (parent_reads == 0) and 3-way writeback ablation in a fresh process
+tv-train inkling2-pilot \
+  --verify-tvqpack "$DIY_OUT/fused_pilot/tvqpack" \
+  --head-bundle "$DIY_OUT/fused_pilot/jev_head_bundle"
+
+# Serve standalone (embedded JEV head and writeback auto-mount; no --jev-head required)
+tv serve \
+  --model "$DIY_OUT/fused_pilot/tvqpack" \
+  --require-real-model \
+  --host 127.0.0.1 --port 18080 \
+  --kv-cache-dir "$DIY_OUT/ssd_kv" --kv-cache-max-mib 256
+```
+
+---
+
 ## Automated End-to-End Runner and Artifact Retention
 
 To reproduce the complete workflow on your own local models:

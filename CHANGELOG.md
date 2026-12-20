@@ -2,6 +2,33 @@
 
 All notable changes to Tensvode are documented in this file.
 
+## [0.6.0] - 2026-12-20
+
+### Added
+
+- **Single-Backbone `Inkling-2 + JEV` Fusion & `TVQPACK v5` (`Group32Q4`)**:
+  - Upgraded `TVQPACK` MoE expert quantization to compact per-group-32 symmetric slabs (`tvq.inkling2.mixed_q4g32_ste_v1`, `4.5 bpw`, IEEE-754 RNE FP16 group scales; optional `Group32Q2` via `TV_INKLING2_EXPORT_BITS=2`) with per-group-32 STE QAT and streaming Merkle verification/decoding (`parent_reads == 0`, cutting 128-expert host serving RSS from `~106 GiB` to `19.7 GiB`).
+  - Added full causal autoregressive `Inkling-2` decode with CUDA-resident `tv_ink2_moe_g32_*` kernels, automatic mounting of embedded 16D `JevMoRDecisionHead` and `layer=17 pass=2` `ZeroInitGatedWriteback` in `tv serve` (no external `--jev-head` flag needed), unpadded vocabulary logit masking (`>= 200058`), and 3-way writeback ablation verification in `tv-train inkling2-pilot --verify-tvqpack`.
+  - Hardware-verified end to end on NVIDIA H100 NVL 94 GB (`17.0 GiB` VRAM, `19.7 GiB` RSS, `8/8` coherent English/Chinese/Rust/JSON/math chat at `12.94 tok/s` avg with `0` padding leaks, `10/10` security/injection probes at `p50 = 3.71 ms` / `p95 = 4.04 ms`, `5.64×` 32 MiB lease-protected SSD-KV speedup with exact parity, and `11`-chunk multibyte SSE UTF-8 streaming).
+- **Lease-Aware SSD-KV Paging & Multi-Stream Serving Hardening**:
+  - Wired `--kv-cache-dir` and `--kv-cache-max-mib` SSD-KV prefix persistence and active-lease-protected eviction (`eviction_skips_active_lease`) into standalone `Inkling-2` `TVQPACK` serving.
+  - Enforced fail-closed context overflow (`HTTP 400 context_length_exceeded`), realtime session capacity limits (`75 SessionCapacityExceeded`) with leak-free lease reclamation (`active_realtime_sessions == 0`), and fast HTTP request body rejection (`4 MiB` default, `TV_SERVE_MAX_HTTP_BODY_BYTES`, immediate `HTTP 413 Payload Too Large` with bounded lingering close).
+- **Mathematical Verification & Benchmarking Tooling (`tv bench math`, `tv bench tune`)**:
+  - Added `tv bench math <plan|verify|report>`, declarative mathematical invariant specifications (`spec/math/`), independent Python/Rust oracle and negative-control test suites, and local Lean formal proof catalog entries.
+  - Added `tv bench tune` automated single-stream inference tuning and external-manifest verification scaffolding (strictly opt-in, `auto_activate = false` by default).
+
+### Changed
+
+- Hardened `scripts/install.sh` to be strictly fail-closed: pinned `TV_VERSION` never silently falls back to building from the default branch; source fallback requires explicit `TV_ALLOW_SOURCE_FALLBACK=1` (or `TV_FROM_SOURCE=1`); checksum verification, extraction, and dual-binary (`tv` + `tv-train`) atomic swap preserve existing binaries on any error. Added isolated fault-injection test suite (`scripts/test_install_sh.py`).
+- Aligned `README.md`, `docs/QUICKSTART.md`, `docs/CLI_AND_SERVER.md`, `docs/QUANTIZATION.md`, `docs/POST_TRAINING_AND_DIY_PIPELINE.md`, `docs/MODEL_DIY_GUIDE.md`, `docs/BENCHMARKS.md`, `docs/CAPABILITIES.json`, `CONTRIBUTING.md`, and `SECURITY.md` with Rust `1.100.1`, release tarball + `SHA256SUMS.txt` installation, `0.6.x` security support (`soc@sylvode.org`), and Apache-2.0 code-vs-weights licensing clarity.
+
+### Fixed
+
+- De-interleaved HuggingFace `Inkling-2` `mlp.experts.w13_weight` rows from even/odd `[gate_0, up_0, ...]` into canonical split `[gate; up]` layout matching GGUF and CUDA MoE kernels.
+- Routed standalone fused `Inkling-2` `TVQPACK` chat requests through the native Inkling-2 chat prompt template in `tv serve` instead of falling through to Qwen ChatML double-wrapping.
+- Fixed `(-inf) - (-inf) = NaN` in 3-way writeback ablation over unpadded-vocab-masked logits while keeping real NaNs fail-closed.
+- Removed silent fallbacks to built-in default decision heads and synthetic embeddings in production HTTP endpoints (fail-closed `501` unless explicitly enabled).
+
 ## [0.5.0] - 2026-12-18
 
 ### Added

@@ -4,7 +4,7 @@ Thank you for your interest in contributing to Tensvode (`https://github.com/syl
 
 ## Development Prerequisites
 
-- Rust toolchain `1.100.1` (MSRV `1.85.0`, Edition `2024`)
+- Rust toolchain `1.100.1` (pinned in `rust-toolchain.toml`, Edition `2024`)
 - Python 3 (for repository policy and architecture verification scripts)
 - Optional hardware backends are dynamically loaded at runtime; no CUDA, ROCm, CANN, Level Zero, or Android SDK is required to compile and test the workspace.
 

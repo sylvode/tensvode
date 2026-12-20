@@ -16,9 +16,21 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::IsolationDomainId;
 use tensvode_engine_sdk::Qwen4GenerateOptions;
 
-const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONFIGURABLE_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_HEADERS: usize = 128;
 const MAX_JSON_DEPTH: usize = 128;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+fn max_http_body_bytes() -> usize {
+    std::env::var("TV_SERVE_MAX_HTTP_BODY_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_MAX_HTTP_BODY_BYTES, |v| {
+            v.clamp(1024, MAX_CONFIGURABLE_HTTP_BODY_BYTES)
+        })
+}
 
 // --- Minimal Pure-Rust Recursive-Descent JSON Parser & Serializer ---
 
@@ -802,6 +814,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
 
     let mut headers: HashMap<String, String> = HashMap::new();
     let mut duplicate_host = false;
+    let mut header_bytes = request_line.len();
     loop {
         let mut line = String::new();
         let n = reader
@@ -809,6 +822,10 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
             .map_err(|_| (400, "failed to read header"))?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        header_bytes = header_bytes.saturating_add(n);
+        if header_bytes > MAX_HTTP_HEADER_BYTES || headers.len() >= MAX_HTTP_HEADERS {
+            return Err((431, "request header fields too large"));
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
@@ -819,16 +836,17 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
         }
     }
 
+    let max_body = max_http_body_bytes();
     let is_chunked = headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let body = if is_chunked {
-        read_chunked_body(&mut reader)?
+        read_chunked_body(&mut reader, max_body)?
     } else if let Some(len_str) = headers.get("content-length") {
         let len = len_str
             .parse::<usize>()
             .map_err(|_| (400, "invalid Content-Length"))?;
-        if len > MAX_HTTP_BODY_BYTES {
+        if len > max_body {
             return Err((413, "request body too large"));
         }
         let mut buf = vec![0_u8; len];
@@ -856,7 +874,10 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
     })
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static str)> {
+fn read_chunked_body<R: BufRead>(
+    reader: &mut R,
+    max_body: usize,
+) -> Result<Vec<u8>, (u16, &'static str)> {
     let mut body = Vec::new();
     loop {
         let mut size_line = String::new();
@@ -877,7 +898,7 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'stat
             let _ = reader.read_line(&mut trailer);
             break;
         }
-        if body.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+        if body.len().saturating_add(chunk_len) > max_body {
             return Err((413, "chunked request body too large"));
         }
         let start = body.len();
@@ -944,12 +965,27 @@ fn handle_connection(
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
         Err((code, msg)) => {
-            let reason = if code == 413 {
-                "Payload Too Large"
-            } else {
-                "Bad Request"
+            let reason = match code {
+                413 => "Payload Too Large",
+                431 => "Request Header Fields Too Large",
+                _ => "Bad Request",
             };
             write_json_error(&mut stream, code, reason, msg, "invalid_request_error");
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            // Bounded lingering drain (RFC 7230 section 6.6) so clients still flushing an
+            // oversized body over loopback receive HTTP 413 cleanly instead of a TCP RST, while
+            // never allocating heap memory or blocking longer than 200 ms.
+            if code == 413 {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                let deadline = Instant::now() + Duration::from_millis(200);
+                let mut sink = [0_u8; 16 * 1024];
+                while Instant::now() < deadline {
+                    match stream.read(&mut sink) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+            }
             return;
         }
     };

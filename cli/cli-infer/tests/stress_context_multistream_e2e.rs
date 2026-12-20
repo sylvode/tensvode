@@ -599,3 +599,129 @@ fn fused_inkling2_tvqpack_live_ssd_kv_saturation_eviction_and_cold_warm_parity()
     let _ = fs::remove_dir_all(&tvq_dir);
     let _ = fs::remove_dir_all(&ssd_dir);
 }
+
+#[test]
+fn oversized_5mib_post_fast_rejects_http_413_and_normal_post_succeeds() {
+    let _guard = SSD_KV_OVERRIDE_LOCK.lock().unwrap();
+    let tvq_dir = temp_dir("http413_fast_reject");
+    export_compact_fused_tvqpack(&tvq_dir);
+
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let model_dir = tvq_dir.clone();
+    thread::spawn(move || {
+        let _ = run_cli_serve_with_runtime(
+            Some(model_dir.as_path()),
+            "127.0.0.1",
+            port,
+            ServeRuntimeOptions {
+                alias: Some("http413-test".to_string()),
+                require_real_model: true,
+                allow_builtin_jev: false,
+                realtime: RealtimeServeConfig {
+                    enable_ws: false,
+                    enable_quic: false,
+                    enable_webtransport: false,
+                    max_realtime_sessions: 4,
+                    ..RealtimeServeConfig::default()
+                },
+                ..ServeRuntimeOptions::default()
+            },
+        );
+    });
+
+    // Wait for /health ready.
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let req = format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            if s.write_all(req.as_bytes()).is_ok() {
+                let mut buf = String::new();
+                if s.read_to_string(&mut buf).is_ok() && buf.starts_with("HTTP/1.1 200") {
+                    ready = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "tv serve failed to become ready for HTTP 413 test");
+
+    // 1. Send a 5 MiB POST with Content-Length: must return HTTP 413 in < 2.0s.
+    let five_mib = 5 * 1024 * 1024_usize;
+    let payload_prefix = r#"{"model":"http413-test","messages":[{"role":"user","content":""#;
+    let payload_suffix = r#""}],"max_tokens":4}"#;
+    let pad_len = five_mib - payload_prefix.len() - payload_suffix.len();
+    let mut body = Vec::with_capacity(five_mib);
+    body.extend_from_slice(payload_prefix.as_bytes());
+    body.resize(payload_prefix.len() + pad_len, b'a');
+    body.extend_from_slice(payload_suffix.as_bytes());
+    assert_eq!(body.len(), five_mib);
+
+    let t0 = std::time::Instant::now();
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+    let hdr = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(hdr.as_bytes()).unwrap();
+    // Write body in chunks; server may close early after writing 413, which is expected.
+    for chunk in body.chunks(64 * 1024) {
+        if s.write_all(chunk).is_err() {
+            break;
+        }
+    }
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "5 MiB POST rejection took {:?} (must be < 2s)",
+        elapsed
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 413 Payload Too Large"),
+        "expected HTTP 413 Payload Too Large, got: {}",
+        resp.lines().next().unwrap_or("<empty>")
+    );
+
+    // 2. Send a 5 MiB chunked POST: must also return HTTP 413 in < 2.0s.
+    let t1 = std::time::Instant::now();
+    let mut sc = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _ = sc.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = sc.set_write_timeout(Some(Duration::from_secs(5)));
+    let chdr = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+        five_mib
+    );
+    let _ = sc.write_all(chdr.as_bytes());
+    let mut cresp = String::new();
+    let _ = sc.read_to_string(&mut cresp);
+    let celapsed = t1.elapsed();
+    assert!(
+        celapsed < Duration::from_secs(2),
+        "5 MiB chunked POST rejection took {:?} (must be < 2s)",
+        celapsed
+    );
+    assert!(
+        cresp.starts_with("HTTP/1.1 413 Payload Too Large"),
+        "expected HTTP 413 Payload Too Large for chunked request, got: {}",
+        cresp.lines().next().unwrap_or("<empty>")
+    );
+
+    // 3. Immediately following normal valid POST must succeed with HTTP 200.
+    let ok_json = http_post_chat(port, "http413-test", "hello after 413", 4);
+    assert!(
+        ok_json["choices"][0]["message"]["content"].is_string(),
+        "normal POST after 413 failed: {ok_json}"
+    );
+
+    let _ = fs::remove_dir_all(&tvq_dir);
+}

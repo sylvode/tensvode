@@ -20,7 +20,7 @@ Live-updated hardware benchmark ledger for Tensvode. Every measurement is groupe
 | **NVIDIA GeForce RTX 4070 SUPER (8×)** | Ada Lovelace `SM89` (56 SMs/GPU) | 12 GB GDDR6X/GPU (96 GB total) · 504 GB/s | Ubuntu 22.04 · CUDA 13.3 (`TP=1/2/4/8`, 8-GPU NCCL DDP) |
 | **NVIDIA GeForce RTX 4090 (1× / 2×)** | Ada Lovelace `SM89` (128 SMs/GPU) | 24 GB GDDR6X/GPU · 1,008 GB/s | Ubuntu 22.04 · CUDA 12.4 (`TP=1/2`) |
 | **NVIDIA RTX 6000 Ada** | Ada Lovelace `SM89` (142 SMs) | 48 GB GDDR6 · 960 GB/s | Ubuntu 22.04 · CUDA 12.4 |
-| **NVIDIA H100 SXM** | Hopper `SM90` (132 SMs) | 80 GB HBM3 · 3,350 GB/s | Ubuntu 22.04 · CUDA 12.4 |
+| **NVIDIA H100 SXM / NVL** | Hopper `SM90` (132 SMs) | 80 GB HBM3 (SXM) / 94 GB HBM3 (NVL) | Ubuntu 22.04 · CUDA 12.4 |
 | **NVIDIA H200** | Hopper `SM90` (132 SMs) | 141 GB HBM3e · 4,800 GB/s | Ubuntu 22.04 · CUDA 13.2 (`libnvrtc.so.13`) |
 | **NVIDIA B200** | Blackwell `SM100` | 180 GB HBM3e · 8,000 GB/s | Ubuntu 22.04 · CUDA 13.0 (`libnvrtc.so.13`, `NVFP4`) |
 | **NVIDIA B300 SXM6 AC** | Blackwell Ultra `SM103` | 269 GB HBM3e · 8,000 GB/s | Ubuntu 22.04 · CUDA 13.0 (`libnvrtc.so.13`, `NVFP4`) |
@@ -115,6 +115,9 @@ In addition to the throughput runs above, **NVIDIA GeForce RTX 5080 (`sm_120`, 1
 | **`Inkling-2-Mini-UD-Q4_K_M`** (16 GB, 48L, 128E MoE) | **RTX 5090 32 GB** (`sm_120`) | **`115.85 tok/s`** | `119.8 ms` | `15.83 GiB` | **12.63×** decode (`9.17 -> 115.85`) |
 | **`Inkling-2-Mini-UD-Q4_K_M`** (16 GB, 48L, 128E MoE) | **RTX 6000 Ada 48 GB** (`sm_89`) | **`93.12 tok/s`** | `156.4 ms` | `15.83 GiB` | — |
 | **`Inkling-2-Mini-UD-Q4_K_M`** (16 GB, 48L, 128E MoE) | **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`91.16 tok/s`** | `154.2 ms` | `16.58 GiB` | — |
+| **`Inkling-2-Mini` Fused `TVQPACK v5`** (`Group32Q4`, 128E + Embedded JEV & Writeback, `123edbd`) | **H100 NVL 94 GB** (`sm_90`, `cuda-resident`) | **`12.94 tok/s`** avg (`8/8` chat) | `43 s` cold load · `4.04 ms` Loop-1 p95 | `17.0 GiB` VRAM / `19.7 GiB` RSS | **9.32×** vs CPU (`0.72 s/tok`) · **5.64×** 32 MiB SSD-KV cold→warm |
+
+- **Single-Backbone `Inkling-2 + JEV` `TVQPACK v5` Closure (`123edbd`, H100 NVL 94 GB, `tvq.inkling2.mixed_q4g32_ste_v1`)**: `8/8` coherent English/Chinese/Rust/JSON/math chat (`0` padding leaks), `10/10` security/injection probes (`p50 = 3.71 ms`, `p95 = 4.04 ms`, `gpu_resident_hidden = true`), independent child `--verify-tvqpack` (`parent_reads = 0`, 3-way writeback ablation PASS), 32 MiB lease-protected SSD-KV (`cold = 3,563.4 ms -> warm = 631.7 ms`, `5.64×`, exact output parity, `evictions = 8`, `eviction_skips_active_lease = 1`), streaming SSE UTF-8 (`OK 你好 გამარჯობა 🚀`), and 24-way concurrent SSE stress (`p95 = 6.28 ms`). The `1,048,576`-token (1M) context contract is verified at `/v1/models` and `--verify-tvqpack`; full 1M online prefill awaits batched prefill GEMM kernels.
 
 ### cuBLAS Prefill, Split-KV & Continuous Batching (`Qwen2.5-7B-Q4_K_M`, `B = 1..32`)
 
@@ -194,6 +197,7 @@ All runs below train **all layers × all 7 projections** (`q/k/v/o/gate/up/down`
 
 | Date (UTC) | Commit | Hardware | Summary |
 | :--- | :---: | :--- | :--- |
+| 2026-12-20 | `123edbd` / `v0.6.0` | **H100 NVL 94 GB** + Apple M2 Max | Single-backbone `Inkling-2-Mini + JEV` `TVQPACK v5` (`Group32Q4`, `17.0 GiB` VRAM / `19.7 GiB` RSS): `8/8` coherent CUDA chat (`12.94 tok/s`), `10/10` security probes (`p50=3.71 ms`, `p95=4.04 ms`), `5.64×` 32 MiB lease-protected SSD-KV (`3563.4 -> 631.7 ms`, exact parity), independent reload `parent_reads=0` + 3-way writeback ablation, local M2 Max GGUF→TVQPACK v5 fidelity (`RMSE=0.00196`, `KL=0.0015`). |
 | 2026-12-15 | `0f6fde0` | M5 Max + V100 32 GB + RTX 4090 24 GB + **4× RTX 3090 96 GB** | GPU-native `FP16`/`BF16` LoRA (`2.00×` base savings) & 4-bit `NF4 QLoRA` (`7.53×` savings, `0` racecheck hazards on `sm_70` & `sm_89`); 4-GPU `TP=1/2/4` (`FP16` 100% char-identical + `6,234`-tok `TP=4` dynamic KV growth); 1M dynamic KV + YaRN NIAH on RTX 4090 (`8,924` tok, `254.01 tok/s`, exact hit); live OpenAI Structured Outputs on M5 Max, V100, and RTX 4090. |
 | 2026-12-15 | `a49ac3c` | M5 Max + V100-PCIE 32 GB | 1M (`1,048,576`) default context baseline; M5 Max `Inkling-2-Mini` `140K` exact NIAH (`615.6 tok/s`); `Swift-Qwen4-35B` `enable_thinking=false` `19K` exact NIAH & `83.8K` decode (`42.02 tok/s`, `16 KB/tok` KV); 53× signed live adapter hot-swap (`50.66 ms` p50 M5 Max, `44.31 ms` p50 V100, `0.0–0.1 MiB` RSS drift). |
 | 2026-12-14 | `6b7cba9` | M5 Max + V100-SXM2 32 GB | CUDA Flash GQA & batched LoRA (`6.0×` speedup on V100, `73.7–77.0 ms/step`, `0` racecheck hazards); native Metal multi-layer LoRA (`60.7 ms/step`); budgeted vocab-chunked SFT/DPO & `tv-head-v1` serving. |

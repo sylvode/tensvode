@@ -1364,6 +1364,6 @@ mod tests {
             execute_tv_train_args(&["tv-train".into(), "version".into()]).unwrap(),
             expected
         );
-        assert!(expected.ends_with("0.5.0"));
+        assert!(expected.ends_with("0.6.0"));
     }
 }

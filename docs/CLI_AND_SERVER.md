@@ -13,8 +13,14 @@ Complete command-line, OpenAI HTTP API, Structured Outputs, environment variable
 | `tv rm` | `tv rm <name>` (`tv remove`) | Removes a cached model directory from the local cache. |
 | `tv chat` | `tv chat <alias\|--model path> [--max-tokens N] [--effort none\|low\|medium\|high] [--think-budget N]` | Interactive multi-turn terminal chat with live streaming, stateful KV prefix reuse, and slash commands (`/help`, `/clear`, `/stats`, `/max`, `/effort`, `/think`, `/exit`). |
 | `tv infer` | `tv infer --model <alias\|path> [--prompt <text>] [--max-tokens N] [--temperature T] [--draft-k K] [--draft-model <dir>]` | Single-turn local inference with TTFT, ITL, and decode throughput metrics. |
-| `tv serve` | `tv serve --model <alias\|path> [--adapter <dir>] [--require-real-model] [--run-id <id>] [--host 127.0.0.1] [--port 8080]` | Multi-threaded OpenAI-compatible HTTP/1.1 + SSE server with prefix caching, Structured Outputs, tool calling, live adapter hot-swap/rollback, and cryptographic model identity receipts. |
-| `tv bench` | `tv bench p1p6 [--suite default\|code-tools\|agent-multiturn] --model <path>` | Standardized prose, coding, tool-calling, and multi-turn agent benchmarks. |
+| `tv serve` | `tv serve --model <alias\|path> [--adapter <dir>] [--require-real-model] [--enable-ws] [--enable-quic [--quic-port P]] [--enable-webtransport] [--max-realtime-sessions N] [--kv-cache-dir <dir> --kv-cache-max-mib M] [--jev-head <dir> \| --allow-builtin-jev] [--run-id <id>] [--host 127.0.0.1] [--port 8080]` | Multi-threaded OpenAI & Anthropic HTTP/1.1 + SSE, WebSocket `/v1/realtime`, binary TCP `tv-tcp/v1`, UDP QUIC & WebTransport server with lease-aware SSD KV paging, Structured Outputs, `/v1/decisions`, live adapter/compose hot-swap, and cryptographic model receipts. |
+| `tv quant` | `tv quant <inspect\|decompose\|inventory\|compose\|build\|verify\|extract\|edit\|calibrate\|plan\|materialize\|import\|compile\|migrate\|rollback\|bench>` | Unified quantization, transactional single-expert editing, Merkle-verified `TVQPACK` packaging, and offline import. |
+| `tv compose` | `tv compose <inspect\|validate\|diff\|compile\|compare\|verify\|adapt>` | Declarative model decomposition, graph overlay compilation, and parent-isolation verification. |
+| `tv component` | `tv component <profile\|select\|extract\|reconstruct>` | Physical MoE expert pruning and lossless inverse-delta reconstruction. |
+| `tv bench` | `tv bench [smoke]` / `tv bench p1p6 [--suite default\|code-tools\|agent-multiturn] --model <path>` | Smoke tests and standardized prose, coding, tool-calling, and multi-turn agent benchmarks. |
+| `tv bench math` | `tv bench math <plan\|verify\|report> [--registry <dir>] [--freeze <freeze.json>] [--node <node>] [--runs <dir>] [--out <path>]` | Compiles mathematical specification registries, runs fail-closed verification gates, and aggregates control verdicts. |
+| `tv bench tune` | `tv bench tune ...` | Automated single-stream inference tuning and verification harness. |
+| `tv bench realtime` | `tv bench realtime ...` | Real-time streaming and barge-in latency benchmark harness. |
 | `tv bench prefill` | `tv bench prefill --model <path> --tokens 2048,4096,20441` | Long-context prefill and decode scaling benchmark. |
 | `tv bench kv` | `tv bench kv` | Local NVMe SSD 4 KiB KV slab read/write benchmark. |
 | `tv inspect` | `tv inspect` | Probes detected accelerators (Metal, CUDA, CPU SIMD, plus optional CANN/ROCm/Level Zero loaders) and memory budgets. |
@@ -29,16 +35,25 @@ Complete command-line, OpenAI HTTP API, Structured Outputs, environment variable
 
 ### Endpoints
 
-- `GET /health` — Non-blocking liveness and readiness probe (`200 OK`) including loaded `backend`, `is_demo`, and cryptographic model/adapter identity `receipt`.
-- `GET /v1/models` — Lists loaded model metadata in OpenAI format alongside `tensvode_receipt`.
+- `GET /health` — Non-blocking liveness and readiness probe (`200 OK`) including loaded `source`, `backend`, `causal_decode_device`, `quant_codec`, `jev_head_source`, `writeback_enabled`, `ssd_kv` metrics, `active_realtime_sessions`, `is_demo`, and cryptographic model/adapter identity `receipt`.
+- `GET /v1/models` — Lists loaded model metadata in OpenAI format (`context_length` / `max_model_len`) alongside `tensvode_receipt`.
 - `POST /v1/chat/completions` — Synchronous JSON or real-time Server-Sent Events (`"stream": true`).
+- `POST /v1/messages` — Anthropic Messages API (`anthropic-version`) with synchronous JSON and SSE streaming.
 - `POST /v1/completions` — Legacy text completions endpoint.
-- `POST /v1/embeddings` — Dense embedding generation endpoint.
+- `POST /v1/embeddings` — Dense embedding generation endpoint (fails closed with HTTP `501` on backends that do not provide native embeddings).
 - `POST /v1/responses` — OpenAI Responses API endpoint.
+- `POST /v1/decisions` — Bounded low-latency Loop-1 decision-head evaluation (`tv-compose-jev-v2`). Standalone fused `TVQPACK` packages auto-mount their embedded head and `layer=17 pass=2` writeback without passing `--jev-head`; unmounted servers fail closed (`501`) unless `--jev-head <dir>` or explicit `--allow-builtin-jev` is passed.
+- `GET /v1/realtime` (WebSocket, `--enable-ws`), native 24-byte binary TCP (`tv-tcp/v1` on the same port), UDP QUIC (`--enable-quic`, `ALPN tv-rt/1`), and HTTP/3 WebTransport (`/v1/realtime/wt`, `--enable-webtransport`) — Full-duplex real-time sessions bounded by `--max-realtime-sessions` (exceeding capacity returns `75 SessionCapacityExceeded`).
 - `GET /v1/tensvode/receipt` — Returns the cryptographic identity receipt (`model_id`, `model_source`, `backend`, `quantization`, `base_sha256`, `adapter_sha256`, `tokenizer_sha256`, `template_sha256`, `run_id`, and sorted `shards` manifest).
 - `GET /v1/tensvode/scheduler` — Live batch scheduler telemetry (`max_batch`, `coalesce_window_ms`, `chunked_prefill_tokens`, `pending_queue_depth`, `multi_batches_executed`, `weight_reads_saved_total`).
 - `GET /v1/tensvode/adapter/status`, `POST /v1/tensvode/adapter/stage`, `POST /v1/tensvode/adapter/activate`, & `POST /v1/tensvode/adapter/rollback` — Zero-downtime staged activation and sub-millisecond rollback of verified LoRA (`tv-lora-v1`, `tv-lora-v2`) and head (`tv-head-v1`) adapters (optionally guarded by signed release approval via `TV_REQUIRE_RELEASE_APPROVAL=1`).
 - `GET /v1/tensvode/compose/status`, `POST /v1/tensvode/compose/stage`, `POST /v1/tensvode/compose/activate`, & `POST /v1/tensvode/compose/rollback` — Zero-downtime composition overlay hot-swap sharing the base engine `Arc` with sub-millisecond rollback to `base-g0`.
+
+### Fail-Closed HTTP Request Limits
+
+- **Oversized Request Body (`HTTP 413 Payload Too Large`)**: Requests whose `Content-Length` or chunked body exceeds the configured limit (`4 MiB` default; override with `TV_SERVE_MAX_HTTP_BODY_BYTES`, clamped to `1 KiB..=64 MiB`) are rejected immediately with `413 Payload Too Large` without allocating the body or blocking subsequent requests.
+- **Context Overflow (`HTTP 400 context_length_exceeded`)**: Prompts whose token length plus `max_tokens` exceeds the active backend's context ceiling fail closed with `HTTP 400` and error type `"context_length_exceeded"` without silent truncation.
+- **SSD-KV Paging (`--kv-cache-dir`, `--kv-cache-max-mib`)**: Persists causal prefix snapshots to disk and evicts cold entries once the configured MiB cap is reached while skipping active leased subtrees (`eviction_skips_active_lease`).
 
 ### Supported `/v1/chat/completions` Parameters
 
@@ -69,6 +84,7 @@ Responses report `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total_
 | `TV_ROPE_YARN` | `0` | Set to `1` to enable YaRN NTK-by-parts frequency scaling for extending dense models past their native `max_position_embeddings` up to `1M`. |
 | `TV_ROPE_SCALE_FACTOR` | `1.0` | Explicit YaRN RoPE scale factor (auto-computed when `TV_ROPE_YARN=1`). |
 | `TV_SERVE_MAX_BATCH` | `16` | Maximum concurrent batch coalescing slots in `tv serve` (`1..=32`). |
+| `TV_SERVE_MAX_HTTP_BODY_BYTES` | `4194304` (`4 MiB`) | Hard HTTP request body size limit (`1024..=67108864`); oversized requests immediately return HTTP `413 Payload Too Large`. |
 
 ### NVIDIA CUDA & Multi-GPU Tensor Parallelism
 
@@ -121,4 +137,5 @@ Responses report `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total_
 | `tv-train export` | `tv-train export --strict --candidate <ckpt\|adapter> --model <hf-dir> --out <export-dir>` | Packages a signed, base-bound release artifact (`tv-lora-v2` or `tv-head-v1`) with `tv-candidate-manifest.json`. |
 | `tv-train verify` | `tv-train verify --strict --model <hf-dir> --adapter <export-dir>` | Independent-process digest, schema, and numerical reload verification (`max_abs_diff = 0.0`). |
 | `tv-train eval` | `tv-train eval --task generation\|classification --model <hf-dir> [--adapter <dir>] --dataset <eval.jsonl>` | Held-out evaluation reporting validation loss, perplexity, exact match, and paired comparison metrics. |
+| `tv-train inkling2-pilot` | `tv-train inkling2-pilot --model <hf-dir> --data-dir <dir> --out <dir> [--steps N] [--qat-steps M] [--rank R] [--lr 5e-4]` / `tv-train inkling2-pilot --verify-tvqpack <tvqpack-dir> [--head-bundle <dir>]` | End-to-end single-backbone `Inkling-2 + JEV` fusion pipeline (Stages 0–4 SFT/JEV-writeback/GRPO/DPO/per-group-32 STE QAT -> standalone `TVQPACK v5` `Group32Q4`) and independent child-process reload verification (`parent_reads == 0` + 3-way writeback ablation). |
 | `tv-train capabilities` | `tv-train capabilities --json` | Prints the canonical machine-readable capabilities manifest matching [docs/CAPABILITIES.json](CAPABILITIES.json). |
