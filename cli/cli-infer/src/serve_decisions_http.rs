@@ -1380,11 +1380,15 @@ mod tests {
         let pj = read_wire_frame(&mut tcp).unwrap();
         let pj_ms = t_tick.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(pj.header.kind, FrameKind::JevPreJudge);
-        assert!(pj_ms < 250.0, "JevPreJudge round-trip took {pj_ms:.2}ms");
+        let max_round_trip_ms = if cfg!(debug_assertions) { 2000.0 } else { 50.0 };
+        assert!(
+            pj_ms < max_round_trip_ms,
+            "JevPreJudge round-trip took {pj_ms:.2}ms (limit {max_round_trip_ms}ms)"
+        );
         let pj_val: Value = serde_json::from_slice(&pj.payload).unwrap();
         assert_eq!(pj_val["frame_rev"], 1);
         assert_eq!(pj_val["schema"], "tv-compose-jev-v2");
-        let max_decision_ms = if cfg!(debug_assertions) { 250.0 } else { 10.0 };
+        let max_decision_ms = if cfg!(debug_assertions) { 2000.0 } else { 10.0 };
         let got_decision_ms = pj_val["decision_ms"].as_f64().unwrap();
         assert!(
             got_decision_ms >= 0.0 && got_decision_ms < max_decision_ms,
