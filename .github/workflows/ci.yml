@@ -186,3 +186,73 @@ jobs:
 
       - name: Check tensvode-engine-android on host (--no-default-features)
         run: cargo check -p tensvode-engine-android --locked --no-default-features
+
+  math-verification:
+    name: Math Verification & Rust-vs-Oracle Gate (1.100.1)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Cache Cargo artifacts
+        id: cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate math spec registry, proof index, and independent Python oracles
+        run: |
+          python3 spec/math/validate_registry.py --self-test
+          python3 formal/validate_proof_index.py --self-test
+          python3 tests/math/oracle/verify_oracle.py
+          python3 tests/math/X06/verify_x01_x06.py
+          for d in $(seq -w 1 24); do
+            python3 "tests/math/D${d}/verify_d${d}.py"
+          done
+
+      - name: Build tv and tv-train binaries and run 24-direction Rust-vs-Oracle cross-verification
+        run: |
+          cargo +1.100.1 build --locked -p tensvode-cli-core -p tensvode-trainer-cli --bins
+          ./target/debug/tv bench math plan --registry spec/math --out /tmp/tv_ci_math_plan.json
+          ./target/debug/tv bench math emit-vectors --out /tmp/tv_ci_rust_vectors.json
+          python3 tests/math/verify_rust_vs_oracle.py --vectors /tmp/tv_ci_rust_vectors.json --with-negative-controls
+
+      - name: Verify op-bindings (Quant-68 + Model-IR) and math runner/verdict/archive crates
+        run: |
+          cargo +1.100.1 test --locked -p tensvode-quant-ops --test quant68_op_bindings
+          cargo +1.100.1 test --locked -p tensvode-model-ir --test model_op_bindings
+          cargo +1.100.1 test --locked -p tensvode-cli-bench -p tensvode-bench-correctness -p tensvode-bench-report
+
+      - name: Verify tv bench math OS exit codes (0 / 3 / 4)
+        run: |
+          rm -rf /tmp/tv_ci_exit_smoke && mkdir -p /tmp/tv_ci_exit_smoke/run
+          ./target/debug/tv bench math freeze --repo . --out /tmp/tv_ci_exit_smoke/freeze.json
+          ./target/debug/tv bench math verify --freeze /tmp/tv_ci_exit_smoke/freeze.json --node V01 --out /tmp/tv_ci_exit_smoke/run/V01
+          set +e
+          ./target/debug/tv bench math verify --freeze /tmp/tv_ci_exit_smoke/freeze.json --node V06 --out /tmp/tv_ci_exit_smoke/run/V06
+          rc_v06=$?
+          set -e
+          test "$rc_v06" -eq 3
+          cp -r /tmp/tv_ci_exit_smoke/run /tmp/tv_ci_exit_smoke/run_tampered
+          python3 -c 'import pathlib; p=pathlib.Path("/tmp/tv_ci_exit_smoke/run_tampered/V01/verdict.json"); p.write_text(p.read_text().replace("PASS", "FAIL"))'
+          set +e
+          ./target/debug/tv bench math report --freeze /tmp/tv_ci_exit_smoke/freeze.json --runs /tmp/tv_ci_exit_smoke/run_tampered
+          rc_tamper=$?
+          set -e
+          test "$rc_tamper" -eq 4
+
+      - name: Lean 4 formal replay check (honest status when toolchain absent)
+        run: |
+          if command -v lean >/dev/null 2>&1 && lean --version >/dev/null 2>&1; then
+            mkdir -p /tmp/tv_ci_lean
+            for f in formal/tv/*.lean; do
+              stem=$(basename "$f" .lean)
+              lean -Dwarn.sorry=true -DwarningAsError=true -o "/tmp/tv_ci_lean/${stem}.olean" "$f"
+              if command -v leanchecker >/dev/null 2>&1; then
+                LEAN_PATH=/tmp/tv_ci_lean leanchecker --verbose "$stem"
+              fi
+            done
+          else
+            echo "LEAN_REPLAY=SKIPPED_NO_TOOLCHAIN (local host Lean 4.36.0 replay required for V02 PASS)"
+          fi

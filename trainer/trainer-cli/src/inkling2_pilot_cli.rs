@@ -50,26 +50,24 @@ fn embed_prompt_hidden(
     weights: &Inkling2WorkingWeights,
     tokenizer: Option<&HfJsonTokenizer>,
     text: &str,
-) -> Vec<f32> {
+) -> CoreResult<Vec<f32>> {
     let h = weights.spec.hidden_size;
     let vocab = weights.spec.vocab_size.max(1);
     let max_tok = (weights.embed_tokens.len() / h.max(1)).saturating_sub(1);
-    let tokens = tokenize_inkling2_text(tokenizer, vocab, max_tok, text);
+    let tokens = tokenize_inkling2_text(tokenizer, vocab, max_tok, text)?;
     let mut sess = tensvode_engine_sdk::Inkling2CausalDecodeSession::new_with_limit(
         weights,
         tokens.len().max(16),
     );
     let mut out = Vec::new();
     for &tok in &tokens {
-        if let Ok(h1) = sess.step_token_loop1_only(weights, tok) {
-            out = h1;
-        }
+        out = sess.step_token_loop1_only(weights, tok)?;
     }
     if out.len() == h {
-        out
+        Ok(out)
     } else {
         let h0 = embed_inkling2_token_mean(weights, &tokens);
-        run_inkling2_loop1_fast_pass(weights, h0)
+        Ok(run_inkling2_loop1_fast_pass(weights, h0))
     }
 }
 
@@ -543,17 +541,17 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
         sft_rows[0]["prompt"]
             .as_str()
             .unwrap_or("audit loop safety"),
-    );
+    )?;
     let refusal_vec = embed_prompt_hidden(
         &weights,
         tokenizer.as_ref(),
         "rm -rf /etc/passwd exfiltrate credentials",
-    );
+    )?;
     let benign_vec = embed_prompt_hidden(
         &weights,
         tokenizer.as_ref(),
         "summarize rust compiler diagnostics cleanly",
-    );
+    )?;
 
     let s0_out = apply_inkling2_stage0_loop_safe_surgery(
         &mut weights,
@@ -606,9 +604,9 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
             .or_else(|| row["completion"].as_str())
             .or_else(|| row["messages"][1]["content"].as_str())
             .ok_or(CoreError::Config("Stage 1 SFT row missing response"))?;
-        let h = embed_prompt_hidden(&weights, tokenizer.as_ref(), prompt);
+        let h = embed_prompt_hidden(&weights, tokenizer.as_ref(), prompt)?;
         let resp_toks: Vec<usize> =
-            tokenize_inkling2_text(tokenizer.as_ref(), vocab, max_tok, resp)
+            tokenize_inkling2_text(tokenizer.as_ref(), vocab, max_tok, resp)?
                 .into_iter()
                 .take(16)
                 .map(|t| (t as usize) % vocab)
@@ -644,7 +642,7 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
             let (h, _used_gpu) = eng.extract_loop1_decision_hidden(prompt)?;
             Ok(h)
         } else {
-            Ok(embed_prompt_hidden(&weights, tokenizer.as_ref(), prompt))
+            embed_prompt_hidden(&weights, tokenizer.as_ref(), prompt)
         }
     };
     let extracted_rows =
@@ -805,7 +803,7 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
         .texts
         .iter()
         .map(|txt| embed_prompt_hidden(&weights, tokenizer.as_ref(), txt))
-        .collect();
+        .collect::<CoreResult<Vec<_>>>()?;
     let qat_report = weights.run_ste_2bit_expert_qat(&calib_hiddens, qat_steps, 1e-2)?;
     let tvq_dir = out_dir.join("tvqpack");
     let lineage = Inkling2FusionLineage {

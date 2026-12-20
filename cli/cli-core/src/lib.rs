@@ -783,6 +783,21 @@ pub const fn map_error_to_exit_code(err: &CoreError) -> u8 {
             32
         }
         CoreError::ArtifactVerify(msg)
+            if const_bytes_contains(msg.as_bytes(), b"TV_MATH_EXIT_4_INVALID_REFERENCE") =>
+        {
+            4
+        }
+        CoreError::ArtifactVerify(msg)
+            if const_bytes_contains(msg.as_bytes(), b"TV_MATH_EXIT_3_BLOCKED") =>
+        {
+            3
+        }
+        CoreError::ArtifactVerify(msg)
+            if const_bytes_contains(msg.as_bytes(), b"TV_MATH_EXIT_1_FAIL") =>
+        {
+            1
+        }
+        CoreError::ArtifactVerify(msg)
             if const_bytes_contains(msg.as_bytes(), b"delta parent")
                 || const_bytes_contains(msg.as_bytes(), b"parent_dependency") =>
         {

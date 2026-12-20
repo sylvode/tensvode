@@ -61,6 +61,7 @@ pub use tensvode_engine_builder::inkling2_native_bridge::{
 pub use tensvode_engine_builder::inkling2_stage0_surgery::{
     Inkling2Stage0SurgeryOutput, LoopPassNormCheck, apply_inkling2_stage0_loop_safe_surgery,
 };
+pub use tensvode_engine_builder::math_vectors::emit_engine_math_vectors_json;
 pub use tensvode_engine_builder::multimodal_av::AudioMelConfig;
 pub use tensvode_engine_builder::multimodal_av_stream::{
     DirtyRect, MRope3dCoord, ServerVadEvent, StreamingAudioMelFrontend, StreamingMelChunk,

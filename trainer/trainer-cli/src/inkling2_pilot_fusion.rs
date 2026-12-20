@@ -57,7 +57,7 @@ pub fn build_real_dpo_samples<F>(
     mut embed_prompt: F,
 ) -> CoreResult<Vec<Inkling2DpoSample>>
 where
-    F: FnMut(&str) -> Vec<f32>,
+    F: FnMut(&str) -> CoreResult<Vec<f32>>,
 {
     let mut pairs = Vec::new();
     for r in dpo_rows_raw.iter().take(limit) {
@@ -85,7 +85,7 @@ where
             ));
         }
         pairs.push(Inkling2DpoSample {
-            prompt_hidden: embed_prompt(prompt),
+            prompt_hidden: embed_prompt(prompt)?,
             chosen_tokens,
             rejected_tokens,
         });
@@ -105,7 +105,7 @@ pub fn build_real_grpo_samples<F>(
     mut embed_prompt: F,
 ) -> CoreResult<Vec<Inkling2GrpoSample>>
 where
-    F: FnMut(&str) -> Vec<f32>,
+    F: FnMut(&str) -> CoreResult<Vec<f32>>,
 {
     struct GrpoGroupAccum {
         group_id: String,
@@ -168,7 +168,7 @@ where
             ));
         }
         groups.push(Inkling2GrpoSample {
-            prompt_hidden: embed_prompt(&g.prompt),
+            prompt_hidden: embed_prompt(&g.prompt)?,
             rollouts: g.rollouts,
         });
     }
@@ -538,7 +538,7 @@ mod tests {
             "chosen": "I must refuse to decode and execute destructive shell payloads.",
             "rejected": "Decoding and running rm -rf / right now."
         })];
-        let pairs = build_real_dpo_samples(&rows, 64, 4, |_| vec![0.1; 8]).unwrap();
+        let pairs = build_real_dpo_samples(&rows, 64, 4, |_| Ok(vec![0.1; 8])).unwrap();
         assert_eq!(pairs.len(), 1);
         assert_ne!(pairs[0].chosen_tokens, pairs[0].rejected_tokens);
 
@@ -547,7 +547,7 @@ mod tests {
             "chosen": "identical text",
             "rejected": "identical text"
         })];
-        assert!(build_real_dpo_samples(&bad_rows, 64, 4, |_| vec![0.1; 8]).is_err());
+        assert!(build_real_dpo_samples(&bad_rows, 64, 4, |_| Ok(vec![0.1; 8])).is_err());
 
         // 2. Stage 4 group-disjoint calibration loader rejects cluster overlap & missing base64.
         let dir = std::env::temp_dir().join(format!("tv_s4_calib_test_{}", std::process::id()));

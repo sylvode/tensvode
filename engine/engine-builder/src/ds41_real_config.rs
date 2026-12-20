@@ -841,7 +841,7 @@ mod realtime_template_tests {
     use super::*;
 
     #[test]
-    fn audit19_r05_ds41_realtime_turn_matches_single_template_without_double_wrapping() {
+    fn ds41_realtime_turn_matches_single_template_without_double_wrapping() {
         let tok = Ds41RuntimeTokenizer {
             hf: None,
             fallback: Ds41ByteFallbackTokenizer::default(),

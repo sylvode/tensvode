@@ -2,6 +2,21 @@
 
 All notable changes to Tensvode are documented in this file.
 
+## [0.6.2] - Unreleased
+
+### Added
+
+- **End-to-End `tv bench math` Verification Runner & Cross-Language Rust-vs-Oracle Gate**:
+  - Replaced pre-F01 scaffolding in `cli-bench` with real `tv bench math freeze`, `tv bench math emit-vectors`, `tv bench math verify` (`V01..V12`), and tamper-evident sealed receipt archives (`identity.json`, `command.txt`, `observations.jsonl`, `stdout.log`, `stderr.log`, `verdict.json`, `math_checksums.txt`), failing closed with `InvalidReference` on any archive mutation and honestly marking absent hardware targets (`V06`/`V08`/`V09`/`V10`/`V11`) as `BLOCKED`.
+  - Added compiled Rust kernel vector emission (`engine-builder/src/math_vectors.rs`, re-exported via `engine-sdk`) paired with independent high-precision Python `Decimal(80)`/`Fraction`/analytic cross-verification (`tests/math/verify_rust_vs_oracle.py`) covering 15 kernel families (`D01..D24`) plus 10 mandatory perturbation negative controls.
+  - Added three self-contained, zero-`sorry`, zero-extra-axiom Lean `4.36.0` proofs (`formal/tv/TVStateTickCAS.lean`, `formal/tv/TVQuantBudget.lean`, `formal/tv/TVGradNorm.lean`), bringing local `leanchecker`-verified proofs to 6 while preserving honest `source_checked_only` boundaries on external Mathlib/PaperLib entries and zero Lean runtime dependency in binaries.
+  - Wired permanent `math-verification` job into `.github/workflows/ci.yml`.
+
+### Fixed
+
+- Fixed shifted `log_softmax` precision loss (`x - (max + ln(sum))` -> `(x - max) - ln(sum)`) in `distillation-online`, `quant-calibration`, and `trainer-loop` to prevent catastrophic cancellation at extreme logit offsets (`2^53`+).
+- Cleaned internal test and gate naming across regression suites without weakening any assertion.
+
 ## [0.6.1] - Unreleased
 
 ### Added

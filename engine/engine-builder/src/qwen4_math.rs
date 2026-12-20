@@ -1320,6 +1320,10 @@ pub(crate) fn select_top_k_softmax_first_masked(
 }
 
 /// Applies interleaved Partial-RoPE over the first `rotary_dim` channels of each head.
+///
+/// Computes `inv_freq`, `angle = (pos as f64) * inv_freq`, and `sin_cos()` strictly in `f64`
+/// (matching `tensvode-model-rope`) so 1M-context positions (`pos = 1_048_575`) avoid `f32`
+/// phase drift, and never silently swallows accelerator errors.
 pub(crate) fn apply_partial_rope(
     x: &[f32],
     pos: usize,
@@ -1328,37 +1332,31 @@ pub(crate) fn apply_partial_rope(
     rotary_dim: usize,
     rope_theta: f32,
 ) -> CoreResult<Vec<f32>> {
-    let partial_factor = (rotary_dim as f32) / (head_dim.max(1) as f32);
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    {
-        if let Ok(out) = tensvode_metal_core::gpu_partial_rope_f32(
-            x,
-            &[pos as u32],
-            num_heads,
-            head_dim,
-            rope_theta,
-            partial_factor,
-            true,
-        ) {
-            return Ok(out);
-        }
+    if !rope_theta.is_finite() || rope_theta <= 0.0 {
+        return Err(CoreError::Config(
+            "apply_partial_rope requires finite positive rope_theta",
+        ));
     }
-    let _ = partial_factor;
-
+    if x.len() < num_heads.saturating_mul(head_dim) || rotary_dim > head_dim {
+        return Err(CoreError::InvalidLayout(
+            "apply_partial_rope input length or rotary_dim mismatch",
+        ));
+    }
     let mut out = x.to_vec();
     let half_rot = rotary_dim / 2;
-    let inv_rotary = 1.0_f32 / (rotary_dim.max(1) as f32);
-    let pos_f = pos as f32;
+    let inv_rotary = 1.0_f64 / (rotary_dim.max(1) as f64);
+    let theta_f64 = f64::from(rope_theta);
+    let pos_f64 = pos as f64;
     for h in 0..num_heads {
         let base = h * head_dim;
         for d in 0..half_rot {
-            let inv_freq = rope_theta.powf(-((2 * d) as f32) * inv_rotary);
-            let angle = pos_f * inv_freq;
+            let inv_freq = theta_f64.powf(-((2 * d) as f64) * inv_rotary);
+            let angle = pos_f64 * inv_freq;
             let (sn, cs) = angle.sin_cos();
-            let x0 = x[base + 2 * d];
-            let x1 = x[base + 2 * d + 1];
-            out[base + 2 * d] = x0 * cs - x1 * sn;
-            out[base + 2 * d + 1] = x1 * cs + x0 * sn;
+            let x0 = f64::from(x[base + 2 * d]);
+            let x1 = f64::from(x[base + 2 * d + 1]);
+            out[base + 2 * d] = (x0 * cs - x1 * sn) as f32;
+            out[base + 2 * d + 1] = (x1 * cs + x0 * sn) as f32;
         }
     }
     Ok(out)
@@ -1667,5 +1665,30 @@ mod tests {
         let sum: f32 = weights.iter().sum();
         assert!((sum - 1.0).abs() < 1e-6);
         assert!(weights[0] > weights[1]);
+    }
+
+    #[test]
+    fn apply_partial_rope_1m_context_matches_f64_reference_without_f32_drift() {
+        let pos = 1_048_575_usize;
+        let head_dim = 64_usize;
+        let rotary_dim = 64_usize;
+        let theta = 10_000.0_f32;
+        let x: Vec<f32> = (0..head_dim).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let out = apply_partial_rope(&x, pos, 1, head_dim, rotary_dim, theta).unwrap();
+
+        let mut max_err = 0.0_f64;
+        for d in 0..(rotary_dim / 2) {
+            let inv_freq = f64::from(theta).powf(-((2 * d) as f64) / (rotary_dim as f64));
+            let (sn, cs) = ((pos as f64) * inv_freq).sin_cos();
+            let exp0 = f64::from(x[2 * d]) * cs - f64::from(x[2 * d + 1]) * sn;
+            let exp1 = f64::from(x[2 * d + 1]) * cs + f64::from(x[2 * d]) * sn;
+            max_err = max_err
+                .max((f64::from(out[2 * d]) - exp0).abs())
+                .max((f64::from(out[2 * d + 1]) - exp1).abs());
+        }
+        assert!(
+            max_err < 1e-6,
+            "1M context RoPE drift too high: {max_err} (old f32 path had ~0.025 drift!)"
+        );
     }
 }

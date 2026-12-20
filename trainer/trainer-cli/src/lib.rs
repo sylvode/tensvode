@@ -17,6 +17,7 @@ pub mod inkling2_pilot_cli;
 pub mod inkling2_pilot_fusion;
 #[allow(clippy::collapsible_if)]
 pub mod inkling2_recover_cli;
+pub mod math_vectors_train;
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub mod modular_ablation;
 pub mod modular_cli;
@@ -570,6 +571,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             ))
         }
         "compose" => compose_train::execute_tv_train_compose(args),
+        "emit-math-vectors" => math_vectors_train::execute_tv_train_emit_math_vectors(args),
         "inkling2-pilot" => inkling2_pilot_cli::execute_tv_train_inkling2_pilot(args),
         "ingest" => {
             validate_known_flags(
@@ -1365,6 +1367,6 @@ mod tests {
             execute_tv_train_args(&["tv-train".into(), "version".into()]).unwrap(),
             expected
         );
-        assert!(expected.ends_with("0.6.1"));
+        assert!(expected.ends_with("0.6.2"));
     }
 }

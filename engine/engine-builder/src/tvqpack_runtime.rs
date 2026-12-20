@@ -363,8 +363,10 @@ impl TvqPackRuntimeEngine {
         {
             return ids.len().max(1);
         }
-        if let Some(ref ink2) = self.real_inkling2 {
-            return ink2.tokenize_text(prompt).len().max(1);
+        if let Some(ref ink2) = self.real_inkling2
+            && let Ok(toks) = ink2.tokenize_text(prompt)
+        {
+            return toks.len().max(1);
         }
         if self.is_ds41 {
             let msgs = [Ds41Message::User(vec![Ds41UserPart::Text(
@@ -917,7 +919,7 @@ mod tests {
 
         // 2. Reference causal forward parity (alpha=0) vs unquantized master `working` weights.
         let prompt = "rust causal decode parity check";
-        let toks = ink2.tokenize_text(prompt);
+        let toks = ink2.tokenize_text(prompt).unwrap();
         let tvq_alpha0 = ink2
             .forward_causal_tokens_with_mode(&toks, Inkling2WritebackEvalMode::AblateAlphaZero)
             .unwrap();

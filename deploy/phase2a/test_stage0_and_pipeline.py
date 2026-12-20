@@ -14,9 +14,9 @@ MINI_CFG = REPO_ROOT / "deploy" / "phase2a" / "config" / "mini_pilot_10pct.json"
 FULL_CFG = REPO_ROOT / "deploy" / "phase2a" / "config" / "full_run_100pct.json"
 
 
-class Audit19Phase2PipelineTests(unittest.TestCase):
+class Phase2PipelineRegressionTests(unittest.TestCase):
     def test_f03_stage0_hashes_weight_shards_and_detects_single_byte_flip(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="tv_audit19_f03_") as td:
+        with tempfile.TemporaryDirectory(prefix="tv_phase2_f03_") as td:
             model_dir = Path(td) / "model"
             model_dir.mkdir()
             (model_dir / "config.json").write_text('{"hidden_size": 32}\n', encoding="utf-8")
@@ -42,7 +42,7 @@ class Audit19Phase2PipelineTests(unittest.TestCase):
     def test_f04_f05_f07_bash32_dry_run_nccl_id_and_ddp_generation_resolution(self) -> None:
         # F07: Must succeed under macOS default /bin/bash (3.2) with nounset enabled!
         for cfg in (MINI_CFG, FULL_CFG):
-            with tempfile.TemporaryDirectory(prefix="tv_audit19_sh_") as td:
+            with tempfile.TemporaryDirectory(prefix="tv_phase2_sh_") as td:
                 wd = Path(td) / "work"
                 # F05: Simulate DDP `current_generation.json` pointing into gen_2 subdir
                 s1 = wd / "stage1_sft_lora"

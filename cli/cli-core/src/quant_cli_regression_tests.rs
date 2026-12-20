@@ -1,6 +1,6 @@
 #[test]
-fn audit19_q03_and_q08_cross_format_require_equal_and_workspace_logical_diff() {
-    let base = fresh_test_dir("audit19_q03_q08");
+fn cross_format_require_equal_and_workspace_logical_diff_regression() {
+    let base = fresh_test_dir("quant_cross_format_diff");
     let hf_dir = base.join("hf"); // generic name, NOT containing "deepseek"
     write_synthetic_ds41_snapshot(&hf_dir);
 
@@ -124,8 +124,8 @@ fn audit19_q03_and_q08_cross_format_require_equal_and_workspace_logical_diff() {
 }
 
 #[test]
-fn audit19_q01_q02_q04_q06_real_expert_replace_immutable_donor_and_output_alias_guard() {
-    let base = fresh_test_dir("audit19_q01_q02_q04_q06");
+fn real_expert_replace_immutable_donor_and_output_alias_guard_regression() {
+    let base = fresh_test_dir("quant_expert_replace_guard");
     let hf_dir = base.join("ds41_hf");
     fs::create_dir_all(&hf_dir).unwrap();
     let cfg = r#"{
@@ -425,8 +425,8 @@ fn audit19_q01_q02_q04_q06_real_expert_replace_immutable_donor_and_output_alias_
 }
 
 #[test]
-fn audit19_q07_rollback_invalidates_stale_staged_candidate_in_cli_state() {
-    let base = fresh_test_dir("audit19_q07");
+fn rollback_invalidates_stale_staged_candidate_in_cli_state_regression() {
+    let base = fresh_test_dir("quant_rollback_staged");
     let hf_a = base.join("hf_a");
     let hf_b = base.join("hf_b");
     write_synthetic_ds41_snapshot(&hf_a);

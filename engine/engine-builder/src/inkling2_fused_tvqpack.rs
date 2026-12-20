@@ -807,10 +807,9 @@ impl Inkling2FusedRuntime {
         self.ssd_kv.as_ref().map(Inkling2SsdKvCache::stats)
     }
 
-    /// Deterministic token IDs using bundled `HfJsonTokenizer` (or position-invariant word hash
-    /// for synthetic compact fixtures without `tokenizer.json`), bounded to `vocab_size`.
-    #[must_use]
-    pub fn tokenize_text(&self, text: &str) -> Vec<u32> {
+    /// Deterministic token IDs using bundled `HfJsonTokenizer` (failing closed on `Some(hf)`
+    /// errors; using FNV-1a fixture tokenization only when `tokenizer` is `None`).
+    pub fn tokenize_text(&self, text: &str) -> CoreResult<Vec<u32>> {
         let vocab = self.weights.spec.vocab_size.max(1);
         let max_tok = (self.weights.embed_tokens.len() / self.weights.spec.hidden_size.max(1))
             .saturating_sub(1);
@@ -870,7 +869,7 @@ impl Inkling2FusedRuntime {
 
     /// Pins Zone-A shared prefix in the epoch-bound causal Loop-1 L1 KV state cache (`J05`, `J19`).
     pub fn pin_zone_a_prefix_text(&self, prefix_text: &str) -> CoreResult<(Vec<u32>, usize)> {
-        let tokens = self.tokenize_text(prefix_text);
+        let tokens = self.tokenize_text(prefix_text)?;
         if tokens.is_empty() {
             return Ok((Vec::new(), 0));
         }
@@ -896,7 +895,7 @@ impl Inkling2FusedRuntime {
         zone_a_tokens: &[u32],
         zone_c_text: &str,
     ) -> CoreResult<Inkling2FusedLoop1Output> {
-        let zone_c_tokens = self.tokenize_text(zone_c_text);
+        let zone_c_tokens = self.tokenize_text(zone_c_text)?;
         let epoch = self.current_cache_epoch(1);
         let cached_sess = if !zone_a_tokens.is_empty() {
             self.zone_a_cache
@@ -1050,7 +1049,7 @@ impl Inkling2FusedRuntime {
         prompt: &str,
         mode: Inkling2WritebackEvalMode,
     ) -> CoreResult<Inkling2FusedForwardOutput> {
-        let tokens = self.tokenize_text(prompt);
+        let tokens = self.tokenize_text(prompt)?;
         self.forward_causal_tokens_with_mode(&tokens, mode)
     }
 
@@ -1354,7 +1353,7 @@ impl Inkling2FusedRuntime {
         } else {
             prompt
         };
-        let prompt_ids = self.tokenize_text(effective_prompt);
+        let prompt_ids = self.tokenize_text(effective_prompt)?;
         let prompt_tokens = prompt_ids.len().max(1);
         let ctx_limit = self.context_length();
         if prompt_tokens > ctx_limit || prompt_tokens.saturating_add(max_new) > ctx_limit {

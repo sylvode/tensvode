@@ -2,7 +2,7 @@
 //! expert packing/unpacking shared identically between Stage 0..4 training (`tv-train`) and
 //! Stage 5 fused standalone `TVQPACK` serving (`tv serve`).
 
-use tensvode_core_error::CoreResult;
+use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_traits::Tokenizer;
 use tensvode_loader_tokenizer::HfJsonTokenizer;
 
@@ -10,26 +10,32 @@ use crate::inkling2_native_bridge::Inkling2WorkingWeights;
 
 /// Tokenizes prompt text identically across Stage 0..4 training and Stage 5 `TVQPACK` serving.
 ///
-/// Uses the bundled HuggingFace `HfJsonTokenizer` when available; falls back to position-invariant
-/// lowercase word/subword FNV-1a token IDs ONLY for synthetic compact test fixtures without a
-/// `tokenizer.json`.
-#[must_use]
+/// When `Some(hf)` is supplied, encodes strictly through the bundled `HfJsonTokenizer` and fails
+/// closed on tokenizer errors or empty encoding for non-empty input (zero silent FNV fallback).
+/// Falls back to position-invariant lowercase word/subword FNV-1a token IDs ONLY when
+/// `tokenizer` is explicitly `None` (synthetic compact test fixtures without `tokenizer.json`).
 pub fn tokenize_inkling2_text(
     tokenizer: Option<&HfJsonTokenizer>,
     vocab_size: usize,
     max_tok: usize,
     text: &str,
-) -> Vec<u32> {
+) -> CoreResult<Vec<u32>> {
     let vocab = vocab_size.max(1);
-    if let Some(hf) = tokenizer
-        && let Ok(enc) = hf.encode_bytes(text.as_bytes(), Some(text))
-        && !enc.tokens.is_empty()
-    {
-        return enc
+    if let Some(hf) = tokenizer {
+        let enc = hf.encode_bytes(text.as_bytes(), Some(text))?;
+        if enc.tokens.is_empty() {
+            if text.is_empty() {
+                return Ok(vec![0]);
+            }
+            return Err(CoreError::Config(
+                "HfJsonTokenizer produced zero tokens for non-empty input (silent FNV fallback disabled)",
+            ));
+        }
+        return Ok(enc
             .tokens
             .into_iter()
             .map(|tid| ((tid.0 as usize) % vocab).min(max_tok) as u32)
-            .collect();
+            .collect());
     }
     let mut out = Vec::new();
     let mut cur = Vec::new();
@@ -60,7 +66,7 @@ pub fn tokenize_inkling2_text(
     if out.is_empty() {
         out.push(0);
     }
-    out
+    Ok(out)
 }
 
 /// Computes the mean token embedding vector over `tokens` from `weights.embed_tokens`.
@@ -308,4 +314,30 @@ pub(crate) fn read_f32_vec(raw: &[u8], cur: &mut usize) -> CoreResult<Vec<f32>> 
         out.push(v);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_inkling2_text_fails_closed_when_hf_tokenizer_returns_empty() {
+        // Minimal valid BPE HfJsonTokenizer with only "known" in vocab and no byte fallback/unk.
+        let tok_json = r#"{
+            "version": "1.0",
+            "model": { "type": "BPE", "vocab": { "a": 1 }, "merges": [] }
+        }"#;
+        let hf = HfJsonTokenizer::from_tokenizer_json_bytes(tok_json.as_bytes()).unwrap();
+        let ok_res = tokenize_inkling2_text(Some(&hf), 1024, 1023, "a").unwrap();
+        assert_eq!(ok_res, vec![1]);
+        let err_res = tokenize_inkling2_text(Some(&hf), 1024, 1023, "z");
+        assert!(
+            err_res.is_err(),
+            "Some(hf) must fail closed on empty/error encoding instead of FNV fallback"
+        );
+        // Explicit None fixture path still produces deterministic non-empty tokens
+        let fx = tokenize_inkling2_text(None, 1024, 1023, "fixture prompt").unwrap();
+        assert!(!fx.is_empty());
+    }
 }

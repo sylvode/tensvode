@@ -1382,7 +1382,7 @@ mod merge_tests {
     }
 
     #[test]
-    fn audit19_t10_parallel_lora_merge_rejects_f32_overflow_without_mutating_weights() {
+    fn parallel_lora_merge_rejects_f32_overflow_without_mutating_weights() {
         // Overflow counterexample: finite 1e20 inputs, rank=9, 32x1025 -> overflows f32!
         let (in_f, out_f, rank) = (32_usize, 1025_usize, 9_usize);
         let orig = vec![0.25_f32; in_f * out_f];

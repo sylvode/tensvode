@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use tensvode_core_error::{CoreError, CoreResult};
 
-/// Non-ordered evidence domain classification (`U04`, §10).
+/// Non-ordered evidence domain classification.
 ///
 /// Deliberately does NOT derive `Ord`/`PartialOrd` so callers must match `EvidenceDomain`
 /// explicitly rather than comparing enum discriminants.
@@ -160,7 +160,7 @@ pub fn require_measured_winner_evidence(record: &TrialEvidenceRecord) -> CoreRes
     let audit = validate_evidence_for_winner(record);
     if !audit.eligible_as_measured_winner {
         return Err(CoreError::ArtifactVerify(
-            "trial evidence rejected by U04 evidence domain isolation gate",
+            "trial evidence rejected by evidence domain isolation gate",
         ));
     }
     Ok(())

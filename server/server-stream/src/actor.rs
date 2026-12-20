@@ -1561,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn audit19_r01_r02_r03_r04_actor_interrupt_replay_atomic_update_and_1m_ceiling() {
+    fn actor_interrupt_replay_atomic_update_and_1m_ceiling() {
         let mut actor = RealtimeSessionActor::new(RealtimeSessionConfig::default());
         let _ = actor.mark_ready("tok", 1200).unwrap();
 

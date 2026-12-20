@@ -1280,9 +1280,8 @@ mod tests {
     }
 
     #[test]
-    fn audit19_t03_t04_g04_distinct_sft_grpo_ppo_frozen_and_dpo_rejected_beta_sensitivity() {
-        let root =
-            std::env::temp_dir().join(format!("tv_audit19_t03_t04_g04_{}", std::process::id()));
+    fn distinct_sft_grpo_ppo_frozen_and_dpo_rejected_beta_sensitivity() {
+        let root = std::env::temp_dir().join(format!("tv_rl_sensitivity_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let hf_dir = root.join("hf");
         write_tiny_2layer_hf(&hf_dir);

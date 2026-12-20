@@ -736,7 +736,7 @@ mod utf8_stream_tests {
     use super::Utf8TokenStreamDecoder;
 
     #[test]
-    fn audit19_r06_utf8_stream_decoder_preserves_multitoken_georgian_and_cjk_emoji() {
+    fn utf8_stream_decoder_preserves_multitoken_georgian_and_cjk_emoji() {
         // Georgian `ჭ` (U+10ED) = [0xE1, 0x83, 0xAD], split across two BPE tokens [0xE1, 0x83] + [0xAD]
         // Emoji `🚀` (U+1F680) = [0xF0, 0x9F, 0x9A, 0x80], split across 3 tokens
         // CJK `中` (U+4E2D) = [0xE4, 0xB8, 0xAD], split 1 + 2 bytes

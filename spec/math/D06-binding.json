@@ -1,10 +1,18 @@
 {
-  "schema": "tv-math-binding/v1",
+  "schema": "tv.math.binding.v1",
   "direction": "D06",
   "spec": "spec/math/D06.json",
   "production_consumers": [
-    {"crate": "tensvode-quant-recovery", "file": "quant/quant-recovery/src/correction.rs", "symbol": "correction_fit_with_diagnostics"},
-    {"crate": "tensvode-trainer-cli", "file": "trainer/trainer-cli/src/quant_recover_cmd.rs", "symbol": "LayerRecoveryReceipt"}
+    {
+      "crate": "tensvode-quant-recovery",
+      "file": "quant/quant-recovery/src/correction.rs",
+      "symbol": "correction_fit_with_diagnostics"
+    },
+    {
+      "crate": "tensvode-trainer-cli",
+      "file": "trainer/trainer-cli/src/quant_recover_cmd.rs",
+      "symbol": "LayerRecoveryReceipt"
+    }
   ],
   "negative_controls": [
     "size_129_orthogonal_row0_does_not_trap_power_iter",

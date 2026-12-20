@@ -190,9 +190,9 @@ fn log_softmax_f64(logits: &[f32], dst_log_probs: &mut [f64]) -> CoreResult<usiz
     for &v in logits {
         sum_exp += (f64::from(v) - max_val).exp();
     }
-    let lse = max_val + sum_exp.ln();
+    let log_sum_shifted = sum_exp.ln();
     for (dst, &v) in dst_log_probs.iter_mut().zip(logits.iter()) {
-        *dst = f64::from(v) - lse;
+        *dst = (f64::from(v) - max_val) - log_sum_shifted;
     }
     Ok(argmax)
 }

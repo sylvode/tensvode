@@ -441,8 +441,11 @@ fn row_log_softmax(row: &[f32], inv_temp: f64) -> (Vec<f64>, Vec<f64>) {
         .iter()
         .map(|&x| (f64::from(x) * inv_temp - max_v).exp())
         .sum();
-    let lse = max_v + sum_exp.ln();
-    let lp: Vec<f64> = row.iter().map(|&x| f64::from(x) * inv_temp - lse).collect();
+    let log_sum_shifted = sum_exp.ln();
+    let lp: Vec<f64> = row
+        .iter()
+        .map(|&x| (f64::from(x) * inv_temp - max_v) - log_sum_shifted)
+        .collect();
     let p: Vec<f64> = lp.iter().map(|&v| v.exp()).collect();
     (lp, p)
 }

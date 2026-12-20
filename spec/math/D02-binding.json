@@ -1,10 +1,18 @@
 {
-  "schema": "tv-math-binding/v1",
+  "schema": "tv.math.binding.v1",
   "direction": "D02",
   "spec": "spec/math/D02.json",
   "production_consumers": [
-    {"crate": "tensvode-quant-codec", "file": "quant/quant-codec/src/float_cast.rs", "symbol": "cast_f32_to_bits_with_policy"},
-    {"crate": "tensvode-engine-builder", "file": "engine/engine-builder/src/inkling2_native_bridge.rs", "symbol": "decode_modelopt_nvfp4_to_f32"}
+    {
+      "crate": "tensvode-quant-codec",
+      "file": "quant/quant-codec/src/float_cast.rs",
+      "symbol": "cast_f32_to_bits_with_policy"
+    },
+    {
+      "crate": "tensvode-engine-builder",
+      "file": "engine/engine-builder/src/inkling2_native_bridge.rs",
+      "symbol": "decode_modelopt_nvfp4_to_f32"
+    }
   ],
   "negative_controls": [
     "fp4_non_finite_rejected",

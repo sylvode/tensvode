@@ -1100,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn audit19_g02_fp16_rne_and_small_scale_parity_exact() {
+    fn cuda_fp16_rne_and_small_scale_parity_exact() {
         let cases: &[f32] = &[
             0.0,
             0.05468_f32,

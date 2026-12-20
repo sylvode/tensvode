@@ -14,10 +14,8 @@
         "PaperLib/NumericalAnalysis/NeuralNetwork/CompGraph.lean",
         "PaperLib/Optimization/FirstOrder/Adam.lean"
       ],
-      "replayed_ids": [
-        "M10",
-        "M23"
-      ]
+      "replayed_ids": [],
+      "local_replay_status": "source_checked_only_no_in_repo_paperlib_build"
     },
     "paperlib_locked_release": {
       "repo": "google-deepmind/formal-papers",
@@ -54,7 +52,7 @@
         "proposal_partition",
         "all_target",
         "all_proposal",
-        "reject_eq_fixup"
+        "correction_budget"
       ],
       "property_count": 5,
       "evidence_level": "local_lean_prototype_replayable",
@@ -67,14 +65,66 @@
       "direction": "D12",
       "sha256": "cd71bb506d9611a3f8eaf15c13d27a8f6d881837b8f8cd1b8f0e544e0e3f97dc",
       "properties": [
-        "strict_requires_enough",
-        "shrink_le_config",
-        "shrink_le_avail",
-        "shrink_pos"
+        "count",
+        "positive",
+        "available",
+        "compatible"
       ],
       "property_count": 4,
       "evidence_level": "local_lean_prototype_replayable",
       "proof_boundary": "Discrete expert count bounds for strict vs shrink top-k routing policies; does not formalize tie-break weights or tensor loads.",
+      "certifies_implementation": false
+    },
+    {
+      "id": "TV-L04",
+      "path": "formal/tv/TVStateTickCAS.lean",
+      "direction": "D23",
+      "sha256": "c115741dbbe89dc8d56ebe11c565b74c651fc0a63527079d68dd6a7a38fb585d",
+      "properties": [
+        "zero_probe_preserves_rev",
+        "stale_rejected_without_mutation",
+        "accepted_rev_monotone",
+        "act_escalate_exclusive"
+      ],
+      "property_count": 4,
+      "evidence_level": "local_lean_prototype_replayable",
+      "proof_boundary": "Discrete StateTick frame_rev CAS monotonicity, frame_rev=0 idempotency, and act-vs-escalate exclusivity; does not formalize HTTP framing or floating-point logits.",
+      "certifies_implementation": false
+    },
+    {
+      "id": "TV-L05",
+      "path": "formal/tv/TVQuantBudget.lean",
+      "direction": "D01",
+      "sha256": "7837739eb50dda98c110b4e22c107a95eaa46f53d3060030486bc0020cde7b88",
+      "properties": [
+        "q4_group_bytes_exact",
+        "q2_group_bytes_exact",
+        "q2_strictly_smaller_than_q4",
+        "mixed_slab_bounded_by_all_q4",
+        "mixed_slab_additive",
+        "q4_packed_bits_per_group",
+        "q2_packed_bits_per_group"
+      ],
+      "property_count": 7,
+      "evidence_level": "local_lean_prototype_replayable",
+      "proof_boundary": "Discrete Group-32 TVQPACK packed byte accounting (Q4=18 B/group, Q2=10 B/group) and mixed-slab additivity; does not formalize IEEE-754 rounding or GPU alignment padding.",
+      "certifies_implementation": false
+    },
+    {
+      "id": "TV-L06",
+      "path": "formal/tv/TVGradNorm.lean",
+      "direction": "D20",
+      "sha256": "c602d24c3b05125b7c05934d2e0556b70597af3c94aab8fb0d357e24ce4d11e5",
+      "properties": [
+        "sqSum_append",
+        "orthogonal_eq_concat_sqSum",
+        "double_count_strictly_inflates",
+        "canonical_d20_exact_20",
+        "canonical_d20_buggy_28"
+      ],
+      "property_count": 5,
+      "evidence_level": "local_lean_prototype_replayable",
+      "proof_boundary": "Discrete natural-number squared-norm additivity across sharded and single-counted replicated parameters; does not formalize IEEE-754 summation rounding or NCCL collectives.",
       "certifies_implementation": false
     }
   ],
@@ -192,7 +242,7 @@
           "D03"
         ],
         "target_symbols": [
-          "cpu/cpu-scalar/src/lib.rs::tiled_matmul_f32"
+          "cpu/cpu-matmul/src/lib.rs::tiled_matmul_f32"
         ],
         "runtime_usage": "核验双轴投影重排与因子化执行，明确双索引次序"
       },
@@ -254,7 +304,7 @@
         ],
         "target_symbols": [
           "cpu/cpu-scalar/src/lib.rs::matmul_f32",
-          "cpu/cpu-scalar/src/lib.rs::tiled_matmul_f32"
+          "cpu/cpu-matmul/src/lib.rs::tiled_matmul_f32"
         ],
         "runtime_usage": "对同类分块点积建立逐例误差预算，加入相消与极端量级样例"
       },
@@ -286,7 +336,7 @@
           "D23"
         ],
         "target_symbols": [
-          "core/core-dtype/src/lib.rs",
+          "core/core-dtype/src/lib.rs::f32_to_f16",
           "benchmark/bench-correctness/src/decode_gate.rs::NumericToleranceBudget"
         ],
         "runtime_usage": "按转换、乘除次数和精度记录算子预算，检测错误精度选择"
@@ -383,8 +433,10 @@
         "runtime_usage": "把可证明的单节点恒等变换提升为整图回归规则，检查优化前后的中间结果"
       },
       "proof_boundary": "抽样相同达不到全称前提，近似融合与隐式副作用另验",
-      "extra_axioms": [],
-      "evidence_level": "paperlib_leanchecker_replayed",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
       "certifies_implementation": false
     },
     {
@@ -437,7 +489,7 @@
           "D12"
         ],
         "target_symbols": [
-          "engine/engine-builder/src/ds41_real_forward/moe_dispatch.rs::is_routed_expert_present"
+          "engine/engine-builder/src/ds41_real_forward/moe_dispatch.rs::select_routed_experts_checked"
         ],
         "runtime_usage": "用小 ReLU 参考网络比较逐层实测误差与理论上界"
       },
@@ -467,7 +519,7 @@
           "D04"
         ],
         "target_symbols": [
-          "model/model-norm/src/lib.rs"
+          "model/model-norm/src/lib.rs::RmsNormLayer"
         ],
         "runtime_usage": "用于检查归一化轴、分块均值与偏置混入，实测时选有限且可表示的偏移"
       },
@@ -651,7 +703,7 @@
           "D14"
         ],
         "target_symbols": [
-          "autodiff/autodiff-check/src/lib.rs::multi_root_vjp"
+          "autodiff/autodiff-grad/src/lib.rs::multi_root_vjp"
         ],
         "runtime_usage": "用小矩阵显式雅可比校验 VJP，再加 JVP 与 VJP 内积一致性测试"
       },
@@ -681,7 +733,7 @@
           "D14"
         ],
         "target_symbols": [
-          "autodiff/autodiff-grad/src/lib.rs"
+          "autodiff/autodiff-grad/src/lib.rs::backward"
         ],
         "runtime_usage": "检查权重和偏置梯度的展平次序、转置与冻结参数映射"
       },
@@ -777,8 +829,10 @@
         "runtime_usage": "用微小、零和异号梯度检验首步偏差修正、ε 位置及计数器起点"
       },
       "proof_boundary": "不能推出 AdamW 衰减、断点恢复正确或训练收敛",
-      "extra_axioms": [],
-      "evidence_level": "paperlib_leanchecker_replayed",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
       "certifies_implementation": false
     },
     {
@@ -802,7 +856,7 @@
         ],
         "target_symbols": [
           "distillation/distillation-kl/src/lib.rs::chunked_vocab_kl_loss_and_grad",
-          "runtime/runtime-executor/src/lib.rs::verify_speculative_chain_with_draws"
+          "decode/decode-verify/src/lib.rs::verify_speculative_chain_with_draws"
         ],
         "runtime_usage": "蒸馏和采样评测要报告参考支持集被截掉的情况，区分平滑前后指标"
       },
@@ -865,7 +919,7 @@
         ],
         "target_symbols": [
           "distillation/distillation-feature/src/repr_health.rs::SiteReprHealthReport",
-          "trainer/trainer-eval/src/modular_ablation.rs"
+          "trainer/trainer-eval/src/modular_ablation.rs::ModularAblationEvaluator"
         ],
         "runtime_usage": "核对多卡统计合并，设各卡样本数不同且单卡内为常数"
       },
@@ -927,7 +981,7 @@
           "D24"
         ],
         "target_symbols": [
-          "engine/engine-builder/src/vision_image.rs::fft_radix2_in_place"
+          "engine/engine-builder/src/multimodal_av.rs::fft_radix2_in_place"
         ],
         "runtime_usage": "语音和频域前端使用脉冲、单频与随机向量对照直接 DFT 并做往返"
       },

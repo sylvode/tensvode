@@ -1351,7 +1351,7 @@ mod tests {
     }
 
     #[test]
-    fn audit19_t09_apply_multi_lora_is_atomic_when_second_target_has_bad_dims() {
+    fn apply_multi_lora_is_atomic_when_second_target_has_bad_dims() {
         let mut model = HybridSecurityModel::deterministic_tier0_fixture();
         let key0 = "gqa_blocks.0.o_proj";
         let key1 = "gqa_blocks.0.q_proj";

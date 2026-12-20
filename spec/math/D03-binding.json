@@ -1,11 +1,23 @@
 {
-  "schema": "tv-math-binding/v1",
+  "schema": "tv.math.binding.v1",
   "direction": "D03",
   "spec": "spec/math/D03.json",
   "production_consumers": [
-    {"crate": "tensvode-cpu-matmul", "file": "cpu/cpu-matmul/src/lib.rs", "symbol": "tiled_matmul_f32"},
-    {"crate": "tensvode-cpu-core", "file": "cpu/cpu-core/src/lib.rs", "symbol": "CpuBackend::matmul_f32_with_ids"},
-    {"crate": "tensvode-cpu-bench", "file": "cpu/cpu-bench/src/lib.rs", "symbol": "bench_tiled_gemm_f32"}
+    {
+      "crate": "tensvode-cpu-matmul",
+      "file": "cpu/cpu-matmul/src/lib.rs",
+      "symbol": "tiled_matmul_f32"
+    },
+    {
+      "crate": "tensvode-cpu-core",
+      "file": "cpu/cpu-core/src/lib.rs",
+      "symbol": "CpuBackend::matmul_f32_with_ids"
+    },
+    {
+      "crate": "tensvode-cpu-bench",
+      "file": "cpu/cpu-bench/src/lib.rs",
+      "symbol": "bench_tiled_gemm_f32"
+    }
   ],
   "negative_controls": [
     "failing_simd_dot_propagates_error",

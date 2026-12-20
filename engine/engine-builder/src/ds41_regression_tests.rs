@@ -1,5 +1,5 @@
 #[test]
-fn audit19_d01_d02_d03_d05_ds41_partial_truncate_wraparound_video_and_retryable_snapshot() {
+fn ds41_partial_truncate_wraparound_video_and_retryable_snapshot_regression() {
     use crate::realtime_session::Ds41RealtimeSession;
     use std::sync::Arc;
     use tensvode_core_error::RealtimeErrorCode;
@@ -7,7 +7,7 @@ fn audit19_d01_d02_d03_d05_ds41_partial_truncate_wraparound_video_and_retryable_
     use tensvode_engine_core::{RealtimeDecodeOptions, RealtimeModelSession, StreamInputChunk};
 
     let gen_script = find_synthetic_generator();
-    let hf_dir = temp_dir("audit19_d01_d02_d03_d05");
+    let hf_dir = temp_dir("ds41_partial_truncate_wraparound");
     let status = Command::new(find_python3())
         .arg(&gen_script)
         .arg("--out")

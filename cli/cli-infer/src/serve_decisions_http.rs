@@ -1494,7 +1494,7 @@ mod tests {
     }
 
     #[test]
-    fn audit19_p01_p02_p03_p05_negative_controls_fail_closed_and_exact_logprobs() {
+    fn serve_decisions_negative_controls_fail_closed_and_exact_logprobs() {
         // P01 + P02: Unsupported backend (Mock) must FAIL CLOSED, never returning 0.92/0.78 or
         // deterministic_action_embedding(prompt).
         let mock_backend = ServeBackend::Mock(Box::new(|_p, _m, _t| {

@@ -1530,7 +1530,7 @@ mod tests {
     }
 
     #[test]
-    fn audit19_g03_row_target_logprob_separates_max_and_sum_shared_memory() {
+    fn cuda_row_target_logprob_separates_max_and_sum_shared_memory() {
         let src = crate::cuda_resident_prefill_src::CUDA_RESIDENT_PREFILL_SM70_SOURCE;
         let Some(idx) = src.find("tv_cuda_row_target_logprob_f32") else {
             panic!("kernel symbol present");

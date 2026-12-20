@@ -1,5 +1,5 @@
-//! Strict `tv bench tune <plan|run|compare|verify|export|status>` CLI entrypoint (`U01`, `U04`,
-//! `U20`, `U22`, `U27`) with zero silent smoke fallback and quant-receipt cross-verification.
+//! Strict `tv bench tune <plan|run|compare|verify|export|status>` CLI entrypoint
+//! with zero silent smoke fallback and quant-receipt cross-verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

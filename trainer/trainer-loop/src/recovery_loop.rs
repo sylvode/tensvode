@@ -1292,8 +1292,11 @@ fn log_softmax_f64(logits: &[f32], temp: f32) -> CoreResult<Vec<f64>> {
         scaled.push(s);
     }
     let sum_exp: f64 = scaled.iter().map(|&s| (s - max_v).exp()).sum();
-    let lse = max_v + sum_exp.ln();
-    Ok(scaled.into_iter().map(|s| s - lse).collect())
+    let log_sum_shifted = sum_exp.ln();
+    Ok(scaled
+        .into_iter()
+        .map(|s| (s - max_v) - log_sum_shifted)
+        .collect())
 }
 
 fn validate_recovery_example(

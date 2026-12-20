@@ -219,8 +219,24 @@ pub fn reduce_cp_valid_denominator(
     local_valid_tokens: usize,
     cp_comm: &dyn CollectiveCommunicator,
 ) -> CoreResult<usize> {
-    let sum = cp_comm.all_reduce_sum_f64(&[local_valid_tokens as f64])?[0];
-    Ok(sum.round() as usize)
+    let reduced = cp_comm.all_reduce_sum_f64(&[local_valid_tokens as f64])?;
+    let Some(&sum) = reduced.first() else {
+        return Err(CoreError::NumericalFault(
+            "reduce_cp_valid_denominator received empty collective output",
+        ));
+    };
+    if !sum.is_finite() || sum < 0.0 || sum > (usize::MAX as f64) {
+        return Err(CoreError::NumericalFault(
+            "reduce_cp_valid_denominator received non-finite, negative, or overflowing sum",
+        ));
+    }
+    let rounded = sum.round();
+    if (sum - rounded).abs() > 1e-6 {
+        return Err(CoreError::NumericalFault(
+            "reduce_cp_valid_denominator received non-integer token count",
+        ));
+    }
+    Ok(rounded as usize)
 }
 
 #[cfg(test)]
@@ -359,5 +375,43 @@ mod tests {
         // Out-of-bounds rank and overflow rejected
         assert!(cp_row_partition_checked(5, 4, 3, 3).is_err());
         assert!(cp_row_partition_checked(usize::MAX, 4, 0, 2).is_err());
+    }
+
+    #[test]
+    fn reduce_cp_valid_denominator_validates_sum_and_rejects_faults() {
+        struct FixedF64Comm(Vec<f64>);
+        impl CollectiveCommunicator for FixedF64Comm {
+            fn rank(&self) -> usize {
+                0
+            }
+            fn world_size(&self) -> usize {
+                2
+            }
+            fn all_reduce_sum_f32(&self, local: &[f32]) -> CoreResult<Vec<f32>> {
+                Ok(local.to_vec())
+            }
+            fn all_reduce_sum_f64(&self, _local: &[f64]) -> CoreResult<Vec<f64>> {
+                Ok(self.0.clone())
+            }
+            fn all_reduce_min_u32(&self, local: u32) -> CoreResult<u32> {
+                Ok(local)
+            }
+            fn all_gather_f32(&self, local: &[f32]) -> CoreResult<Vec<f32>> {
+                Ok(local.to_vec())
+            }
+            fn reduce_scatter_sum_f32(&self, full: &[f32]) -> CoreResult<Vec<f32>> {
+                Ok(full.to_vec())
+            }
+        }
+
+        let ok_comm = FixedF64Comm(vec![1024.0]);
+        assert_eq!(reduce_cp_valid_denominator(512, &ok_comm).unwrap(), 1024);
+
+        // Negative controls: NaN, Inf, negative, fractional, empty MUST fail closed
+        assert!(reduce_cp_valid_denominator(10, &FixedF64Comm(vec![f64::NAN])).is_err());
+        assert!(reduce_cp_valid_denominator(10, &FixedF64Comm(vec![f64::INFINITY])).is_err());
+        assert!(reduce_cp_valid_denominator(10, &FixedF64Comm(vec![-1.0])).is_err());
+        assert!(reduce_cp_valid_denominator(10, &FixedF64Comm(vec![12.5])).is_err());
+        assert!(reduce_cp_valid_denominator(10, &FixedF64Comm(vec![])).is_err());
     }
 }

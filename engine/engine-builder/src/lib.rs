@@ -122,6 +122,7 @@ pub mod lora_adapter;
     clippy::chunks_exact_to_as_chunks
 )]
 pub mod lora_v2;
+pub mod math_vectors;
 #[cfg_attr(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
     allow(dead_code)

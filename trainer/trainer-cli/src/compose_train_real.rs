@@ -1465,7 +1465,7 @@ mod tests {
     }
 
     #[test]
-    fn audit19_t06_t07_jev_mor_v2_checkpoint_resume_parity_and_adapter_identity_binding() {
+    fn jev_mor_v2_checkpoint_resume_parity_and_adapter_identity_binding() {
         use super::{
             ArtifactIndex, ComposeFamilyId, CoreError, DecisionStepRecord, ExtractedFeatureRow,
             REAL_OBSERVER_SPEC, compute_adapter_dir_sha256, extract_real_model_features,
@@ -1511,7 +1511,7 @@ mod tests {
         assert_eq!(h20.domain_weight, h10_resumed.domain_weight);
 
         // T07: Adapter digest changes observer_spec_digest so adapted features cannot cross-load with base!
-        let tmp = std::env::temp_dir().join(format!("tv_audit19_t07_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("tv_jev_mor_resume_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let adp_a = tmp.join("adp_a");
         let adp_b = tmp.join("adp_b");

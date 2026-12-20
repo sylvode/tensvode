@@ -3,31 +3,61 @@ fn sigmoid_f32(x: f32) -> f32 {
 }
 
 fn rms_norm_no_gamma(x: &[f32], eps: f32) -> Vec<f32> {
-    let mut sum_sq = 0.0_f32;
-    for &v in x {
-        sum_sq += v * v;
+    if x.is_empty() {
+        return Vec::new();
     }
-    let inv = 1.0_f32 / (sum_sq / (x.len() as f32) + eps).sqrt();
+    let mut sum_sq = 0.0_f64;
+    for &v in x {
+        let vf = f64::from(v);
+        sum_sq += vf * vf;
+    }
+    let mean_sq = sum_sq / (x.len() as f64);
+    let denom = (mean_sq + f64::from(eps.max(0.0))).sqrt();
+    let inv = if denom.is_finite() && denom > 0.0 {
+        (1.0_f64 / denom) as f32
+    } else {
+        0.0_f32
+    };
     x.iter().map(|&v| v * inv).collect()
 }
 
 fn rms_norm_no_gamma_in_place(x: &mut [f32], eps: f32) {
-    let mut sum_sq = 0.0_f32;
-    for &v in x.iter() {
-        sum_sq += v * v;
+    if x.is_empty() {
+        return;
     }
-    let inv = 1.0_f32 / (sum_sq / (x.len() as f32) + eps).sqrt();
+    let mut sum_sq = 0.0_f64;
+    for &v in x.iter() {
+        let vf = f64::from(v);
+        sum_sq += vf * vf;
+    }
+    let mean_sq = sum_sq / (x.len() as f64);
+    let denom = (mean_sq + f64::from(eps.max(0.0))).sqrt();
+    let inv = if denom.is_finite() && denom > 0.0 {
+        (1.0_f64 / denom) as f32
+    } else {
+        0.0_f32
+    };
     for v in x.iter_mut() {
         *v *= inv;
     }
 }
 
 fn rms_norm_with_weight(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-    let mut sum_sq = 0.0_f32;
-    for &v in x {
-        sum_sq += v * v;
+    if x.is_empty() {
+        return Vec::new();
     }
-    let inv = 1.0_f32 / (sum_sq / (x.len() as f32) + eps).sqrt();
+    let mut sum_sq = 0.0_f64;
+    for &v in x {
+        let vf = f64::from(v);
+        sum_sq += vf * vf;
+    }
+    let mean_sq = sum_sq / (x.len() as f64);
+    let denom = (mean_sq + f64::from(eps.max(0.0))).sqrt();
+    let inv = if denom.is_finite() && denom > 0.0 {
+        (1.0_f64 / denom) as f32
+    } else {
+        0.0_f32
+    };
     x.iter()
         .zip(w.iter())
         .map(|(&v, &wv)| v * inv * wv)
@@ -40,13 +70,15 @@ fn l2_clip_scaled_in_place(v: &mut [f32], scale: Option<&[f32]>, threshold: f32)
             *x *= s;
         }
     }
-    let mut sum_sq = 0.0_f32;
+    let mut sum_sq = 0.0_f64;
     for &x in v.iter() {
-        sum_sq += x * x;
+        let xf = f64::from(x);
+        sum_sq += xf * xf;
     }
     let norm = sum_sq.sqrt();
-    if norm > threshold {
-        let factor = threshold / norm;
+    let thr = f64::from(threshold);
+    if norm.is_finite() && norm > thr && norm > 0.0 {
+        let factor = (thr / norm) as f32;
         for x in v.iter_mut() {
             *x *= factor;
         }
@@ -91,20 +123,30 @@ fn mix_depth(
             max_s = cur_s;
         }
 
-        let mut sum_e = 0.0_f32;
-        for s in &mut scores {
-            *s = (*s - max_s).exp();
-            sum_e += *s;
+        let mut sum_e = 0.0_f64;
+        let mut exps = vec![0.0_f64; n_states];
+        for (slot, &s) in exps.iter_mut().zip(scores.iter()) {
+            let e = if s.is_finite() && max_s.is_finite() {
+                (f64::from(s) - f64::from(max_s)).exp()
+            } else {
+                0.0_f64
+            };
+            *slot = e;
+            sum_e += e;
         }
-        let inv_sum = 1.0_f32 / sum_e;
+        let inv_sum = if sum_e.is_finite() && sum_e > 0.0 {
+            1.0_f64 / sum_e
+        } else {
+            0.0_f64
+        };
         let mut acc = vec![0.0_f32; n_embd];
         for (i, st) in blocks_norm.iter().enumerate() {
-            let w = scores[i] * inv_sum;
+            let w = (exps[i] * inv_sum) as f32;
             for (dst, &sv) in acc.iter_mut().zip(st.iter()) {
                 *dst += w * sv;
             }
         }
-        let w_cur = scores[n_states - 1] * inv_sum;
+        let w_cur = (exps[n_states - 1] * inv_sum) as f32;
         for (dst, &sv) in acc.iter_mut().zip(cur_norm.iter()) {
             *dst += w_cur * sv;
         }
@@ -168,12 +210,17 @@ fn select_top_k_sigmoid(
 }
 
 fn argmax_f32(values: &[f32]) -> u32 {
+    if values.is_empty() {
+        return 0;
+    }
     let mut best_idx = 0_usize;
     let mut best_val = f32::NEG_INFINITY;
+    let mut found_finite = false;
     for (i, &v) in values.iter().enumerate() {
-        if v > best_val {
+        if v.is_finite() && (!found_finite || v > best_val) {
             best_val = v;
             best_idx = i;
+            found_finite = true;
         }
     }
     best_idx as u32
