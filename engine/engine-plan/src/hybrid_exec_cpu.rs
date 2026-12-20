@@ -268,7 +268,7 @@ impl HybridCpuExecutor {
         let mut computed_logits: Option<Vec<f32>> = None;
         let mut computed_final_hidden: Option<Vec<f32>> = None;
         let mut named_outputs: BTreeMap<String, Vec<f32>> = BTreeMap::new();
-        let mut wb_tracker = WritebackPassTracker::new();
+        // Per-token writeback trackers are instantiated inside the loop below (J20).
         let mut ctx = ExecutionContext::eager();
 
         // Precompute token embedding once if any node reads directly from `token_ids`.
@@ -680,11 +680,21 @@ impl HybridCpuExecutor {
                             .cloned()
                             .unwrap_or_else(|| writeback.site_id.site_name.clone()),
                     };
-                    let stride = writeback.delta.len().max(1);
-                    for tok_slice in h.chunks_exact_mut(stride) {
-                        let _ = wb_tracker.try_apply(writeback, tok_slice, &actual_site, 1.0)?;
+                    let stride = writeback.delta.len();
+                    if stride == 0 || !h.len().is_multiple_of(stride) {
+                        return Err(CoreError::InvalidLayout(
+                            "writeback delta dimension does not divide hidden tensor length",
+                        ));
                     }
-                    override_applied = true;
+                    let mut applied_tokens = 0_usize;
+                    for tok_slice in h.chunks_exact_mut(stride) {
+                        // Reset per token so each token gets exact once-per-site application.
+                        let mut tok_tracker = WritebackPassTracker::new();
+                        if tok_tracker.try_apply(writeback, tok_slice, &actual_site, 1.0)? {
+                            applied_tokens += 1;
+                        }
+                    }
+                    override_applied = applied_tokens > 0;
                     let p_bytes = node_override.map_or(0, NodeOperatorOverride::param_bytes);
                     (h, None, p_bytes)
                 }

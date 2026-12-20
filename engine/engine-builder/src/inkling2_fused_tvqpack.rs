@@ -86,6 +86,33 @@ pub enum Inkling2WritebackEvalMode {
     PerturbedJevHead { delta: f32 },
 }
 
+/// Explicit per-backend capability declaration (`J22`). Unverified combinations return
+/// `false` / `CoreError::Unsupported` instead of silently diverging.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inkling2BackendCapabilities {
+    pub backend_kind: String,
+    pub causal_loop1_h1: bool,
+    pub resident_gpu_loop1: bool,
+    pub resident_gpu_causal_decode: bool,
+    pub variable_depth: bool,
+    pub dspark_speculative: bool,
+    pub kv_ssd_paging: bool,
+    pub writeback_single_step: bool,
+    pub writeback_batch_prefill: bool,
+    pub writeback_spec_verify: bool,
+}
+
+/// Cache epoch key binding model, adapter, head, writeback, depth, and generation so equal-length
+/// prefixes across model/head/depth switches never collide (`J19`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FusedCacheEpochKey {
+    pub payload_sha256: String,
+    pub adapter_sha256: String,
+    pub head_sha256: String,
+    pub depth: usize,
+    pub generation: u64,
+}
+
 /// Output of a fused Loop-1 hidden extraction with Zone-A prefix reuse (Aura `fc12a72` compatible).
 #[derive(Clone, Debug)]
 pub struct Inkling2FusedLoop1Output {
@@ -94,6 +121,8 @@ pub struct Inkling2FusedLoop1Output {
     pub prompt_tokens: usize,
     pub cached_prefix_tokens: usize,
     pub loop_passes_executed: u8,
+    pub feature_mode: &'static str,
+    pub layers_executed: usize,
 }
 
 /// Output of a fused Loop-1 -> Loop-2/3 forward pass with embedded JEV decision + writeback.
@@ -251,7 +280,8 @@ pub struct Inkling2FusedRuntime {
     payload_sha256: String,
     verified_payload_bytes: usize,
     parent_reads: AtomicUsize,
-    zone_a_cache: Mutex<HashMap<Vec<u32>, Vec<f32>>>,
+    zone_a_cache: Mutex<HashMap<(FusedCacheEpochKey, Vec<u32>), Inkling2CausalDecodeSession>>,
+    cache_generation: AtomicUsize,
     ssd_kv: Option<Inkling2SsdKvCache>,
 }
 
@@ -465,6 +495,7 @@ impl Inkling2FusedRuntime {
             verified_payload_bytes,
             parent_reads: AtomicUsize::new(0),
             zone_a_cache: Mutex::new(HashMap::new()),
+            cache_generation: AtomicUsize::new(1),
             ssd_kv,
         })
     }
@@ -572,63 +603,142 @@ impl Inkling2FusedRuntime {
         tokenize_inkling2_text(self.tokenizer.as_ref(), vocab, max_tok, text)
     }
 
-    /// Pins Zone-A shared prefix in the L1 KV state cache for Aura `fc12a72` `StateTick` reuse.
+    /// Returns the explicit capability declaration for this fused runtime (`J22`).
+    #[must_use]
+    pub fn backend_capabilities(&self) -> Inkling2BackendCapabilities {
+        #[cfg(feature = "cuda")]
+        let (res_l1, res_dec) = (self.cuda_loop1.is_some(), self.cuda_causal.is_some());
+        #[cfg(not(feature = "cuda"))]
+        let (res_l1, res_dec) = (false, false);
+        Inkling2BackendCapabilities {
+            backend_kind: if res_dec {
+                "cuda-resident-tvqpack".to_string()
+            } else {
+                "cpu-tvqpack".to_string()
+            },
+            causal_loop1_h1: true,
+            resident_gpu_loop1: res_l1,
+            resident_gpu_causal_decode: res_dec,
+            variable_depth: false,
+            dspark_speculative: false,
+            kv_ssd_paging: self.ssd_kv.is_some(),
+            writeback_single_step: self.embedded_writeback.is_some(),
+            writeback_batch_prefill: false,
+            writeback_spec_verify: false,
+        }
+    }
+
+    fn current_cache_epoch(&self, depth: usize) -> FusedCacheEpochKey {
+        FusedCacheEpochKey {
+            payload_sha256: self.payload_sha256.clone(),
+            adapter_sha256: self
+                .lineage
+                .merged_adapter_sha256
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
+            head_sha256: self
+                .embedded_head_sha256
+                .clone()
+                .unwrap_or_else(|| "none".to_string()),
+            depth,
+            generation: self.cache_generation.load(Ordering::Acquire) as u64,
+        }
+    }
+
+    /// Invalidates cached Zone-A causal snapshots by advancing the generation epoch (`J19`).
+    pub fn bump_cache_generation(&self) -> u64 {
+        let next = self.cache_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut cache) = self.zone_a_cache.lock() {
+            cache.clear();
+        }
+        next as u64
+    }
+
+    /// Pins Zone-A shared prefix in the epoch-bound causal Loop-1 L1 KV state cache (`J05`, `J19`).
     pub fn pin_zone_a_prefix_text(&self, prefix_text: &str) -> CoreResult<(Vec<u32>, usize)> {
         let tokens = self.tokenize_text(prefix_text);
         if tokens.is_empty() {
             return Ok((Vec::new(), 0));
         }
-        let h_prefix = self.embed_token_mean(&tokens);
+        let mut sess = self.start_causal_session();
+        for &tok in &tokens {
+            let _ = sess.step_token_loop1_only(&self.weights, tok)?;
+        }
+        let epoch = self.current_cache_epoch(1);
         if let Ok(mut cache) = self.zone_a_cache.lock() {
-            if cache.len() >= 32 {
+            if cache.len() >= 16 {
                 cache.clear();
             }
-            cache.insert(tokens.clone(), h_prefix);
+            cache.insert((epoch, tokens.clone()), sess);
         }
         let len = tokens.len();
         Ok((tokens, len))
     }
 
-    /// Extracts real Loop-1 (prelude + 1 core pass) hidden state with Zone-A L1 prefix cache reuse
-    /// and O(1) Zone-C delta prefill.
+    /// Extracts real order-sensitive causal Loop-1 (`prelude + pass 1 core`, zero LM-head) hidden
+    /// state `H1` with epoch-bound Zone-A causal KV snapshot reuse (`J05`, `J19`).
     pub fn extract_loop1_hidden_with_zone_a(
         &self,
         zone_a_tokens: &[u32],
         zone_c_text: &str,
     ) -> CoreResult<Inkling2FusedLoop1Output> {
         let zone_c_tokens = self.tokenize_text(zone_c_text);
-        let cached_prefix = if !zone_a_tokens.is_empty() {
+        let epoch = self.current_cache_epoch(1);
+        let cached_sess = if !zone_a_tokens.is_empty() {
             self.zone_a_cache
                 .lock()
                 .ok()
-                .and_then(|c| c.get(zone_a_tokens).cloned())
+                .and_then(|c| c.get(&(epoch, zone_a_tokens.to_vec())).cloned())
         } else {
             None
         };
-        let (h0, cached_prefix_tokens) = if let Some(h_a) = cached_prefix {
-            let h_c = self.embed_token_mean(&zone_c_tokens);
-            let n_a = zone_a_tokens.len() as f32;
-            let n_c = zone_c_tokens.len() as f32;
-            let total = (n_a + n_c).max(1.0);
-            let combined = h_a
-                .iter()
-                .zip(h_c.iter())
-                .map(|(&a, &c)| (a * n_a + c * n_c) / total)
-                .collect();
-            (combined, zone_a_tokens.len())
+
+        let (mut sess, cached_prefix_tokens, tokens_to_step): (
+            Inkling2CausalDecodeSession,
+            usize,
+            Vec<u32>,
+        ) = if let Some(s) = cached_sess {
+            (s, zone_a_tokens.len(), zone_c_tokens.clone())
         } else {
             let mut all = Vec::with_capacity(zone_a_tokens.len() + zone_c_tokens.len());
             all.extend_from_slice(zone_a_tokens);
             all.extend_from_slice(&zone_c_tokens);
-            (self.embed_token_mean(&all), 0)
+            (self.start_causal_session(), 0, all)
         };
-        let (loop1_hidden, used_resident_gpu) = self.run_loop1_pass_with_device(h0)?;
+
+        let mut loop1_hidden = Vec::new();
+        for &tok in &tokens_to_step {
+            loop1_hidden = sess.step_token_loop1_only(&self.weights, tok)?;
+        }
+        if loop1_hidden.is_empty() {
+            loop1_hidden = sess.step_token_loop1_only(&self.weights, 1)?;
+        }
+        let layers_executed = self.weights.spec.loop_end.min(self.weights.layers.len());
         Ok(Inkling2FusedLoop1Output {
             hidden: loop1_hidden,
-            used_resident_gpu,
+            used_resident_gpu: false,
             prompt_tokens: zone_a_tokens.len() + zone_c_tokens.len(),
             cached_prefix_tokens,
             loop_passes_executed: 1,
+            feature_mode: "causal_h1",
+            layers_executed,
+        })
+    }
+
+    /// Explicit opt-in legacy mean-embedding proxy Loop-1 path (`feature_mode = "proxy_mean"`).
+    /// Order-insensitive; kept strictly separate from real causal `H1` extraction (`J05`).
+    pub fn extract_loop1_proxy_mean(&self, tokens: &[u32]) -> CoreResult<Inkling2FusedLoop1Output> {
+        let h0 = self.embed_token_mean(tokens);
+        let (loop1_hidden, used_resident_gpu) = self.run_loop1_pass_with_device(h0)?;
+        let layers_executed = self.weights.spec.loop_end.min(self.weights.layers.len());
+        Ok(Inkling2FusedLoop1Output {
+            hidden: loop1_hidden,
+            used_resident_gpu,
+            prompt_tokens: tokens.len(),
+            cached_prefix_tokens: 0,
+            loop_passes_executed: 1,
+            feature_mode: "proxy_mean",
+            layers_executed,
         })
     }
 

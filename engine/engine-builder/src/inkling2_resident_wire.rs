@@ -1676,17 +1676,20 @@ impl ResidentInkling2Driver {
         }
 
         let step_ms = t_spec.elapsed().as_secs_f64() * 1000.0;
+        let visible_emitted = emitted.len();
         *spec_steps += 1;
-        *spec_accepted_total += raw_emitted.len();
-        let tripped = adaptive_guard.record_spec_step(step_ms, raw_emitted.len());
+        // Count strictly visible emitted tokens (excluding post-EOS/post-budget unemitted items, J22).
+        *spec_accepted_total += visible_emitted;
+        let tripped = adaptive_guard.record_spec_step(step_ms, visible_emitted);
         if *profile {
             let avg = (*spec_accepted_total as f64) / (*spec_steps as f64);
             eprintln!(
-                "[dspark-spec] step={} matched={}/{} emitted={} step_ms={step_ms:.2} avg_tok_per_step={avg:.2}",
+                "[dspark-spec] step={} matched={}/{} raw_verified={} visible_emitted={} step_ms={step_ms:.2} avg_tok_per_step={avg:.2}",
                 *spec_steps,
                 n_matched,
                 n_draft,
-                raw_emitted.len()
+                raw_emitted.len(),
+                visible_emitted
             );
             if tripped {
                 eprintln!(

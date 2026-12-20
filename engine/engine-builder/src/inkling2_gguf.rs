@@ -46,6 +46,9 @@ pub struct Inkling2Loop1HiddenOutcome {
     pub prompt_tokens: usize,
     pub cached_prefix_tokens: usize,
     pub loop_passes_executed: u8,
+    pub layers_executed: usize,
+    pub truncated_tokens: usize,
+    pub feature_mode: &'static str,
 }
 
 /// Fast header-only probe returning `true` iff `path` is a valid GGUF artifact with
@@ -1765,11 +1768,15 @@ impl Inkling2GgufEngine {
         if zone_c_tokens.is_empty() {
             zone_c_tokens.push(1);
         }
-        const MAX_REFLEX_DELTA_TOKENS: usize = 64;
-        if zone_c_tokens.len() > MAX_REFLEX_DELTA_TOKENS {
-            let drain = zone_c_tokens.len() - MAX_REFLEX_DELTA_TOKENS;
+        let max_ctx = self.meta.context_length.max(64);
+        let available_for_c = max_ctx.saturating_sub(zone_a_tokens.len()).max(1);
+        let truncated_tokens = if zone_c_tokens.len() > available_for_c {
+            let drain = zone_c_tokens.len() - available_for_c;
             zone_c_tokens.drain(..drain);
-        }
+            drain
+        } else {
+            0
+        };
         let total_tokens = zone_a_tokens.len() + zone_c_tokens.len();
 
         if let Some(gpu) = self.resident_gpu.as_ref() {
@@ -1788,6 +1795,9 @@ impl Inkling2GgufEngine {
                 prompt_tokens: total_tokens,
                 cached_prefix_tokens,
                 loop_passes_executed: 1,
+                layers_executed: self.meta.loop_end,
+                truncated_tokens,
+                feature_mode: "causal_loop1_gpu",
             });
         }
 
@@ -1816,12 +1826,19 @@ impl Inkling2GgufEngine {
                 "Inkling2 host compose_step_token produced empty hidden state",
             ));
         }
+        let passes_run = self.meta.loop_count.max(1);
+        let core_len = self.meta.loop_end.saturating_sub(self.meta.loop_start);
+        let eff_layers =
+            self.meta.block_count + core_len.saturating_mul(passes_run.saturating_sub(1));
         Ok(Inkling2Loop1HiddenOutcome {
             hidden: final_hidden,
             used_resident_gpu: false,
             prompt_tokens: total_tokens,
             cached_prefix_tokens: 0,
-            loop_passes_executed: 1,
+            loop_passes_executed: passes_run as u8,
+            layers_executed: eff_layers,
+            truncated_tokens,
+            feature_mode: "causal_full_depth_cpu_post_mix_norm",
         })
     }
 
@@ -1883,6 +1900,7 @@ impl Inkling2GgufEngine {
             emb_scratch: Vec::with_capacity(self.token_embd_row_bytes),
             pos: 0,
             system_initialized: false,
+            pending_token: None,
         }
     }
 

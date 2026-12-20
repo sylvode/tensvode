@@ -356,10 +356,12 @@ impl PlanExecutor for CpuGraphPlanExecutor {
                 }
             }
         }
-        let mut pass_tracker = WritebackPassTracker::new();
-        for wb in &self.pass_aware_writebacks {
-            for tok_idx in 0..tokens.len() {
-                let base = tok_idx * h_dim;
+        // Reset pass tracker per token so `pass_only_once` applies at most once per (token, site)
+        // instead of skipping tokens 1..N across a batch (J20).
+        for tok_idx in 0..tokens.len() {
+            let mut pass_tracker = WritebackPassTracker::new();
+            let base = tok_idx * h_dim;
+            for wb in &self.pass_aware_writebacks {
                 let applied = pass_tracker.try_apply(
                     wb,
                     &mut final_hidden[base..base + h_dim],

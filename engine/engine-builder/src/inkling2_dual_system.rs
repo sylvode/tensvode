@@ -63,6 +63,114 @@ impl Inkling2VarLoopRuntime {
         let prev_prefix_len = self.committed_prefix.len();
         let col_snap = collector.as_deref().map(Inkling2HostTapCollector::snapshot);
 
+        // Step 1: Perform a strictly isolated read-only Loop-1 probe (depth_cfg = 1) so
+        // shallow early-stop never pollutes depth-3 slot keys and failed/escalated probes
+        // never mix incompatible state depths across tokens (J13 + J14).
+        let probe_sched = self.config.resolve_checked_schedule(1)?;
+        let (
+            probe_decision,
+            should_escalate,
+            probe_pass1_hidden,
+            probe_schedule,
+            probe_swa,
+            probe_global,
+        ) = {
+            let mut probe_rt = Self {
+                config: self.config.clone(),
+                swa_rings: if prev_depth == Some(1) {
+                    self.swa_rings.clone()
+                } else {
+                    std::collections::BTreeMap::new()
+                },
+                global_kv: if prev_depth == Some(1) {
+                    self.global_kv.clone()
+                } else {
+                    std::collections::BTreeMap::new()
+                },
+                active_depth: if prev_depth == Some(1) { Some(1) } else { None },
+                committed_prefix: self.committed_prefix.clone(),
+                gate_bias: self.gate_bias.clone(),
+                seed_salt: self.seed_salt,
+            };
+            if prev_depth.is_some_and(|d| d != 1) && !self.committed_prefix.is_empty() {
+                probe_rt.switch_depth_cold_replay(1)?;
+            }
+            let mut h = probe_rt.embed_token(token_id);
+            let mut sched_layers = Vec::with_capacity(probe_sched.visit_count());
+            let mut attn_res_blocks: Vec<Vec<f32>> = Vec::new();
+            let mut prev_pass_p: Option<usize> = None;
+            for visit in &probe_sched.visits {
+                if visit.in_loop_core && prev_pass_p.is_none() {
+                    prev_pass_p = Some(0);
+                }
+                let leaving_pass0 = !visit.in_loop_core
+                    && prev_pass_p == Some(0)
+                    && visit.physical_layer == probe_rt.config.core_end;
+                if leaving_pass0 {
+                    break;
+                }
+                let state_kind = if probe_rt.config.is_global_attn_layer(visit.physical_layer) {
+                    LoopStateKind::KvCache
+                } else {
+                    LoopStateKind::ShortConv
+                };
+                let slot_key = visit.state_slot_key(state_kind);
+                h = probe_rt.run_layer(
+                    visit.physical_layer,
+                    slot_key,
+                    &h,
+                    &mut attn_res_blocks,
+                    visit.visit_index,
+                );
+                sched_layers.push(visit.physical_layer);
+            }
+            let dec = jev_head.prejudge_bounded(&h, query)?;
+            let escalate = dec.escalate_loops && target_escalated_passes >= 2;
+            (
+                dec,
+                escalate,
+                h,
+                sched_layers,
+                probe_rt.swa_rings,
+                probe_rt.global_kv,
+            )
+        };
+
+        // Reflex early-stop: commit strictly consistent depth_cfg=1 state with 0 LM-head calls
+        // and 0 self-incompatible slots.
+        if !should_escalate {
+            let replay_needed = prev_depth.is_some_and(|d| d != 1) && prev_prefix_len > 0;
+            self.swa_rings = probe_swa;
+            self.global_kv = probe_global;
+            self.active_depth = Some(1);
+            self.committed_prefix.push(token_id);
+            return Ok(DualSystemJevStepOutput {
+                decision: probe_decision,
+                escalated: false,
+                executed_passes: 1,
+                lm_head_calls: 0,
+                re_prefill_count: if replay_needed {
+                    prev_prefix_len as u64
+                } else {
+                    0
+                },
+                logits: None,
+                final_hidden: probe_pass1_hidden.clone(),
+                pass1_hidden: probe_pass1_hidden,
+                writeback_fire_count: 0,
+                execution_schedule: probe_schedule,
+            });
+        }
+
+        // Escalated path: if committed session depth differs from target_escalated_passes,
+        // perform explicit cold prefix replay BEFORE advancing token_id and account exact
+        // `re_prefill_count = prev_prefix_len` so KV/conv state matches cold reference bit-exact!
+        let mut re_prefill_count = 0_usize;
+        if prev_depth.is_some_and(|d| d != target_escalated_passes) {
+            self.switch_depth_cold_replay(target_escalated_passes)?;
+            re_prefill_count = prev_prefix_len;
+        }
+
         let result: CoreResult<DualSystemJevStepOutput> = (|| {
             let mut h = self.embed_token(token_id);
             let mut schedule = Vec::with_capacity(full_sched.visit_count());
@@ -115,37 +223,13 @@ impl Inkling2VarLoopRuntime {
                         )?;
                     }
 
-                    // System-1 JEV Pre-Judgment strictly at Loop 1 end (`finished_pass == 0`, 1-based pass 1)
                     if finished_pass == 0 && evaluated_decision.is_none() {
                         pass1_hidden = h.clone();
                         let dec = jev_head.prejudge_bounded(&h, query)?;
-                        let should_escalate = dec.escalate_loops && target_escalated_passes >= 2;
                         evaluated_decision = Some(dec);
-
-                        if !should_escalate {
-                            // Reflex early-stop: return immediately with 0 LM-head calls & 0 re-prefill!
-                            let decision = evaluated_decision
-                                .take()
-                                .ok_or(CoreError::InvalidLayout("missing System-1 JEV decision"))?;
-                            return Ok(DualSystemJevStepOutput {
-                                decision,
-                                escalated: false,
-                                executed_passes: 1,
-                                lm_head_calls: 0,
-                                re_prefill_count: 0,
-                                logits: None,
-                                final_hidden: h,
-                                pass1_hidden,
-                                writeback_fire_count: 0,
-                                execution_schedule: schedule,
-                            });
-                        }
                     }
 
-                    // Escalated path: check pass-aware writeback (fires ONLY at matching `(layer, pass, site_name)`,
-                    // and at most ONCE when `pass_only_once == true`, never compounding across K = 2..=5!)
                     if let Some(wb) = pass1_writeback {
-                        // Use 1-based pass number (`finished_pass + 1`) for the `pass=1 -> 2` boundary contract.
                         let actual_site = WritebackSiteId {
                             layer: boundary_layer,
                             pass: finished_pass + 1,
@@ -216,7 +300,7 @@ impl Inkling2VarLoopRuntime {
                 escalated: target_escalated_passes >= 2,
                 executed_passes: full_sched.depth_cfg,
                 lm_head_calls: 1,
-                re_prefill_count: 0,
+                re_prefill_count: re_prefill_count as u64,
                 logits: Some(logits),
                 pass1_hidden,
                 final_hidden: h,

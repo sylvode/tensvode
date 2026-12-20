@@ -335,6 +335,23 @@ pub struct Inkling2CausalStepOutput {
     pub writeback_applied: bool,
     pub writeback_site: Option<WritebackSiteId>,
     pub writeback_gate_alpha: f32,
+    pub head_eval_calls: usize,
+    pub head_weight_clones: usize,
+}
+
+/// Resumable Loop-1 read-only probe boundary separating structured action readout (`lm_head_calls == 0`)
+/// from full text generation (`lm_head_calls == 1`) with exact state continuation (`J13`).
+#[derive(Clone, Debug)]
+pub struct Inkling2Loop1Probe {
+    pub pos: usize,
+    pub token_id: u32,
+    pub loop1_hidden: Vec<f32>,
+    pub prelude: Vec<f32>,
+    pub prelude_blocks: Vec<Vec<f32>>,
+    pub blocks_norm: Vec<Vec<f32>>,
+    pub decision_16d: [f32; 16],
+    pub layers_executed: usize,
+    pub lm_head_calls: usize,
 }
 
 /// Stateful causal autoregressive decode session maintaining per-effective-layer SWA/1M KV caches
@@ -410,6 +427,304 @@ impl Inkling2CausalDecodeSession {
     #[must_use]
     pub fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Executes ONLY causal prelude (`0..loop_start`) + first core pass (`loop_start..loop_end`)
+    /// for one token, advancing `self.pos` by 1 with ZERO pass 2/3/postlude/LM-head calls.
+    /// Produces exact causal `H1` matching full decode's `loop1_hidden` bit-for-bit.
+    pub fn step_token_loop1_only(
+        &mut self,
+        weights: &Inkling2WorkingWeights,
+        token_id: u32,
+    ) -> CoreResult<Vec<f32>> {
+        if self.pos >= self.context_limit {
+            return Err(CoreError::ResourceExhausted(
+                "Inkling2CausalDecodeSession reached context_limit",
+            ));
+        }
+        let spec = &weights.spec;
+        let h = spec.hidden_size;
+        let eps = spec.rms_norm_eps;
+        let n_phys = weights.layers.len();
+        let start = spec.loop_start.min(n_phys);
+        let end = spec.loop_end.min(n_phys);
+        let pos = self.pos;
+        let g = &weights.causal_global;
+
+        let max_tok = (weights.embed_tokens.len() / h.max(1)).saturating_sub(1);
+        let tid = (token_id as usize).min(max_tok);
+        let raw_emb = &weights.embed_tokens[tid * h..(tid + 1) * h];
+        let mut cur = rms_norm_with_weight(raw_emb, &g.embed_norm, eps);
+        let mut blocks_norm: Vec<Vec<f32>> = Vec::new();
+        let tau = 1.0_f32
+            + g.log_scale_alpha
+                * (((pos + 1) as f32) / (g.log_scale_floor.max(1) as f32))
+                    .max(1.0_f32)
+                    .ln();
+
+        for ip in 0..start {
+            cur = run_causal_layer(
+                spec,
+                g,
+                &weights.layers[ip],
+                ip,
+                pos,
+                tau,
+                cur,
+                &mut blocks_norm,
+                None,
+                &mut self.slots[ip],
+                &mut None,
+            )?;
+        }
+        for (ip, layer) in weights.layers.iter().enumerate().take(end).skip(start) {
+            cur = run_causal_layer(
+                spec,
+                g,
+                layer,
+                ip,
+                pos,
+                tau,
+                cur,
+                &mut blocks_norm,
+                None,
+                &mut self.slots[ip],
+                &mut None,
+            )?;
+        }
+        self.pos = pos.saturating_add(1);
+        Ok(cur)
+    }
+
+    /// Executes a resumable causal Loop-1 probe (`prelude + pass 1`, `lm_head_calls == 0`) on a
+    /// cloned probe session so callers can read structured action forecasts before deciding whether
+    /// to continue into full text decode via [`Self::continue_from_loop1_probe`] without mutating
+    /// committed state on abort (`J13`).
+    pub fn probe_token_loop1(
+        &self,
+        weights: &Inkling2WorkingWeights,
+        token_id: u32,
+        embedded_head: Option<&JevMoRDecisionHead>,
+    ) -> CoreResult<(Self, Inkling2Loop1Probe)> {
+        if self.pos >= self.context_limit {
+            return Err(CoreError::ResourceExhausted(
+                "Inkling2CausalDecodeSession reached context_limit",
+            ));
+        }
+        let mut staged = self.clone();
+        let spec = &weights.spec;
+        let h = spec.hidden_size;
+        let eps = spec.rms_norm_eps;
+        let n_phys = weights.layers.len();
+        let start = spec.loop_start.min(n_phys);
+        let end = spec.loop_end.min(n_phys);
+        let pos = staged.pos;
+        let g = &weights.causal_global;
+
+        let max_tok = (weights.embed_tokens.len() / h.max(1)).saturating_sub(1);
+        let tid = (token_id as usize).min(max_tok);
+        let raw_emb = &weights.embed_tokens[tid * h..(tid + 1) * h];
+        let mut cur = rms_norm_with_weight(raw_emb, &g.embed_norm, eps);
+        let mut blocks_norm: Vec<Vec<f32>> = Vec::new();
+        let tau = 1.0_f32
+            + g.log_scale_alpha
+                * (((pos + 1) as f32) / (g.log_scale_floor.max(1) as f32))
+                    .max(1.0_f32)
+                    .ln();
+
+        for ip in 0..start {
+            cur = run_causal_layer(
+                spec,
+                g,
+                &weights.layers[ip],
+                ip,
+                pos,
+                tau,
+                cur,
+                &mut blocks_norm,
+                None,
+                &mut staged.slots[ip],
+                &mut None,
+            )?;
+        }
+        let prelude = cur.clone();
+        let prelude_blocks = blocks_norm.clone();
+        for (ip, layer) in weights.layers.iter().enumerate().take(end).skip(start) {
+            cur = run_causal_layer(
+                spec,
+                g,
+                layer,
+                ip,
+                pos,
+                tau,
+                cur,
+                &mut blocks_norm,
+                None,
+                &mut staged.slots[ip],
+                &mut None,
+            )?;
+        }
+        let decision_16d = if let Some(head) = embedded_head {
+            build_jev_16d_signal(head, &cur)?
+        } else {
+            [0.0_f32; 16]
+        };
+        let probe = Inkling2Loop1Probe {
+            pos,
+            token_id,
+            loop1_hidden: cur,
+            prelude,
+            prelude_blocks,
+            blocks_norm,
+            decision_16d,
+            layers_executed: end,
+            lm_head_calls: 0,
+        };
+        Ok((staged, probe))
+    }
+
+    /// Continues a staged Loop-1 probe through remaining loop passes (`1..num_passes`) + postlude +
+    /// LM head, producing output bit-exact identical to [`Self::step_token`] (`J13`).
+    pub fn continue_from_loop1_probe(
+        &mut self,
+        weights: &Inkling2WorkingWeights,
+        probe: Inkling2Loop1Probe,
+        mode: Inkling2WritebackEvalMode,
+        embedded_writeback: Option<&ZeroInitGatedWritebackModule>,
+        compute_logits: bool,
+    ) -> CoreResult<Inkling2CausalStepOutput> {
+        let spec = &weights.spec;
+        let h = spec.hidden_size;
+        let eps = spec.rms_norm_eps;
+        let n_phys = weights.layers.len();
+        let start = spec.loop_start.min(n_phys);
+        let end = spec.loop_end.min(n_phys);
+        let passes = spec.num_passes.max(1);
+        let pos = probe.pos;
+        let g = &weights.causal_global;
+        let tau = 1.0_f32
+            + g.log_scale_alpha
+                * (((pos + 1) as f32) / (g.log_scale_floor.max(1) as f32))
+                    .max(1.0_f32)
+                    .ln();
+
+        let mut cur = probe.loop1_hidden.clone();
+        let mut blocks_norm = probe.blocks_norm;
+        let mut tracker = WritebackPassTracker::new();
+        let mut writeback_applied = false;
+        let mut effective_alpha = 0.0_f32;
+        let wb_site_opt = embedded_writeback.map(|w| w.site_id.clone());
+
+        for pass_0based in 1..passes {
+            let pass_1based = pass_0based + 1;
+            let split_at = (probe.prelude_blocks.len() + 1).min(blocks_norm.len());
+            let bank_norm: Vec<Vec<f32>> = blocks_norm[split_at..].to_vec();
+            let bank_out = cur;
+            cur = probe.prelude.clone();
+            blocks_norm = probe.prelude_blocks.clone();
+
+            for (ip, layer) in weights.layers.iter().enumerate().take(end).skip(start) {
+                let slot = n_phys + (pass_0based - 1) * (end - start) + (ip - start);
+                let core_idx = ip - start;
+                let loop_ctx = g.loop_layers.get(core_idx).map(|lw| {
+                    let msgs = mix_depth(&bank_norm, &bank_out, &lw.msg_query, 4, h);
+                    (core_idx, msgs, lw)
+                });
+                cur = run_causal_layer(
+                    spec,
+                    g,
+                    layer,
+                    ip,
+                    pos,
+                    tau,
+                    cur,
+                    &mut blocks_norm,
+                    loop_ctx
+                        .as_ref()
+                        .map(|(ci, m, lw)| (*ci, m.as_slice(), *lw)),
+                    &mut self.slots[slot],
+                    &mut None,
+                )?;
+                if let Some(wb) = embedded_writeback {
+                    let actual_site = WritebackSiteId {
+                        layer: ip,
+                        pass: pass_1based,
+                        site_name: "loop.pass_end".to_string(),
+                    };
+                    if actual_site == wb.site_id {
+                        let alpha_override =
+                            matches!(mode, Inkling2WritebackEvalMode::AblateAlphaZero)
+                                .then_some(0.0_f32);
+                        effective_alpha = alpha_override.unwrap_or(wb.gate_alpha);
+                        if wb.apply_in_loop_with_gate_override(
+                            &mut cur,
+                            &probe.decision_16d,
+                            &actual_site,
+                            &mut tracker,
+                            alpha_override,
+                        )? {
+                            writeback_applied = true;
+                        }
+                    }
+                }
+            }
+        }
+        for ip in end..n_phys {
+            cur = run_causal_layer(
+                spec,
+                g,
+                &weights.layers[ip],
+                ip,
+                pos,
+                tau,
+                cur,
+                &mut blocks_norm,
+                None,
+                &mut self.slots[ip],
+                &mut None,
+            )?;
+        }
+        self.pos = pos.saturating_add(1);
+        if !compute_logits {
+            return Ok(Inkling2CausalStepOutput {
+                loop1_hidden: probe.loop1_hidden,
+                final_hidden: Vec::new(),
+                logits: Vec::new(),
+                decision_16d: probe.decision_16d,
+                writeback_applied,
+                writeback_site: wb_site_opt,
+                writeback_gate_alpha: effective_alpha,
+                head_eval_calls: 1,
+                head_weight_clones: 0,
+            });
+        }
+        let mixed = mix_depth(&blocks_norm, &cur, &g.output_res_query, 1, h);
+        let final_hidden = rms_norm_with_weight(&mixed[0], &weights.final_norm, eps);
+        let mut logits = parallel_matvec_f32(&weights.lm_head, &final_hidden, spec.vocab_size, h);
+        if g.final_logit_softcapping > 0.0_f32 {
+            let cap = g.final_logit_softcapping;
+            let inv_cap = 1.0_f32 / cap;
+            for v in &mut logits {
+                *v = cap * (*v * inv_cap).tanh();
+            }
+        }
+        let unpadded = spec.effective_unpadded_vocab();
+        if unpadded < logits.len() {
+            for v in &mut logits[unpadded..] {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+        Ok(Inkling2CausalStepOutput {
+            loop1_hidden: probe.loop1_hidden,
+            final_hidden,
+            logits,
+            decision_16d: probe.decision_16d,
+            writeback_applied,
+            writeback_site: wb_site_opt,
+            writeback_gate_alpha: effective_alpha,
+            head_eval_calls: 1,
+            head_weight_clones: 0,
+        })
     }
 
     /// Executes one full causal autoregressive token step on CPU.
@@ -502,6 +817,8 @@ impl Inkling2CausalDecodeSession {
         let mut tracker = WritebackPassTracker::new();
         let mut writeback_applied = false;
         let mut effective_alpha = 0.0_f32;
+        let mut head_eval_calls = 0_usize;
+        let mut head_weight_clones = 0_usize;
         let wb_site_opt = embedded_writeback.map(|w| w.site_id.clone());
 
         for pass_0based in 0..passes {
@@ -547,7 +864,8 @@ impl Inkling2CausalDecodeSession {
                     &mut accel,
                 )?;
 
-                // Apply pass-aware gated writeback at `(wb.site_id.layer, wb.site_id.pass)` (e.g. layer=17, pass=2).
+                // Apply pass-aware gated writeback at `(wb.site_id.layer, wb.site_id.pass)` (e.g. layer=17, pass=2)
+                // by borrowing the frozen writeback module directly (zero per-token weight clones).
                 if let Some(wb) = embedded_writeback {
                     let actual_site = WritebackSiteId {
                         layer: ip,
@@ -555,16 +873,16 @@ impl Inkling2CausalDecodeSession {
                         site_name: "loop.pass_end".to_string(),
                     };
                     if actual_site == wb.site_id {
-                        let mut wb_exec = wb.clone();
-                        if matches!(mode, Inkling2WritebackEvalMode::AblateAlphaZero) {
-                            wb_exec.gate_alpha = 0.0;
-                        }
-                        effective_alpha = wb_exec.gate_alpha;
-                        if wb_exec.apply_in_loop(
+                        let alpha_override =
+                            matches!(mode, Inkling2WritebackEvalMode::AblateAlphaZero)
+                                .then_some(0.0_f32);
+                        effective_alpha = alpha_override.unwrap_or(wb.gate_alpha);
+                        if wb.apply_in_loop_with_gate_override(
                             &mut cur,
                             &decision_16d,
                             &actual_site,
                             &mut tracker,
+                            alpha_override,
                         )? {
                             writeback_applied = true;
                         }
@@ -575,8 +893,10 @@ impl Inkling2CausalDecodeSession {
             if pass_0based == 0 {
                 loop1_hidden = cur.clone();
                 if let Some(base_head) = embedded_head {
-                    let eval_head = match mode {
+                    head_eval_calls += 1;
+                    decision_16d = match mode {
                         Inkling2WritebackEvalMode::PerturbedJevHead { delta } => {
+                            head_weight_clones += 1;
                             let mut h_clone = base_head.clone();
                             let bias_shift = delta * 3.0;
                             for (idx, w) in h_clone.domain_weight.iter_mut().enumerate() {
@@ -612,11 +932,14 @@ impl Inkling2CausalDecodeSession {
                             for (idx, w) in h_clone.expert_proj.iter_mut().enumerate() {
                                 *w += if idx % 2 == 0 { delta } else { -delta };
                             }
-                            h_clone
+                            build_jev_16d_signal(&h_clone, &loop1_hidden)?
                         }
-                        _ => base_head.clone(),
+                        // Normal inference & alpha=0 ablation borrow frozen head weights directly (zero clone).
+                        Inkling2WritebackEvalMode::TrainedEmbedded
+                        | Inkling2WritebackEvalMode::AblateAlphaZero => {
+                            build_jev_16d_signal(base_head, &loop1_hidden)?
+                        }
                     };
-                    decision_16d = build_jev_16d_signal(&eval_head, &loop1_hidden)?;
                 }
             }
         }
@@ -649,6 +972,8 @@ impl Inkling2CausalDecodeSession {
                 writeback_applied,
                 writeback_site: wb_site_opt,
                 writeback_gate_alpha: effective_alpha,
+                head_eval_calls,
+                head_weight_clones,
             });
         }
 
@@ -683,6 +1008,8 @@ impl Inkling2CausalDecodeSession {
             writeback_applied,
             writeback_site: wb_site_opt,
             writeback_gate_alpha: effective_alpha,
+            head_eval_calls,
+            head_weight_clones,
         })
     }
 }

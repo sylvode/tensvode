@@ -38,6 +38,12 @@ impl MetalResidentInkling2Session {
         compute_argmax: bool,
         capture_taps: bool,
     ) -> Result<Vec<u32>, String> {
+        if self.pass1_wb_gate != 0.0 {
+            return Err(
+                "UNSUPPORTED: non-zero pass1->2 writeback is not parity-enabled on Metal batch verify; use single-step path"
+                    .to_string(),
+            );
+        }
         let m = token_ids.len();
         if m == 0 {
             return Ok(Vec::new());
@@ -140,6 +146,12 @@ impl MetalResidentInkling2Session {
         compute_argmax: bool,
         capture_taps: bool,
     ) -> Result<Vec<u32>, String> {
+        if self.pass1_wb_gate != 0.0 {
+            return Err(
+                "UNSUPPORTED: non-zero pass1->2 writeback is not parity-enabled on Metal verify_embeddings_batch; use single-step path"
+                    .to_string(),
+            );
+        }
         let n_embd = self.cfg.n_embd;
         if n_embd == 0 || embeds.len() % n_embd != 0 {
             return Err("verify_embeddings_batch length must be a multiple of n_embd".to_string());

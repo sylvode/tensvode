@@ -1017,6 +1017,39 @@ impl ZeroInitGatedWritebackModule {
         tracker.try_apply(&wb, hidden, actual_site, 1.0)
     }
 
+    /// Zero-clone borrowed variant of [`Self::apply_in_loop`] supporting an optional
+    /// `gate_alpha_override` (e.g., `Some(0.0)` for ablation) without cloning `proj_weight`.
+    pub fn apply_in_loop_with_gate_override(
+        &self,
+        hidden: &mut [f32],
+        jev_latent: &[f32],
+        actual_site: &WritebackSiteId,
+        tracker: &mut WritebackPassTracker,
+        gate_alpha_override: Option<f32>,
+    ) -> CoreResult<bool> {
+        if actual_site != &self.site_id {
+            return Ok(false);
+        }
+        let eff_alpha = gate_alpha_override.unwrap_or(self.gate_alpha);
+        if !eff_alpha.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "non-finite gate_alpha_override in ZeroInitGatedWritebackModule",
+            ));
+        }
+        let delta = self.compute_delta(jev_latent)?;
+        let wb = LoopPassAwareWriteback {
+            writeback_id: format!(
+                "zero_init_wb_l{}_p{}",
+                self.site_id.layer, self.site_id.pass
+            ),
+            site_id: self.site_id.clone(),
+            gate_scalar: eff_alpha.tanh(),
+            delta,
+            pass_only_once: true,
+        };
+        tracker.try_apply(&wb, hidden, actual_site, 1.0)
+    }
+
     /// Executes one Stage 2b real-gradient update step minimizing MSE between
     /// `h_out = pass1_hidden + tanh(gate_alpha) * (W_wb @ jev_latent)` and `target_pass2_hidden`.
     /// Returns `(mse_loss, d_gate_alpha_abs, d_proj_l2)`.

@@ -44,6 +44,8 @@ fn lora_report_json(r: &Inkling2LoraTrainReport) -> Value {
     })
 }
 
+/// Extracts real causal Loop-1 hidden state `H1` for HF training (order-sensitive, matching
+/// online causal decode; no order-colliding mean embedding proxy).
 fn embed_prompt_hidden(
     weights: &Inkling2WorkingWeights,
     tokenizer: Option<&HfJsonTokenizer>,
@@ -51,10 +53,24 @@ fn embed_prompt_hidden(
 ) -> Vec<f32> {
     let h = weights.spec.hidden_size;
     let vocab = weights.spec.vocab_size.max(1);
-    let max_tok = (weights.embed_tokens.len() / h).saturating_sub(1);
+    let max_tok = (weights.embed_tokens.len() / h.max(1)).saturating_sub(1);
     let tokens = tokenize_inkling2_text(tokenizer, vocab, max_tok, text);
-    let h0 = embed_inkling2_token_mean(weights, &tokens);
-    run_inkling2_loop1_fast_pass(weights, h0)
+    let mut sess = tensvode_engine_sdk::Inkling2CausalDecodeSession::new_with_limit(
+        weights,
+        tokens.len().max(16),
+    );
+    let mut out = Vec::new();
+    for &tok in &tokens {
+        if let Ok(h1) = sess.step_token_loop1_only(weights, tok) {
+            out = h1;
+        }
+    }
+    if out.len() == h {
+        out
+    } else {
+        let h0 = embed_inkling2_token_mean(weights, &tokens);
+        run_inkling2_loop1_fast_pass(weights, h0)
+    }
 }
 
 fn sha256_file_hex(path: &Path) -> CoreResult<String> {

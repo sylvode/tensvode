@@ -163,6 +163,12 @@ impl MetalResidentInkling2Session {
     /// updating all 48 KV/short-conv states in place and advancing `seq_pos`.
     /// When `capture_taps` is true, writes `[m, 4, n_embd]` target taps into `prefill_taps_mtl_buffer()`.
     pub fn prefill_tile(&mut self, token_ids: &[u32], capture_taps: bool) -> Result<(), String> {
+        if self.pass1_wb_gate != 0.0 {
+            return Err(
+                "UNSUPPORTED: non-zero pass1->2 writeback is not parity-enabled on Metal batch prefill; use single-step path"
+                    .to_string(),
+            );
+        }
         let m = token_ids.len();
         if m == 0 {
             return Ok(());

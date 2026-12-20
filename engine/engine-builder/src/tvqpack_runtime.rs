@@ -1009,11 +1009,18 @@ mod tests {
             "causal ablation failed: {ablation:?}"
         );
 
-        // 6. Loop-1 fast pass remains intact and bit-exact with `run_inkling2_loop1_fast_pass`.
+        // 6. Loop-1 decision hidden matches real causal Loop-1 H1 (not order-colliding mean proxy),
+        //    while the explicit proxy path remains available and labeled `proxy_mean`.
         let (l1_hidden, _) = ink2.extract_loop1_decision_hidden(prompt).unwrap();
+        let fwd_causal = ink2
+            .forward_fused_logits_with_mode(prompt, Inkling2WritebackEvalMode::TrainedEmbedded)
+            .unwrap();
+        assert_eq!(l1_hidden, fwd_causal.loop1_hidden);
+        let proxy_out = ink2.extract_loop1_proxy_mean(&toks).unwrap();
+        assert_eq!(proxy_out.feature_mode, "proxy_mean");
         let h0 = embed_inkling2_token_mean(ink2.weights(), &toks);
-        let expected_l1 = run_inkling2_loop1_fast_pass(ink2.weights(), h0);
-        assert_eq!(l1_hidden, expected_l1);
+        let expected_proxy = run_inkling2_loop1_fast_pass(ink2.weights(), h0);
+        assert_eq!(proxy_out.hidden, expected_proxy);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

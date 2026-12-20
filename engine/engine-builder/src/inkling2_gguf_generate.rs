@@ -482,6 +482,19 @@ impl Inkling2GgufEngine {
         let restored_prefix = session.pos;
         let mut last_logits = Vec::new();
 
+        // Consume any unconsumed trailing non-EOS token emitted by a prior max_new_tokens=1 turn (J21).
+        if let Some(pending) = session.pending_token.take() {
+            let need_logits = encoded.tokens.is_empty();
+            last_logits = self.forward_token(
+                pending,
+                session.pos,
+                &mut session.slots,
+                &mut session.emb_scratch,
+                need_logits,
+            )?;
+            session.pos += 1;
+        }
+
         for (i, &tok) in encoded.tokens.iter().enumerate() {
             let need_logits = i + 1 == prompt_len;
             last_logits = self.forward_token(
@@ -586,7 +599,9 @@ impl Inkling2GgufEngine {
             }
         }
 
-        // Advance session by EOS/end-of-turn token if needed so next turn starts cleanly.
+        // Advance session by EOS/end-of-turn token if needed so next turn starts cleanly;
+        // for non-EOS stops (e.g. max_new_tokens == 1), record the emitted trailing token so the
+        // next turn advances persistent KV/conv state by it exactly once (J21).
         if finish_reason == "eos" {
             let _ = self.forward_token(
                 self.eos_token_id,
@@ -596,6 +611,9 @@ impl Inkling2GgufEngine {
                 false,
             );
             session.pos += 1;
+            session.pending_token = None;
+        } else if let Some(last_tok) = generated.last() {
+            session.pending_token = Some(last_tok.0);
         }
 
         let decode_secs = t_decode.elapsed().as_secs_f64();
@@ -646,6 +664,7 @@ pub struct Inkling2ChatSession {
     pub(super) emb_scratch: Vec<u8>,
     pub(super) pos: usize,
     pub system_initialized: bool,
+    pub pending_token: Option<u32>,
 }
 
 impl Inkling2ChatSession {
