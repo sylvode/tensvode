@@ -14,8 +14,30 @@ use std::sync::Arc;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{DynamicCudaDriver, SmVersion, compile_cuda_source_to_ptx};
 
-/// Header-free SM70..SM120 CUDA C kernels for BF16 GEMV and fused 2-bit SITU MoE inference.
+/// Header-free SM70..SM120 CUDA C kernels for BF16 GEMV and fused per-group-32 (Q4/Q2) SITU MoE.
 pub const CUDA_INKLING2_CAUSAL_SOURCE: &str = r#"
+__device__ __forceinline__ float tv_f16_to_f32(unsigned short h) {
+    unsigned int sign = ((unsigned int)(h & 0x8000u)) << 16;
+    unsigned int exp = (unsigned int)((h >> 10) & 0x1fu);
+    unsigned int mant = (unsigned int)(h & 0x03ffu);
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return __uint_as_float(sign);
+        }
+        int e = -14;
+        while ((mant & 0x0400u) == 0u) {
+            mant <<= 1;
+            e -= 1;
+        }
+        mant &= 0x03ffu;
+        return __uint_as_float(sign | ((unsigned int)(e + 127) << 23) | (mant << 13));
+    }
+    if (exp == 31u) {
+        return __uint_as_float(sign | (0xffu << 23) | (mant << 13));
+    }
+    return __uint_as_float(sign | ((exp + 112u) << 23) | (mant << 13));
+}
+
 extern "C" __global__ void tv_ink2_gemv_bf16(
     const unsigned short* __restrict__ w,
     const float* __restrict__ x,
@@ -49,9 +71,9 @@ extern "C" __global__ void tv_ink2_gemv_bf16(
     }
 }
 
-extern "C" __global__ void tv_ink2_moe_2bit_situ_w13(
+extern "C" __global__ void tv_ink2_moe_g32_situ_w13(
     const unsigned char* __restrict__ packed_w13,
-    const float* __restrict__ scales_w13,
+    const unsigned short* __restrict__ scales_w13_f16,
     const unsigned int* __restrict__ exp_ids,
     const float* __restrict__ x,
     float* __restrict__ mid,
@@ -59,6 +81,8 @@ extern "C" __global__ void tv_ink2_moe_2bit_situ_w13(
     unsigned int inter,
     unsigned int h,
     unsigned long long exp_bytes,
+    unsigned long long exp_groups,
+    unsigned int expert_bits,
     float beta,
     float inv_beta,
     float lb,
@@ -72,20 +96,36 @@ extern "C" __global__ void tv_ink2_moe_2bit_situ_w13(
     unsigned int tid = threadIdx.x;
     unsigned int eid = exp_ids[slot];
     const unsigned char* base = packed_w13 + (unsigned long long)eid * exp_bytes;
-    float sc = scales_w13[eid];
+    const unsigned short* s_base = scales_w13_f16 + (unsigned long long)eid * exp_groups;
     unsigned long long g_base = (unsigned long long)j * (unsigned long long)h;
     unsigned long long u_base = (unsigned long long)(inter + j) * (unsigned long long)h;
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
-    for (unsigned int c = tid; c < h; c += blockDim.x) {
-        unsigned long long gi = g_base + (unsigned long long)c;
-        unsigned long long ui = u_base + (unsigned long long)c;
-        unsigned int gc = ((unsigned int)base[gi >> 2] >> ((gi & 3ull) << 1)) & 3u;
-        unsigned int uc = ((unsigned int)base[ui >> 2] >> ((ui & 3ull) << 1)) & 3u;
-        float xv = x[c];
-        acc_g += ((float)gc - 1.5f) * xv;
-        acc_u += ((float)uc - 1.5f) * xv;
+    if (expert_bits == 4u) {
+        for (unsigned int c = tid; c < h; c += blockDim.x) {
+            unsigned long long gi = g_base + (unsigned long long)c;
+            unsigned long long ui = u_base + (unsigned long long)c;
+            unsigned int gc = (gi & 1ull) ? (((unsigned int)base[gi >> 1] >> 4) & 0xFu) : ((unsigned int)base[gi >> 1] & 0xFu);
+            unsigned int uc = (ui & 1ull) ? (((unsigned int)base[ui >> 1] >> 4) & 0xFu) : ((unsigned int)base[ui >> 1] & 0xFu);
+            float sg = tv_f16_to_f32(s_base[gi >> 5]);
+            float su = tv_f16_to_f32(s_base[ui >> 5]);
+            float xv = x[c];
+            acc_g += ((float)gc - 7.5f) * sg * xv;
+            acc_u += ((float)uc - 7.5f) * su * xv;
+        }
+    } else {
+        for (unsigned int c = tid; c < h; c += blockDim.x) {
+            unsigned long long gi = g_base + (unsigned long long)c;
+            unsigned long long ui = u_base + (unsigned long long)c;
+            unsigned int gc = ((unsigned int)base[gi >> 2] >> ((gi & 3ull) << 1)) & 3u;
+            unsigned int uc = ((unsigned int)base[ui >> 2] >> ((ui & 3ull) << 1)) & 3u;
+            float sg = tv_f16_to_f32(s_base[gi >> 5]);
+            float su = tv_f16_to_f32(s_base[ui >> 5]);
+            float xv = x[c];
+            acc_g += ((float)gc - 1.5f) * sg * xv;
+            acc_u += ((float)uc - 1.5f) * su * xv;
+        }
     }
     for (int offset = 16; offset > 0; offset >>= 1) {
         acc_g += __shfl_down_sync(0xffffffffu, acc_g, offset);
@@ -97,14 +137,12 @@ extern "C" __global__ void tv_ink2_moe_2bit_situ_w13(
     }
     __syncthreads();
     if (tid == 0u) {
-        float tot_g = 0.0f;
-        float tot_u = 0.0f;
+        float gv = 0.0f;
+        float uv = 0.0f;
         for (unsigned int k = 0u; k < 8u; ++k) {
-            tot_g += s_g[k];
-            tot_u += s_u[k];
+            gv += s_g[k];
+            uv += s_u[k];
         }
-        float gv = tot_g * sc;
-        float uv = tot_u * sc;
         float sig = 1.0f / (1.0f + expf(-gv));
         float g_act = beta * tanhf(gv * inv_beta) * sig;
         float u_act = (lb > 0.0f) ? (lb * tanhf(uv * inv_lb)) : uv;
@@ -112,9 +150,9 @@ extern "C" __global__ void tv_ink2_moe_2bit_situ_w13(
     }
 }
 
-extern "C" __global__ void tv_ink2_moe_2bit_w2_accum(
+extern "C" __global__ void tv_ink2_moe_g32_w2_accum(
     const unsigned char* __restrict__ packed_w2,
-    const float* __restrict__ scales_w2,
+    const unsigned short* __restrict__ scales_w2_f16,
     const unsigned int* __restrict__ exp_ids,
     const float* __restrict__ exp_weights,
     const float* __restrict__ mid,
@@ -122,7 +160,9 @@ extern "C" __global__ void tv_ink2_moe_2bit_w2_accum(
     unsigned int top_k,
     unsigned int h,
     unsigned int inter,
-    unsigned long long exp_bytes
+    unsigned long long exp_bytes,
+    unsigned long long exp_groups,
+    unsigned int expert_bits
 ) {
     unsigned int row = blockIdx.x;
     if (row >= h) return;
@@ -131,15 +171,26 @@ extern "C" __global__ void tv_ink2_moe_2bit_w2_accum(
     float total = 0.0f;
     for (unsigned int slot = 0u; slot < top_k; ++slot) {
         unsigned int eid = exp_ids[slot];
-        float rw = exp_weights[slot] * scales_w2[eid];
+        float rw = exp_weights[slot];
         const unsigned char* base = packed_w2 + (unsigned long long)eid * exp_bytes;
+        const unsigned short* s_base = scales_w2_f16 + (unsigned long long)eid * exp_groups;
         const float* m_slot = mid + (unsigned long long)slot * (unsigned long long)inter;
         unsigned long long r_base = (unsigned long long)row * (unsigned long long)inter;
         float acc = 0.0f;
-        for (unsigned int c = tid; c < inter; c += blockDim.x) {
-            unsigned long long wi = r_base + (unsigned long long)c;
-            unsigned int wc = ((unsigned int)base[wi >> 2] >> ((wi & 3ull) << 1)) & 3u;
-            acc += ((float)wc - 1.5f) * m_slot[c];
+        if (expert_bits == 4u) {
+            for (unsigned int c = tid; c < inter; c += blockDim.x) {
+                unsigned long long wi = r_base + (unsigned long long)c;
+                unsigned int wc = (wi & 1ull) ? (((unsigned int)base[wi >> 1] >> 4) & 0xFu) : ((unsigned int)base[wi >> 1] & 0xFu);
+                float sw = tv_f16_to_f32(s_base[wi >> 5]);
+                acc += ((float)wc - 7.5f) * sw * m_slot[c];
+            }
+        } else {
+            for (unsigned int c = tid; c < inter; c += blockDim.x) {
+                unsigned long long wi = r_base + (unsigned long long)c;
+                unsigned int wc = ((unsigned int)base[wi >> 2] >> ((wi & 3ull) << 1)) & 3u;
+                float sw = tv_f16_to_f32(s_base[wi >> 5]);
+                acc += ((float)wc - 1.5f) * sw * m_slot[c];
+            }
         }
         total += rw * acc;
     }
@@ -171,9 +222,9 @@ pub struct CudaInkling2CausalLayerRef<'a> {
     pub attn_rel_proj: Option<&'a [f32]>,
     pub router_weight: &'a [f32],
     pub experts_w13_packed: &'a [u8],
-    pub experts_w13_scales: &'a [f32],
+    pub experts_w13_scales_f16: &'a [u16],
     pub experts_w2_packed: &'a [u8],
-    pub experts_w2_scales: &'a [f32],
+    pub experts_w2_scales_f16: &'a [u16],
 }
 
 /// Host-side cross-pass loop controller upload descriptor (`[q, k, v, ffn]`).
@@ -224,7 +275,10 @@ pub struct CudaInkling2CausalResident {
     inter: usize,
     vocab_size: usize,
     w13_exp_bytes: u64,
+    w13_exp_groups: u64,
     w2_exp_bytes: u64,
+    w2_exp_groups: u64,
+    expert_bits: u32,
     layers: Vec<GpuCausalLayer>,
     loop_ctrls: Vec<[GpuLoopCtrl; 4]>,
     d_lm_head: u64,
@@ -282,6 +336,14 @@ fn f32_slice_to_bf16_le(vals: &[f32]) -> Vec<u8> {
     out
 }
 
+fn u16_slice_to_le(vals: &[u16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
 fn f32_slice_to_le(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
@@ -322,6 +384,7 @@ impl CudaInkling2CausalResident {
         top_k: usize,
         inter: usize,
         vocab_size: usize,
+        expert_bits: u8,
         layers_ref: &[CudaInkling2CausalLayerRef<'_>],
         loop_ctrls_ref: &[[CudaInkling2LoopCtrlRef<'_>; 4]],
         lm_head: &[f32],
@@ -331,24 +394,41 @@ impl CudaInkling2CausalResident {
                 "CudaInkling2CausalResident requires non-zero dimensions and layers",
             ));
         }
+        if expert_bits != 2 && expert_bits != 4 {
+            return Err(CoreError::Config(
+                "CudaInkling2CausalResident expert_bits must be 2 or 4",
+            ));
+        }
         if lm_head.len() != vocab_size * hidden_size {
             return Err(CoreError::InvalidLayout(
                 "CudaInkling2CausalResident lm_head dimension mismatch",
             ));
         }
-        let w13_exp_bytes = (2 * inter * hidden_size).div_ceil(4) as u64;
-        let w2_exp_bytes = (hidden_size * inter).div_ceil(4) as u64;
+        let w13_elems = 2 * inter * hidden_size;
+        let w2_elems = hidden_size * inter;
+        let w13_exp_bytes = if expert_bits == 4 {
+            w13_elems.div_ceil(2) as u64
+        } else {
+            w13_elems.div_ceil(4) as u64
+        };
+        let w2_exp_bytes = if expert_bits == 4 {
+            w2_elems.div_ceil(2) as u64
+        } else {
+            w2_elems.div_ceil(4) as u64
+        };
+        let w13_exp_groups = w13_elems.div_ceil(32) as u64;
+        let w2_exp_groups = w2_elems.div_ceil(32) as u64;
 
         driver.set_current_context(primary_ctx)?;
         let compiled = compile_cuda_source_to_ptx(
             CUDA_INKLING2_CAUSAL_SOURCE,
-            "tv_cuda_inkling2_causal_v1",
+            "tv_cuda_inkling2_causal_v2",
             sm,
         )?;
         let module = driver.load_module(&compiled.ptx_nul)?;
         let fn_gemv_bf16 = driver.get_function(module, b"tv_ink2_gemv_bf16\0")?;
-        let fn_moe_w13 = driver.get_function(module, b"tv_ink2_moe_2bit_situ_w13\0")?;
-        let fn_moe_w2 = driver.get_function(module, b"tv_ink2_moe_2bit_w2_accum\0")?;
+        let fn_moe_w13 = driver.get_function(module, b"tv_ink2_moe_g32_situ_w13\0")?;
+        let fn_moe_w2 = driver.get_function(module, b"tv_ink2_moe_g32_w2_accum\0")?;
         let stream = driver.create_stream()?;
 
         let mut allocations = Vec::new();
@@ -365,11 +445,11 @@ impl CudaInkling2CausalResident {
         for lr in layers_ref {
             if lr.experts_w13_packed.len() != n_exp * (w13_exp_bytes as usize)
                 || lr.experts_w2_packed.len() != n_exp * (w2_exp_bytes as usize)
-                || lr.experts_w13_scales.len() != n_exp
-                || lr.experts_w2_scales.len() != n_exp
+                || lr.experts_w13_scales_f16.len() != n_exp * (w13_exp_groups as usize)
+                || lr.experts_w2_scales_f16.len() != n_exp * (w2_exp_groups as usize)
             {
                 return Err(CoreError::InvalidLayout(
-                    "CudaInkling2CausalResident 2-bit expert slab size mismatch",
+                    "CudaInkling2CausalResident per-group-32 expert slab size mismatch",
                 ));
             }
             layers.push(GpuCausalLayer {
@@ -388,9 +468,9 @@ impl CudaInkling2CausalResident {
                 },
                 router_weight: alloc_upload(&f32_slice_to_bf16_le(lr.router_weight))?,
                 w13_packed: alloc_upload(lr.experts_w13_packed)?,
-                w13_scales: alloc_upload(&f32_slice_to_le(lr.experts_w13_scales))?,
+                w13_scales: alloc_upload(&u16_slice_to_le(lr.experts_w13_scales_f16))?,
                 w2_packed: alloc_upload(lr.experts_w2_packed)?,
-                w2_scales: alloc_upload(&f32_slice_to_le(lr.experts_w2_scales))?,
+                w2_scales: alloc_upload(&u16_slice_to_le(lr.experts_w2_scales_f16))?,
             });
         }
 
@@ -456,7 +536,10 @@ impl CudaInkling2CausalResident {
             inter,
             vocab_size,
             w13_exp_bytes,
+            w13_exp_groups,
             w2_exp_bytes,
+            w2_exp_groups,
+            expert_bits: u32::from(expert_bits),
             layers,
             loop_ctrls,
             d_lm_head,
@@ -705,6 +788,8 @@ impl CudaInkling2CausalResident {
         let mut inter_u = self.inter as u32;
         let mut h_u = self.hidden_size as u32;
         let mut exp_b13 = self.w13_exp_bytes;
+        let mut exp_g13 = self.w13_exp_groups;
+        let mut bits_u = self.expert_bits;
         let mut beta = situ_beta;
         let mut inv_beta = 1.0_f32 / situ_beta.max(1e-6);
         let mut lb = situ_linear_beta;
@@ -713,7 +798,7 @@ impl CudaInkling2CausalResident {
         } else {
             0.0
         };
-        let mut p1: [*mut c_void; 13] = [
+        let mut p1: [*mut c_void; 15] = [
             (&raw mut p_w13).cast(),
             (&raw mut s_w13).cast(),
             (&raw mut d_ids).cast(),
@@ -723,6 +808,8 @@ impl CudaInkling2CausalResident {
             (&raw mut inter_u).cast(),
             (&raw mut h_u).cast(),
             (&raw mut exp_b13).cast(),
+            (&raw mut exp_g13).cast(),
+            (&raw mut bits_u).cast(),
             (&raw mut beta).cast(),
             (&raw mut inv_beta).cast(),
             (&raw mut lb).cast(),
@@ -744,7 +831,8 @@ impl CudaInkling2CausalResident {
         let mut d_wts = self.d_exp_weights;
         let mut d_out = self.d_out_h;
         let mut exp_b2 = self.w2_exp_bytes;
-        let mut p2: [*mut c_void; 10] = [
+        let mut exp_g2 = self.w2_exp_groups;
+        let mut p2: [*mut c_void; 12] = [
             (&raw mut p_w2).cast(),
             (&raw mut s_w2).cast(),
             (&raw mut d_ids).cast(),
@@ -755,6 +843,8 @@ impl CudaInkling2CausalResident {
             (&raw mut h_u).cast(),
             (&raw mut inter_u).cast(),
             (&raw mut exp_b2).cast(),
+            (&raw mut exp_g2).cast(),
+            (&raw mut bits_u).cast(),
         ];
         unsafe {
             self.driver.launch_kernel_raw(
@@ -850,8 +940,9 @@ mod tests {
     fn cuda_inkling2_causal_source_is_header_free_and_bf16_rne_matches_reference() {
         assert!(!CUDA_INKLING2_CAUSAL_SOURCE.contains("#include"));
         assert!(CUDA_INKLING2_CAUSAL_SOURCE.contains("tv_ink2_gemv_bf16"));
-        assert!(CUDA_INKLING2_CAUSAL_SOURCE.contains("tv_ink2_moe_2bit_situ_w13"));
-        assert!(CUDA_INKLING2_CAUSAL_SOURCE.contains("tv_ink2_moe_2bit_w2_accum"));
+        assert!(CUDA_INKLING2_CAUSAL_SOURCE.contains("tv_ink2_moe_g32_situ_w13"));
+        assert!(CUDA_INKLING2_CAUSAL_SOURCE.contains("tv_ink2_moe_g32_w2_accum"));
+        assert!(CUDA_INKLING2_CAUSAL_SOURCE.contains("tv_f16_to_f32"));
 
         // Verify RNE tie-to-even rounding boundary (1.0 + 2^-8 -> ties to even 1.0, 1.0 + 3*2^-8 -> rounds up).
         let tie_even = f32::from_bits(0x3f80_8000);

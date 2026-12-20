@@ -79,6 +79,8 @@ pub mod inkling2_fused_math;
 )]
 pub mod inkling2_fused_tvqpack;
 pub mod inkling2_gguf;
+pub mod inkling2_gguf_to_tvqpack;
+pub mod inkling2_group_quant;
 pub mod inkling2_hf_causal_load;
 pub mod inkling2_native_bridge;
 #[allow(

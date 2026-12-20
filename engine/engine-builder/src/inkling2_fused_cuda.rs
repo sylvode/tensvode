@@ -1,9 +1,9 @@
 //! CUDA GPU-resident accelerator bridge for `Inkling2CausalDecodeSession`.
 //!
-//! Keeps all 24 physical layers' BF16 attention/router/controller weights, packed 2-bit MoE
-//! experts, and BF16 LM-head resident in GPU VRAM. On non-GPU hosts returns `Ok(None)` explicitly
-//! (so callers surface `"cpu"` instead of silently claiming GPU residency); on live NVIDIA GPUs
-//! any upload or kernel error propagates strictly fail-closed.
+//! Keeps all 24 physical layers' BF16 attention/router/controller weights, per-group-32 packed
+//! MoE experts (`Group32Q4` or `Group32Q2` with IEEE-754 FP16 group scales), and BF16 LM-head
+//! resident in GPU VRAM. When TVQPACK v5 compact packed slabs are already present in memory,
+//! uploads them directly to VRAM with zero FP32 expansion or re-packing.
 
 #[cfg(feature = "cuda")]
 use tensvode_core_error::CoreResult;
@@ -16,7 +16,7 @@ use tensvode_cuda_core::{
 #[cfg(feature = "cuda")]
 use crate::inkling2_fused_decode::Inkling2CausalComputeAccel;
 #[cfg(feature = "cuda")]
-use crate::inkling2_fused_math::quantize_experts_parallel;
+use crate::inkling2_group_quant::{Inkling2ExpertQuantFormat, Inkling2PackedExpertSlab};
 #[cfg(feature = "cuda")]
 use crate::inkling2_native_bridge::Inkling2WorkingWeights;
 
@@ -85,14 +85,6 @@ impl Inkling2CausalComputeAccel for CudaInkling2CausalResident {
     }
 }
 
-#[cfg(feature = "cuda")]
-struct PackedLayerExperts {
-    w13_packed: Vec<u8>,
-    w13_scales: Vec<f32>,
-    w2_packed: Vec<u8>,
-    w2_scales: Vec<f32>,
-}
-
 /// Uploads the full causal `Inkling-2` working weights into GPU VRAM when a live NVIDIA CUDA
 /// device is present. Returns `Ok(None)` explicitly on non-GPU hosts (or when
 /// `TV_INKLING2_CAUSAL_FORCE_CPU=1` is explicitly requested for CPU/CUDA parity verification).
@@ -115,47 +107,62 @@ pub(crate) fn try_build_cuda_causal_resident(
     let n_threads = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
-    let mut packed_layers = Vec::with_capacity(weights.layers.len());
+    let fallback_fmt = Inkling2ExpertQuantFormat::default_from_env();
+    let expert_bits = weights
+        .layers
+        .first()
+        .and_then(|l| l.packed_w13.as_ref().map(|s| s.format.bits()))
+        .unwrap_or_else(|| fallback_fmt.bits());
+
+    // Only pack layers that don't already carry compact TVQPACK v5 slabs.
+    let mut temp_slabs: Vec<Option<(Inkling2PackedExpertSlab, Inkling2PackedExpertSlab)>> =
+        Vec::with_capacity(weights.layers.len());
     for layer in &weights.layers {
-        let q13 = quantize_experts_parallel(&layer.experts_w13, n_threads);
-        let mut w13_packed = Vec::new();
-        let mut w13_scales = Vec::with_capacity(q13.len());
-        for (_, p, s) in q13 {
-            w13_packed.extend_from_slice(&p);
-            w13_scales.push(s);
+        if layer.packed_w13.is_some() && layer.packed_w2.is_some() {
+            temp_slabs.push(None);
+        } else {
+            let s13 = Inkling2PackedExpertSlab::pack_from_f32_experts(
+                &layer.experts_w13,
+                2 * spec.intermediate_size,
+                spec.hidden_size,
+                fallback_fmt,
+                n_threads,
+            )?;
+            let s2 = Inkling2PackedExpertSlab::pack_from_f32_experts(
+                &layer.experts_w2,
+                spec.hidden_size,
+                spec.intermediate_size,
+                fallback_fmt,
+                n_threads,
+            )?;
+            temp_slabs.push(Some((s13, s2)));
         }
-        let q2 = quantize_experts_parallel(&layer.experts_w2, n_threads);
-        let mut w2_packed = Vec::new();
-        let mut w2_scales = Vec::with_capacity(q2.len());
-        for (_, p, s) in q2 {
-            w2_packed.extend_from_slice(&p);
-            w2_scales.push(s);
-        }
-        packed_layers.push(PackedLayerExperts {
-            w13_packed,
-            w13_scales,
-            w2_packed,
-            w2_scales,
-        });
     }
 
     let layer_refs: Vec<CudaInkling2CausalLayerRef<'_>> = weights
         .layers
         .iter()
-        .zip(packed_layers.iter())
-        .map(|(l, pl)| CudaInkling2CausalLayerRef {
-            wq_du: &l.wq_du,
-            wk_dv: &l.wk_dv,
-            wv_dv: &l.wv_dv,
-            wo_ud: &l.wo_ud,
-            attn_sink_proj: &l.causal.attn_sink_proj,
-            attn_gate_proj: l.causal.attn_gate_proj.as_deref(),
-            attn_rel_proj: l.causal.attn_rel_proj.as_deref(),
-            router_weight: &l.router_weight,
-            experts_w13_packed: &pl.w13_packed,
-            experts_w13_scales: &pl.w13_scales,
-            experts_w2_packed: &pl.w2_packed,
-            experts_w2_scales: &pl.w2_scales,
+        .zip(temp_slabs.iter())
+        .map(|(l, tmp)| {
+            let (s13, s2) = match (l.packed_w13.as_ref(), l.packed_w2.as_ref(), tmp.as_ref()) {
+                (Some(a), Some(b), _) => (a, b),
+                (_, _, Some((a, b))) => (a, b),
+                _ => unreachable!("either pre-packed or freshly packed slabs exist"),
+            };
+            CudaInkling2CausalLayerRef {
+                wq_du: &l.wq_du,
+                wk_dv: &l.wk_dv,
+                wv_dv: &l.wv_dv,
+                wo_ud: &l.wo_ud,
+                attn_sink_proj: &l.causal.attn_sink_proj,
+                attn_gate_proj: l.causal.attn_gate_proj.as_deref(),
+                attn_rel_proj: l.causal.attn_rel_proj.as_deref(),
+                router_weight: &l.router_weight,
+                experts_w13_packed: &s13.packed,
+                experts_w13_scales_f16: &s13.scales_f16,
+                experts_w2_packed: &s2.packed,
+                experts_w2_scales_f16: &s2.scales_f16,
+            }
         })
         .collect();
 
@@ -183,6 +190,7 @@ pub(crate) fn try_build_cuda_causal_resident(
         spec.num_experts_per_tok.min(spec.n_routed_experts).max(1),
         spec.intermediate_size,
         spec.vocab_size,
+        expert_bits,
         &layer_refs,
         &loop_ctrls_ref,
         &weights.lm_head,

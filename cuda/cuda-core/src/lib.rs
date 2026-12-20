@@ -206,6 +206,7 @@ impl CudaBackendHandle {
         top_k: usize,
         inter: usize,
         vocab_size: usize,
+        expert_bits: u8,
         layers: &[CudaInkling2CausalLayerRef<'_>],
         loop_ctrls: &[[CudaInkling2LoopCtrlRef<'_>; 4]],
         lm_head: &[f32],
@@ -233,6 +234,7 @@ impl CudaBackendHandle {
             top_k,
             inter,
             vocab_size,
+            expert_bits,
             layers,
             loop_ctrls,
             lm_head,
@@ -1367,7 +1369,7 @@ mod tests {
             return;
         }
         let res =
-            handle.create_inkling2_causal_resident(16, 16, 16, 2, 4, 4, 2, 8, 32, &[], &[], &[]);
+            handle.create_inkling2_causal_resident(16, 16, 16, 2, 4, 4, 2, 8, 32, 4, &[], &[], &[]);
         assert!(matches!(res, Err(CoreError::Unsupported(_))));
     }
 }

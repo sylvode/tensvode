@@ -6,7 +6,7 @@ use tensvode_core_error::CoreResult;
 use tensvode_core_traits::Tokenizer;
 use tensvode_loader_tokenizer::HfJsonTokenizer;
 
-use crate::inkling2_native_bridge::{Inkling2WorkingWeights, quantize_2bit_group_symmetric};
+use crate::inkling2_native_bridge::Inkling2WorkingWeights;
 
 /// Tokenizes prompt text identically across Stage 0..4 training and Stage 5 `TVQPACK` serving.
 ///
@@ -171,45 +171,6 @@ pub fn run_inkling2_loop1_fast_pass(
         }
     }
     cur
-}
-
-pub(crate) fn quantize_experts_parallel(
-    experts: &[Vec<f32>],
-    n_threads: usize,
-) -> Vec<(usize, Vec<u8>, f32)> {
-    if experts.len() < 8 {
-        return experts
-            .iter()
-            .map(|e| {
-                let (packed, scale) = quantize_2bit_group_symmetric(e);
-                (e.len(), packed, scale)
-            })
-            .collect();
-    }
-    let workers = n_threads.clamp(1, 16).min(experts.len());
-    let chunk = experts.len().div_ceil(workers);
-    let mut results = Vec::with_capacity(experts.len());
-    std::thread::scope(|s| {
-        let handles: Vec<_> = experts
-            .chunks(chunk)
-            .map(|ch| {
-                s.spawn(move || {
-                    ch.iter()
-                        .map(|e| {
-                            let (packed, scale) = quantize_2bit_group_symmetric(e);
-                            (e.len(), packed, scale)
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        for h in handles {
-            if let Ok(mut part) = h.join() {
-                results.append(&mut part);
-            }
-        }
-    });
-    results
 }
 
 pub(crate) fn dequantize_experts_parallel(

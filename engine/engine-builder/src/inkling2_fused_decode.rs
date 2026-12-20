@@ -643,6 +643,12 @@ impl Inkling2CausalDecodeSession {
                 *l = cap * (*l * inv_cap).tanh();
             }
         }
+        let unpadded = spec.effective_unpadded_vocab();
+        if unpadded < logits.len() {
+            for l in &mut logits[unpadded..] {
+                *l = f32::NEG_INFINITY;
+            }
+        }
 
         Ok(Inkling2CausalStepOutput {
             loop1_hidden,
@@ -929,8 +935,6 @@ fn run_situ_moe_experts(
     situ_linear_beta: f32,
 ) -> Vec<f32> {
     let eval_one = |e_idx: usize, rw: f32| -> Vec<f32> {
-        let w13 = &layer.experts_w13[e_idx];
-        let w2 = &layer.experts_w2[e_idx];
         let inv_beta = 1.0_f32 / situ_beta.max(1e-6);
         let inv_lb = if situ_linear_beta > 0.0 {
             1.0_f32 / situ_linear_beta
@@ -938,7 +942,27 @@ fn run_situ_moe_experts(
             0.0
         };
         let mut mid = vec![0.0_f32; inter];
-        for j in 0..inter {
+        if let (Some(p13), Some(p2)) = (&layer.packed_w13, &layer.packed_w2) {
+            for (j, slot) in mid.iter_mut().enumerate() {
+                let gv = p13.dot_row(e_idx, j, x);
+                let uv = p13.dot_row(e_idx, inter + j, x);
+                let g_act = situ_beta * (gv * inv_beta).tanh() * sigmoid_f32(gv);
+                let u_act = if situ_linear_beta > 0.0 {
+                    situ_linear_beta * (uv * inv_lb).tanh()
+                } else {
+                    uv
+                };
+                *slot = g_act * u_act;
+            }
+            let mut out = vec![0.0_f32; h];
+            for (r, slot) in out.iter_mut().enumerate() {
+                *slot = rw * p2.dot_row(e_idx, r, &mid);
+            }
+            return out;
+        }
+        let w13 = &layer.experts_w13[e_idx];
+        let w2 = &layer.experts_w2[e_idx];
+        for (j, slot) in mid.iter_mut().enumerate() {
             let gv = dot_f32_unrolled(&w13[j * h..(j + 1) * h], x);
             let uv = dot_f32_unrolled(&w13[(inter + j) * h..(inter + j + 1) * h], x);
             let g_act = situ_beta * (gv * inv_beta).tanh() * sigmoid_f32(gv);
@@ -947,7 +971,7 @@ fn run_situ_moe_experts(
             } else {
                 uv
             };
-            mid[j] = g_act * u_act;
+            *slot = g_act * u_act;
         }
         let mut out = vec![0.0_f32; h];
         for (r, slot) in out.iter_mut().enumerate() {

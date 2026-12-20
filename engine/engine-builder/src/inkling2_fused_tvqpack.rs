@@ -24,12 +24,13 @@ pub use crate::inkling2_fused_decode::{
 };
 use crate::inkling2_fused_decode::{Inkling2CausalGlobalParams, Inkling2CausalLayerParams};
 use crate::inkling2_fused_math::{
-    dequantize_experts_parallel, quantize_experts_parallel, read_bytes, read_f32, read_f32_vec,
-    read_str, read_u8, read_u32,
+    dequantize_experts_parallel, read_bytes, read_f32, read_f32_vec, read_str, read_u8, read_u32,
 };
 pub use crate::inkling2_fused_math::{
     embed_inkling2_token_mean, run_inkling2_loop1_fast_pass, tokenize_inkling2_text,
 };
+use crate::inkling2_gguf::format_inkling2_turn_prompt;
+use crate::inkling2_group_quant::{Inkling2ExpertQuantFormat, Inkling2PackedExpertSlab};
 use crate::inkling2_hf_causal_load::{
     decode_causal_global_params, decode_causal_layer_params, encode_causal_global_params,
     encode_causal_layer_params,
@@ -45,8 +46,8 @@ use crate::tvqpack_runtime::{TVQPACK_BASELINE_CONTEXT_TOKENS, TvqPackGenerateRep
 /// Canonical manifest schema identifier for standalone fused `Inkling-2 + JEV` `TVQPACK` dirs.
 pub const INKLING2_FUSED_TVQPACK_SCHEMA: &str = "tv-tvqpack-inkling2/v1";
 
-/// Canonical quantization codec identifier for fused `Inkling-2` 2-bit STE MoE + protected layers.
-pub const INKLING2_FUSED_QUANT_CODEC: &str = "tvq.inkling2.mixed_2bpw_ste_v1";
+/// Canonical quantization codec identifier for fused `Inkling-2` per-group-32 MoE packages.
+pub const INKLING2_FUSED_QUANT_CODEC: &str = "tvq.inkling2.mixed_q4g32_ste_v1";
 
 /// Binary magic header for self-contained fused `Inkling-2` `payload.tvq` blobs.
 pub const INKLING2_FUSED_PAYLOAD_MAGIC: &[u8; 8] = b"TVQINK2F";
@@ -69,7 +70,9 @@ impl Inkling2FusionLineage {
             sft_adapter_sha256: None,
             rl_adapter_sha256: None,
             merged_adapter_sha256: None,
-            quant_codec: INKLING2_FUSED_QUANT_CODEC.to_string(),
+            quant_codec: Inkling2ExpertQuantFormat::default_from_env()
+                .codec_name()
+                .to_string(),
         }
     }
 }
@@ -139,7 +142,7 @@ pub fn encode_inkling2_fused_payload(
         .map_err(|_| CoreError::Config("failed to serialize Inkling2TopologySpec"))?;
     let mut buf = Vec::with_capacity(64 * 1024);
     buf.extend_from_slice(INKLING2_FUSED_PAYLOAD_MAGIC);
-    write_u32(&mut buf, 4); // payload format version 4: 2-bit w13/w2 experts + full causal AttnRes/SWA/ShortConv/VarLoop + global dynamic sconv proj
+    write_u32(&mut buf, 5); // payload format version 5: per-group-32 (Q4/Q2) packed MoE slabs + full causal params + unpadded_vocab
     write_bytes(&mut buf, &spec_json);
     write_f32_slice(&mut buf, &weights.embed_tokens);
     write_f32_slice(&mut buf, &weights.final_norm);
@@ -150,6 +153,9 @@ pub fn encode_inkling2_fused_payload(
     let n_threads = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(4);
+    let q_fmt = Inkling2ExpertQuantFormat::default_from_env();
+    let h = weights.spec.hidden_size;
+    let inter = weights.spec.intermediate_size;
     for l in &weights.layers {
         write_u32(&mut buf, l.layer_idx as u32);
         buf.push(u8::from(l.in_loop_core));
@@ -161,19 +167,29 @@ pub fn encode_inkling2_fused_payload(
         write_f32_slice(&mut buf, &l.wo_ud);
         write_f32_slice(&mut buf, &l.router_weight);
         write_f32_slice(&mut buf, &l.router_bias);
-        write_u32(&mut buf, l.experts_w13.len() as u32);
-        let q13 = quantize_experts_parallel(&l.experts_w13, n_threads);
-        for (orig_len, packed, scale) in q13 {
-            write_u32(&mut buf, orig_len as u32);
-            buf.extend_from_slice(&scale.to_le_bytes());
-            write_bytes(&mut buf, &packed);
+        if let Some(ref s13) = l.packed_w13 {
+            s13.encode_v5(&mut buf);
+        } else {
+            let s13 = Inkling2PackedExpertSlab::pack_from_f32_experts(
+                &l.experts_w13,
+                2 * inter,
+                h,
+                q_fmt,
+                n_threads,
+            )?;
+            s13.encode_v5(&mut buf);
         }
-        write_u32(&mut buf, l.experts_w2.len() as u32);
-        let q2 = quantize_experts_parallel(&l.experts_w2, n_threads);
-        for (orig_len, packed, scale) in q2 {
-            write_u32(&mut buf, orig_len as u32);
-            buf.extend_from_slice(&scale.to_le_bytes());
-            write_bytes(&mut buf, &packed);
+        if let Some(ref s2) = l.packed_w2 {
+            s2.encode_v5(&mut buf);
+        } else {
+            let s2 = Inkling2PackedExpertSlab::pack_from_f32_experts(
+                &l.experts_w2,
+                h,
+                inter,
+                q_fmt,
+                n_threads,
+            )?;
+            s2.encode_v5(&mut buf);
         }
         encode_causal_layer_params(&mut buf, &l.causal);
     }
@@ -254,9 +270,7 @@ impl Inkling2FusedRuntime {
                 dir.display()
             ))
         })?;
-        let payload_bytes = std::fs::read(dir.join("payload.tvq")).map_err(|e| {
-            CoreError::IoError(format!("failed reading {}/payload.tvq: {e}", dir.display()))
-        })?;
+        let payload_path = dir.join("payload.tvq");
         let merkle_bytes = std::fs::read(dir.join("merkle.mrkl")).map_err(|e| {
             CoreError::IoError(format!("failed reading {}/merkle.mrkl: {e}", dir.display()))
         })?;
@@ -272,13 +286,6 @@ impl Inkling2FusedRuntime {
         let expected_payload_sha = manifest["payload_sha256"]
             .as_str()
             .ok_or(CoreError::ArtifactCorrupted("missing payload_sha256"))?;
-        let actual_payload_sha = sha256_hex(&payload_bytes);
-        if actual_payload_sha != expected_payload_sha {
-            return Err(CoreError::ArtifactVerify(
-                "Inkling2 TVQPACK payload_sha256 mismatch",
-            ));
-        }
-
         let expected_merkle_root = manifest["merkle_root_sha256"]
             .as_str()
             .ok_or(CoreError::ArtifactCorrupted("missing merkle_root_sha256"))?;
@@ -290,12 +297,6 @@ impl Inkling2FusedRuntime {
         }
         let expected_pages: Vec<String> = serde_json::from_slice(&merkle_bytes)
             .map_err(|_| CoreError::ArtifactCorrupted("corrupted merkle.mrkl"))?;
-        let actual_pages: Vec<String> = payload_bytes.chunks(16 * 1024).map(sha256_hex).collect();
-        if actual_pages != expected_pages {
-            return Err(CoreError::ArtifactVerify(
-                "Inkling2 TVQPACK Merkle 16 KiB page digest mismatch",
-            ));
-        }
 
         let ctx_tokens = manifest["context_baseline_tokens"].as_u64().unwrap_or(0);
         if ctx_tokens < INKLING2_CONTEXT_BASELINE_1M {
@@ -304,10 +305,37 @@ impl Inkling2FusedRuntime {
             ));
         }
 
-        let (weights, maybe_bundle) = decode_inkling2_fused_payload(
-            &payload_bytes,
-            manifest["base_sha256"].as_str().unwrap_or(""),
-        )?;
+        let base_sha = manifest["base_sha256"].as_str().unwrap_or("");
+        let (weights, maybe_bundle, actual_payload_sha, verified_payload_bytes) =
+            if crate::inkling2_gguf_to_tvqpack::peek_payload_version(&payload_path)? == 5 {
+                let (w, b, nbytes) =
+                    crate::inkling2_gguf_to_tvqpack::stream_verify_and_decode_v5_file(
+                        &payload_path,
+                        expected_payload_sha,
+                        &expected_pages,
+                        base_sha,
+                    )?;
+                (w, b, expected_payload_sha.to_string(), nbytes)
+            } else {
+                let payload_bytes = std::fs::read(&payload_path).map_err(|e| {
+                    CoreError::IoError(format!("failed reading {}: {e}", payload_path.display()))
+                })?;
+                let actual_sha = sha256_hex(&payload_bytes);
+                if actual_sha != expected_payload_sha {
+                    return Err(CoreError::ArtifactVerify(
+                        "Inkling2 TVQPACK payload_sha256 mismatch",
+                    ));
+                }
+                let actual_pages: Vec<String> =
+                    payload_bytes.chunks(16 * 1024).map(sha256_hex).collect();
+                if actual_pages != expected_pages {
+                    return Err(CoreError::ArtifactVerify(
+                        "Inkling2 TVQPACK Merkle 16 KiB page digest mismatch",
+                    ));
+                }
+                let (w, b) = decode_inkling2_fused_payload(&payload_bytes, base_sha)?;
+                (w, b, actual_sha, payload_bytes.len())
+            };
 
         let manifest_jev_sha = manifest["jev_head_sha256"]
             .as_str()
@@ -436,7 +464,7 @@ impl Inkling2FusedRuntime {
             lineage,
             manifest_sha256,
             payload_sha256: actual_payload_sha,
-            verified_payload_bytes: payload_bytes.len(),
+            verified_payload_bytes,
             parent_reads: AtomicUsize::new(0),
             zone_a_cache: Mutex::new(HashMap::new()),
             ssd_kv,
@@ -785,7 +813,14 @@ impl Inkling2FusedRuntime {
         }
         let max_new = max_tokens.max(1);
         let t_start = Instant::now();
-        let prompt_ids = self.tokenize_text(prompt);
+        let formatted_prompt;
+        let effective_prompt = if self.tokenizer.is_some() && !prompt.contains("<|message_") {
+            formatted_prompt = format_inkling2_turn_prompt(prompt, "none", true);
+            formatted_prompt.as_str()
+        } else {
+            prompt
+        };
+        let prompt_ids = self.tokenize_text(effective_prompt);
         let prompt_tokens = prompt_ids.len().max(1);
         let ctx_limit = self.context_length();
         if prompt_tokens > ctx_limit || prompt_tokens.saturating_add(max_new) > ctx_limit {
@@ -834,10 +869,6 @@ impl Inkling2FusedRuntime {
             if step == 0 {
                 ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
             }
-            if eos_id == Some(best_tok) && generated_count > 0 {
-                finish_reason = "stop";
-                break;
-            }
             let piece = self
                 .tokenizer
                 .as_ref()
@@ -845,6 +876,27 @@ impl Inkling2FusedRuntime {
                 .map(|b| String::from_utf8_lossy(b).into_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("tok_{best_tok}"));
+            if (eos_id == Some(best_tok)
+                || piece == "<|end_message|>"
+                || piece == "<|endoftext|>"
+                || best_tok == 200_006)
+                && generated_count > 0
+            {
+                finish_reason = "stop";
+                break;
+            }
+            if has_hf_tok && piece.starts_with("<|") && piece.ends_with("|>") {
+                if step + 1 < max_new {
+                    let next = self.step_causal_session(
+                        &mut session,
+                        best_tok as u32,
+                        Inkling2WritebackEvalMode::TrainedEmbedded,
+                        true,
+                    )?;
+                    cur_logits = next.logits;
+                }
+                continue;
+            }
             if let Some(cb) = on_delta.as_deref_mut() {
                 if !has_hf_tok && generated_count > 0 {
                     cb(" ")?;
@@ -993,7 +1045,7 @@ fn decode_inkling2_fused_payload(
     }
     let mut cur = 8_usize;
     let ver = read_u32(raw, &mut cur)?;
-    if ver != 1 && ver != 2 && ver != 3 && ver != 4 {
+    if !(1..=5).contains(&ver) {
         return Err(CoreError::Unsupported(
             "unsupported Inkling2 fused TVQPACK payload version",
         ));
@@ -1025,32 +1077,39 @@ fn decode_inkling2_fused_payload(
         let wo_ud = read_f32_vec(raw, &mut cur)?;
         let router_weight = read_f32_vec(raw, &mut cur)?;
         let router_bias = read_f32_vec(raw, &mut cur)?;
-        let n_w13 = read_u32(raw, &mut cur)? as usize;
-        let experts_w13 = if ver >= 2 {
-            let mut items = Vec::with_capacity(n_w13);
-            for _ in 0..n_w13 {
+        let (experts_w13, experts_w2, packed_w13, packed_w2) = if ver >= 5 {
+            let s13 = Inkling2PackedExpertSlab::decode_v5(raw, &mut cur)?;
+            let s2 = Inkling2PackedExpertSlab::decode_v5(raw, &mut cur)?;
+            (Vec::new(), Vec::new(), Some(s13), Some(s2))
+        } else {
+            let n_w13 = read_u32(raw, &mut cur)? as usize;
+            let w13 = if ver >= 2 {
+                let mut items = Vec::with_capacity(n_w13);
+                for _ in 0..n_w13 {
+                    let expected_len = read_u32(raw, &mut cur)? as usize;
+                    let scale = read_f32(raw, &mut cur)?;
+                    let packed = read_bytes(raw, &mut cur)?;
+                    items.push((packed, scale, expected_len));
+                }
+                dequantize_experts_parallel(&items, dequantize_2bit_packed)?
+            } else {
+                let mut exps = Vec::with_capacity(n_w13);
+                for _ in 0..n_w13 {
+                    exps.push(read_f32_vec(raw, &mut cur)?);
+                }
+                exps
+            };
+            let n_w2 = read_u32(raw, &mut cur)? as usize;
+            let mut w2_items = Vec::with_capacity(n_w2);
+            for _ in 0..n_w2 {
                 let expected_len = read_u32(raw, &mut cur)? as usize;
                 let scale = read_f32(raw, &mut cur)?;
                 let packed = read_bytes(raw, &mut cur)?;
-                items.push((packed, scale, expected_len));
+                w2_items.push((packed, scale, expected_len));
             }
-            dequantize_experts_parallel(&items, dequantize_2bit_packed)?
-        } else {
-            let mut exps = Vec::with_capacity(n_w13);
-            for _ in 0..n_w13 {
-                exps.push(read_f32_vec(raw, &mut cur)?);
-            }
-            exps
+            let w2 = dequantize_experts_parallel(&w2_items, dequantize_2bit_packed)?;
+            (w13, w2, None, None)
         };
-        let n_w2 = read_u32(raw, &mut cur)? as usize;
-        let mut w2_items = Vec::with_capacity(n_w2);
-        for _ in 0..n_w2 {
-            let expected_len = read_u32(raw, &mut cur)? as usize;
-            let scale = read_f32(raw, &mut cur)?;
-            let packed = read_bytes(raw, &mut cur)?;
-            w2_items.push((packed, scale, expected_len));
-        }
-        let experts_w2 = dequantize_experts_parallel(&w2_items, dequantize_2bit_packed)?;
         let causal = if ver >= 3 {
             decode_causal_layer_params(raw, &mut cur, ver)?
         } else {
@@ -1069,6 +1128,8 @@ fn decode_inkling2_fused_payload(
             router_bias,
             experts_w13,
             experts_w2,
+            packed_w13,
+            packed_w2,
             causal,
         });
     }

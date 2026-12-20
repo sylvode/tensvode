@@ -54,6 +54,8 @@ pub struct Inkling2TopologySpec {
     pub intermediate_size: usize,
     pub route_scale: f32,
     pub vocab_size: usize,
+    #[serde(default)]
+    pub unpadded_vocab_size: usize,
     pub rms_norm_eps: f32,
     pub sliding_window_size: usize,
     pub attn_res_block_size: usize,
@@ -84,6 +86,7 @@ impl Inkling2TopologySpec {
             intermediate_size: 1152,
             route_scale: 8.0,
             vocab_size: 201_024,
+            unpadded_vocab_size: 200_058,
             rms_norm_eps: 1e-6,
             sliding_window_size: 1024,
             attn_res_block_size: 6,
@@ -140,6 +143,7 @@ impl Inkling2TopologySpec {
             intermediate_size: u(tc, "intermediate_size", 1152),
             route_scale: f(tc, "route_scale", 8.0),
             vocab_size: u(tc, "vocab_size", 201_024),
+            unpadded_vocab_size: u(tc, "unpadded_vocab_size", u(tc, "vocab_size", 201_024)),
             rms_norm_eps: f(tc, "rms_norm_eps", 1e-6),
             sliding_window_size: u(tc, "sliding_window_size", 1024),
             attn_res_block_size: tc
@@ -214,6 +218,15 @@ impl Inkling2TopologySpec {
         self.num_key_value_heads * self.head_dim
     }
 
+    #[must_use]
+    pub const fn effective_unpadded_vocab(&self) -> usize {
+        if self.unpadded_vocab_size > 0 && self.unpadded_vocab_size <= self.vocab_size {
+            self.unpadded_vocab_size
+        } else {
+            self.vocab_size
+        }
+    }
+
     /// Computes exact physical execution layer schedule for `passes` loop iterations.
     #[must_use]
     pub fn execution_schedule(&self, passes: usize) -> Vec<(usize, usize)> {
@@ -275,10 +288,14 @@ pub struct Inkling2WorkingLayer {
     /// MoE router weights `[n_experts, hidden_size]` + bias `[n_experts]`.
     pub router_weight: Vec<f32>,
     pub router_bias: Vec<f32>,
-    /// Per-expert SwiGLU/SITU gate+up `[n_experts][2 * intermediate_size * hidden_size]` (or compact slice).
+    /// Per-expert SwiGLU/SITU gate+up `[n_experts][2 * intermediate_size * hidden_size]` (or empty when packed).
     pub experts_w13: Vec<Vec<f32>>,
-    /// Per-expert down projection `[n_experts][hidden_size * intermediate_size]`.
+    /// Per-expert down projection `[n_experts][hidden_size * intermediate_size]` (or empty when packed).
     pub experts_w2: Vec<Vec<f32>>,
+    /// Compact per-group-32 packed `w13` expert slab (TVQPACK v5 zero-expansion serving path).
+    pub packed_w13: Option<crate::inkling2_group_quant::Inkling2PackedExpertSlab>,
+    /// Compact per-group-32 packed `w2` expert slab (TVQPACK v5 zero-expansion serving path).
+    pub packed_w2: Option<crate::inkling2_group_quant::Inkling2PackedExpertSlab>,
     /// Causal attention, short-conv, AttnRes, sink, gate, and relative-bias parameters.
     pub causal: Inkling2CausalLayerParams,
 }
@@ -372,6 +389,7 @@ impl Inkling2WorkingWeights {
             intermediate_size,
             route_scale: 4.0,
             vocab_size,
+            unpadded_vocab_size: vocab_size,
             rms_norm_eps: 1e-6,
             sliding_window_size: 1024,
             attn_res_block_size: 6,
@@ -437,6 +455,8 @@ impl Inkling2WorkingWeights {
                 router_bias: vec![0.0_f32; n_experts],
                 experts_w13,
                 experts_w2,
+                packed_w13: None,
+                packed_w2: None,
                 causal,
             });
         }
@@ -586,6 +606,8 @@ impl Inkling2WorkingWeights {
                 router_bias,
                 experts_w13,
                 experts_w2,
+                packed_w13: None,
+                packed_w2: None,
                 causal,
             });
         }
@@ -696,6 +718,10 @@ impl Inkling2WorkingWeights {
             intermediate_size: get_u("inkling2_loop.expert_feed_forward_length", 1152),
             route_scale: get_f("inkling2_loop.expert_weights_scale", 8.0),
             vocab_size: get_u("inkling2_loop.vocab_size", 201_024),
+            unpadded_vocab_size: get_u(
+                "inkling2_loop.vocab_size_unpadded",
+                get_u("inkling2_loop.vocab_size", 201_024),
+            ),
             rms_norm_eps: get_f("inkling2_loop.attention.layer_norm_rms_epsilon", 1e-6),
             sliding_window_size: get_u("inkling2_loop.attention.sliding_window", 1024),
             attn_res_block_size: get_u("inkling2_loop.attn_res.block_size", 6),
@@ -833,6 +859,8 @@ impl Inkling2WorkingWeights {
                 router_bias,
                 experts_w13,
                 experts_w2,
+                packed_w13: None,
+                packed_w2: None,
                 causal,
             });
         }
@@ -972,6 +1000,8 @@ impl Inkling2WorkingWeights {
                 router_bias,
                 experts_w13,
                 experts_w2,
+                packed_w13: None,
+                packed_w2: None,
                 causal: layer.causal.clone(),
             });
             kept_per_layer.push(kept);
@@ -1813,14 +1843,8 @@ fn decode_hf_experts_layer(
 }
 
 fn dequantize_2bit_group_symmetric(weights: &[f32]) -> Vec<f32> {
-    let (packed, scale) = quantize_2bit_group_symmetric(weights);
-    let levels = [-1.5_f32, -0.5_f32, 0.5_f32, 1.5_f32];
-    (0..weights.len())
-        .map(|i| {
-            let code = ((packed[i / 4] >> ((i % 4) * 2)) & 0x03) as usize;
-            levels[code] * scale
-        })
-        .collect()
+    let fmt = crate::inkling2_group_quant::Inkling2ExpertQuantFormat::default_from_env();
+    crate::inkling2_group_quant::quantize_dequantize_group32_ste(weights, fmt)
 }
 
 /// Deterministic symmetric 2-bit packer (`{-1.5, -0.5, +0.5, +1.5} * scale`) packing 4 weights/byte.
