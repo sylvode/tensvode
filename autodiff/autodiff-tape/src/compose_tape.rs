@@ -248,8 +248,22 @@ impl ComposeTapeCheckpoint {
             DocValue::Str(self.plan_digest.clone()),
         );
         root.insert("step".to_string(), DocValue::Int(self.step as i64));
-        fs::write(path, DocValue::Table(root).to_canonical_json())
-            .map_err(|e| CoreError::IoError(format!("write ckpt {}: {e}", path.display())))
+        let payload = DocValue::Table(root).to_canonical_json();
+        let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp_path).map_err(|e| {
+                CoreError::IoError(format!("create ckpt tmp {}: {e}", tmp_path.display()))
+            })?;
+            file.write_all(payload.as_bytes()).map_err(|e| {
+                CoreError::IoError(format!("write ckpt tmp {}: {e}", tmp_path.display()))
+            })?;
+            file.sync_all().map_err(|e| {
+                CoreError::IoError(format!("sync ckpt tmp {}: {e}", tmp_path.display()))
+            })?;
+        }
+        fs::rename(&tmp_path, path)
+            .map_err(|e| CoreError::IoError(format!("rename ckpt {}: {e}", path.display())))
     }
 
     /// Loads checkpoint and verifies exact match with expected `graph_semantic_digest` &

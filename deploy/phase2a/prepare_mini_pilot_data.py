@@ -1021,6 +1021,87 @@ def generate_datasets(out_dir: Path, sft_count: int, jev_count: int, rl_groups: 
             ],
         },
     }
+    # 2b. Multi-step ordered tv-jev-transition/v3 trajectories with strict family-disjoint split
+    # BEFORE augmentation and explicit terminal vs truncated separation.
+    v3_path = out_dir / "stage2_jev_transitions_v3.jsonl"
+    v3_families = [
+        ("fam-rust-build", "train", "Fix Rust type mismatch and verify unit test", [
+            ("inspect", "Read compiler diagnostic span", 8.0),
+            ("patch", "Apply minimal type fix", 45.0),
+            ("test", "Run targeted crate unit test", 140.0),
+            ("finish", "Report verified build", 4.0),
+        ]),
+        ("fam-sql-plan", "train", "Resolve slow query index regression", [
+            ("explain", "Inspect query execution plan", 12.0),
+            ("index", "Add covering composite index", 60.0),
+            ("bench", "Re-run query latency probe", 110.0),
+        ]),
+        ("fam-gui-flow", "train", "Complete multi-step desktop settings update", [
+            ("locate", "Locate active window tree", 10.0),
+            ("click", "Activate target control", 25.0),
+            ("verify", "Confirm persisted setting state", 15.0),
+        ]),
+        ("fam-net-retry", "val", "Diagnose intermittent TLS handshake timeout", [
+            ("trace", "Capture handshake timing summary", 14.0),
+            ("probe", "Check upstream cert chain", 35.0),
+            ("confirm", "Verify clean reconnect", 20.0),
+        ]),
+        ("fam-mem-leak", "val", "Isolate KV lease leak on cancelled stream", [
+            ("snapshot", "Inspect active lease counters", 9.0),
+            ("repro", "Trigger cancel-storm probe", 80.0),
+            ("verify", "Confirm zero residual leases", 18.0),
+        ]),
+    ]
+    v3_records = 0
+    v3_edges = 0
+    with v3_path.open("w", encoding="utf-8") as fv3:
+        for fam_idx, (fam_id, split_name, goal, steps_spec) in enumerate(v3_families):
+            traj_id = f"traj-v3-{fam_idx:03d}"
+            n_steps = len(steps_spec)
+            for s_idx, (act_id, meaning, cost_ms) in enumerate(steps_spec):
+                is_last = s_idx + 1 == n_steps
+                is_truncated = is_last and fam_id == "fam-sql-plan"
+                is_terminal = is_last and not is_truncated
+                cutoff = s_idx * 10 + 2
+                exec_ev = s_idx * 10 + 3
+                succ_ev = None if is_last else s_idx * 10 + 5
+                succ_ref = None if is_last else f"{traj_id}-obs-{s_idx + 1}"
+                cands = [
+                    {"id": cid, "meaning": cmean, "cost_estimate_ms": ccost}
+                    for cid, cmean, ccost in steps_spec
+                ]
+                rec = {
+                    "schema": "tv-jev-transition/v3",
+                    "trajectory_id": traj_id,
+                    "family_id": fam_id,
+                    "split": split_name,
+                    "step": s_idx,
+                    "observed": {
+                        "revision": s_idx + 1,
+                        "feature_time": s_idx * 10,
+                        "cutoff_event": cutoff,
+                        "goal": goal,
+                        "state_ref": f"{traj_id}-obs-{s_idx}",
+                        "candidates": cands,
+                    },
+                    "target": {
+                        "executed_id": act_id,
+                        "execution_event": exec_ev,
+                        "successor_event": succ_ev,
+                        "successor_ref": succ_ref,
+                        "result": "truncated_budget" if is_truncated else ("done" if is_terminal else "advanced"),
+                        "elapsed_ms": cost_ms,
+                        "terminal": is_terminal,
+                        "truncated": is_truncated,
+                        "task_value": 1.0 if not is_truncated else 0.3,
+                        "compute_gain": 0.25 if s_idx == 0 else -0.05,
+                    },
+                }
+                fv3.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                v3_records += 1
+                if succ_ref is not None:
+                    v3_edges += 1
+
     calib_path = out_dir / "stage4_calib_splits.json"
     calib_path.write_text(json.dumps(calib_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -1032,6 +1113,8 @@ def generate_datasets(out_dir: Path, sft_count: int, jev_count: int, rl_groups: 
         "jev_steps_total": jev_train + jev_val,
         "jev_train": jev_train,
         "jev_val": jev_val,
+        "jev_v3_transition_records": v3_records,
+        "jev_v3_real_successor_edges": v3_edges,
         "jev_unique_scenarios": len(JEV_SCENARIOS),
         "jev_3class_counts": three_class_counts,
         "grpo_groups": grpo_pairs,

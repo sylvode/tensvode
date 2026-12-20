@@ -30,7 +30,7 @@ use tensvode_model_ir::{
 use crate::compose_train_real::{
     FEATURE_SCHEMA_REAL, REAL_MODEL_PROVENANCE, REAL_OBSERVER_SPEC, compute_adapter_dir_sha256,
     extract_real_model_features, observer_spec_digest_with_adapter, resolve_compose_model_arg,
-    train_jev_mor_v2_head_from_opt, train_stage2b_zero_init_writeback,
+    train_jev_mor_and_writeback_interleaved,
 };
 
 // Version the fixture cache separately from real extracted features so fixture rows can never
@@ -247,6 +247,37 @@ impl FeatureSource {
                 return Err(CoreError::ArtifactCorrupted(
                     "next_hidden does not match declared transition",
                 ));
+            }
+        }
+        // Reject any directed transition cycle (e.g. 0 -> 1 -> 0) within an episode.
+        let mut color = vec![0_u8; self.rows.len()];
+        for start in 0..self.rows.len() {
+            if color[start] != 0 {
+                continue;
+            }
+            let mut cur = start;
+            let mut path = Vec::new();
+            loop {
+                if color[cur] == 1 {
+                    return Err(CoreError::Config(
+                        "transition cycle detected within episode",
+                    ));
+                }
+                if color[cur] == 2 {
+                    break;
+                }
+                color[cur] = 1;
+                path.push(cur);
+                if let Some(ref next_id) = self.rows[cur].next_state_id {
+                    cur = *ids
+                        .get(next_id)
+                        .ok_or(CoreError::Config("unknown next_state_id"))?;
+                } else {
+                    break;
+                }
+            }
+            for node in path {
+                color[node] = 2;
             }
         }
         Ok(())
@@ -760,225 +791,308 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
     } else {
         REAL_MODEL_PROVENANCE
     };
-    let (bundle, head_schema_str, loss_start, loss_end, eval_acc, eff_rank, total_steps) =
-        if use_jev_mor_v2 {
-            // T06: Implement real verified checkpoint resume & save for JevMoRDecisionHead v2.
-            let mut start_step = 0_u64;
-            let resume_head = if let Some(rk) = resume_ckpt {
-                let ckpt = ComposeTapeCheckpoint::load_verified(
-                    Path::new(rk),
-                    &train_plan.semantic_digest,
-                    &train_plan.checkpoint_signature,
-                )?;
-                let mut h = tensvode_model_head::JevMoRDecisionHead::try_new_zero_init(
-                    feats.hidden_dim,
-                    action_dim,
-                    1.0,
-                    0.35,
-                )?;
-                let load_vec = |key: &str, dst: &mut Vec<f32>| -> CoreResult<()> {
-                    let v = ckpt.params.get(key).ok_or(CoreError::ArtifactCorrupted(
-                        "missing JevMoRDecisionHead tensor in resume checkpoint",
-                    ))?;
-                    if v.len() != dst.len() {
-                        return Err(CoreError::ArtifactVerify(
-                            "JevMoRDecisionHead checkpoint tensor length mismatch",
-                        ));
-                    }
-                    *dst = v.clone();
-                    Ok(())
-                };
-                load_vec("router_weight", &mut h.router_weight)?;
-                load_vec("router_bias", &mut h.router_bias)?;
-                load_vec("expert_proj", &mut h.expert_proj)?;
-                load_vec("expert_bias", &mut h.expert_bias)?;
-                load_vec("domain_weight", &mut h.domain_weight)?;
-                load_vec("domain_bias", &mut h.domain_bias)?;
-                load_vec("query_weight", &mut h.query_weight)?;
-                load_vec("query_bias", &mut h.query_bias)?;
-                start_step = ckpt.step;
-                Some(h)
-            } else {
-                None
-            };
-            let (mor_head, ls, le, ev_acc) = train_jev_mor_v2_head_from_opt(
+    let (
+        bundle,
+        head_schema_str,
+        loss_start,
+        loss_end,
+        eval_acc,
+        eff_rank,
+        total_steps,
+        forecast_capable,
+    ) = if use_jev_mor_v2 {
+        let mut start_step = 0_u64;
+        let (resume_head, resume_wb) = if let Some(rk) = resume_ckpt {
+            let ckpt = ComposeTapeCheckpoint::load_verified(
+                Path::new(rk),
+                &train_plan.semantic_digest,
+                &train_plan.checkpoint_signature,
+            )?;
+            let mut h = tensvode_model_head::JevMoRDecisionHead::try_new_zero_init(
                 feats.hidden_dim,
                 action_dim,
-                &train_rows,
-                &val_rows,
-                steps_n,
-                lr,
-                resume_head,
+                1.0,
+                0.35,
             )?;
-            let next_total_steps = start_step + steps_n as u64;
-            if let Some(sk) = save_ckpt {
-                let ckpt = ComposeTapeCheckpoint {
-                    graph_semantic_digest: train_plan.semantic_digest.clone(),
-                    plan_digest: train_plan.plan_digest.clone(),
-                    checkpoint_signature: train_plan.checkpoint_signature.clone(),
-                    step: next_total_steps,
-                    params: BTreeMap::from([
-                        ("router_weight".to_string(), mor_head.router_weight.clone()),
-                        ("router_bias".to_string(), mor_head.router_bias.clone()),
-                        ("expert_proj".to_string(), mor_head.expert_proj.clone()),
-                        ("expert_bias".to_string(), mor_head.expert_bias.clone()),
-                        ("domain_weight".to_string(), mor_head.domain_weight.clone()),
-                        ("domain_bias".to_string(), mor_head.domain_bias.clone()),
-                        ("query_weight".to_string(), mor_head.query_weight.clone()),
-                        ("query_bias".to_string(), mor_head.query_bias.clone()),
-                    ]),
-                };
-                ckpt.save_json(Path::new(sk))?;
-            }
-            let mut bundle = mor_head.to_head_bundle(
-                "jev_mor_decision_head",
-                &feats.base_content_sha256,
-                &feats.graph_semantic_digest,
-                &feats.observer_spec_digest,
-                provenance,
-            )?;
-            if train_writeback {
-                let (wb, _wb_ls, _wb_le) = train_stage2b_zero_init_writeback(
-                    &mor_head,
-                    &train_rows,
-                    writeback_layer,
-                    writeback_pass,
-                    steps_n,
-                    lr,
+            let load_vec = |key: &str, dst: &mut Vec<f32>| -> CoreResult<()> {
+                let v = ckpt.params.get(key).ok_or(CoreError::ArtifactCorrupted(
+                    "missing JevMoRDecisionHead tensor in resume checkpoint",
+                ))?;
+                if v.len() != dst.len() {
+                    return Err(CoreError::ArtifactVerify(
+                        "JevMoRDecisionHead checkpoint tensor length mismatch",
+                    ));
+                }
+                *dst = v.clone();
+                Ok(())
+            };
+            load_vec("router_weight", &mut h.router_weight)?;
+            load_vec("router_bias", &mut h.router_bias)?;
+            load_vec("expert_proj", &mut h.expert_proj)?;
+            load_vec("expert_bias", &mut h.expert_bias)?;
+            load_vec("domain_weight", &mut h.domain_weight)?;
+            load_vec("domain_bias", &mut h.domain_bias)?;
+            load_vec("query_weight", &mut h.query_weight)?;
+            load_vec("query_bias", &mut h.query_bias)?;
+            let wb_resumed = if train_writeback {
+                let mut wb = tensvode_model_head::ZeroInitGatedWritebackModule::try_new_zero_init(
+                    feats.hidden_dim,
+                    16,
+                    tensvode_model_head::WritebackSiteId {
+                        layer: writeback_layer,
+                        pass: writeback_pass,
+                        site_name: "loop.pass_end".to_string(),
+                    },
                 )?;
-                wb.append_to_head_bundle(&mut bundle)?;
-            }
-            (
-                bundle,
-                TV_COMPOSE_JEV_SCHEMA_V2,
-                ls,
-                le,
-                ev_acc,
-                None,
-                next_total_steps,
-            )
+                load_vec("writeback.proj", &mut wb.proj_weight)?;
+                let alpha_vec =
+                    ckpt.params
+                        .get("writeback.gate_alpha")
+                        .ok_or(CoreError::ArtifactCorrupted(
+                            "missing writeback.gate_alpha in resume checkpoint",
+                        ))?;
+                if alpha_vec.len() != 1 {
+                    return Err(CoreError::ArtifactVerify(
+                        "writeback.gate_alpha checkpoint length mismatch",
+                    ));
+                }
+                wb.gate_alpha = alpha_vec[0];
+                Some(wb)
+            } else {
+                None
+            };
+            start_step = ckpt.step;
+            (Some(h), wb_resumed)
         } else {
-            let mut head =
-                JevCandidateScoringHead::new_zero_init(feats.hidden_dim, action_dim, 1.0);
-            let mut start_step = 0_u64;
-            if let Some(rk) = resume_ckpt {
-                let ckpt = ComposeTapeCheckpoint::load_verified(
-                    Path::new(rk),
-                    &train_plan.semantic_digest,
-                    &train_plan.checkpoint_signature,
-                )?;
-                if let Some(w) = ckpt.params.get("weight") {
-                    if w.len() == head.proj_hidden.len() {
-                        head.proj_hidden = w.clone();
-                    }
-                }
-                if let Some(b) = ckpt.params.get("bias") {
-                    if b.len() == head.bias.len() {
-                        head.bias = b.clone();
-                    }
-                }
-                start_step = ckpt.step;
+            (None, None)
+        };
+        let outcome = train_jev_mor_and_writeback_interleaved(
+            feats.hidden_dim,
+            action_dim,
+            &train_rows,
+            &val_rows,
+            steps_n,
+            lr,
+            resume_head,
+            train_writeback,
+            writeback_layer,
+            writeback_pass,
+            resume_wb,
+        )?;
+        let next_total_steps = start_step + steps_n as u64;
+        if let Some(sk) = save_ckpt {
+            let mut params = BTreeMap::from([
+                (
+                    "router_weight".to_string(),
+                    outcome.head.router_weight.clone(),
+                ),
+                ("router_bias".to_string(), outcome.head.router_bias.clone()),
+                ("expert_proj".to_string(), outcome.head.expert_proj.clone()),
+                ("expert_bias".to_string(), outcome.head.expert_bias.clone()),
+                (
+                    "domain_weight".to_string(),
+                    outcome.head.domain_weight.clone(),
+                ),
+                ("domain_bias".to_string(), outcome.head.domain_bias.clone()),
+                (
+                    "query_weight".to_string(),
+                    outcome.head.query_weight.clone(),
+                ),
+                ("query_bias".to_string(), outcome.head.query_bias.clone()),
+            ]);
+            if let Some(ref wb) = outcome.writeback {
+                params.insert("writeback.proj".to_string(), wb.proj_weight.clone());
+                params.insert("writeback.gate_alpha".to_string(), vec![wb.gate_alpha]);
+                params.insert(
+                    "writeback.site_meta".to_string(),
+                    vec![wb.site_id.layer as f32, wb.site_id.pass as f32],
+                );
             }
-
-            // Basis candidate embeddings for deterministic JEV ranking optimization
-            let cand_basis: Vec<Vec<f32>> = (0..action_dim)
-                .map(|i| {
-                    let mut v = vec![0.0_f32; action_dim];
-                    v[i] = 1.0;
-                    v
-                })
-                .collect();
-
-            let mut jepa = ActionConditionedJepaPredictor::new(feats.hidden_dim, action_dim)?;
-            let mut loss_start = 0.0_f32;
-            let mut loss_end = 0.0_f32;
-
-            for step in 0..steps_n {
-                let mut step_loss = 0.0_f32;
-                for row in &train_rows {
-                    let scores =
-                        head.score_candidates(&row.hidden, &cand_basis[..row.candidate_count])?;
-                    let (loss, d_scores) = ranking_loss_and_grad(&scores, row.chosen_index)?;
-                    step_loss += loss;
-                    for (c, &g) in d_scores.iter().enumerate() {
-                        head.bias[c] -= lr * g / (train_rows.len() as f32);
-                        let row_off = c * feats.hidden_dim;
-                        for (j, &h_j) in row.hidden.iter().enumerate() {
-                            head.proj_hidden[row_off + j] -=
-                                lr * g * h_j / (train_rows.len() as f32);
-                        }
-                    }
-                    if let Some(ref nh) = row.next_hidden {
-                        let _ = jepa.train_step(
-                            &row.hidden,
-                            &cand_basis[row.chosen_index],
-                            nh,
-                            lr * 0.5,
-                        )?;
-                    }
+            let ckpt = ComposeTapeCheckpoint {
+                graph_semantic_digest: train_plan.semantic_digest.clone(),
+                plan_digest: train_plan.plan_digest.clone(),
+                checkpoint_signature: train_plan.checkpoint_signature.clone(),
+                step: next_total_steps,
+                params,
+            };
+            ckpt.save_json(Path::new(sk))?;
+        }
+        let mut bundle = outcome.head.to_head_bundle(
+            "jev_mor_decision_head",
+            &feats.base_content_sha256,
+            &feats.graph_semantic_digest,
+            &feats.observer_spec_digest,
+            provenance,
+        )?;
+        if let Some(wb) = outcome.writeback {
+            wb.append_to_head_bundle(&mut bundle)?;
+        }
+        (
+            bundle,
+            TV_COMPOSE_JEV_SCHEMA_V2,
+            outcome.loss_start,
+            outcome.loss_end,
+            outcome.eval_acc,
+            None,
+            next_total_steps,
+            false,
+        )
+    } else {
+        let mut head = JevCandidateScoringHead::new_zero_init(feats.hidden_dim, action_dim, 1.0);
+        let mut jepa = ActionConditionedJepaPredictor::new(feats.hidden_dim, action_dim)?;
+        let mut start_step = 0_u64;
+        if let Some(rk) = resume_ckpt {
+            let ckpt = ComposeTapeCheckpoint::load_verified(
+                Path::new(rk),
+                &train_plan.semantic_digest,
+                &train_plan.checkpoint_signature,
+            )?;
+            if let Some(w) = ckpt.params.get("weight") {
+                if w.len() == head.proj_hidden.len() {
+                    head.proj_hidden = w.clone();
                 }
-                let avg = step_loss / (train_rows.len() as f32);
-                if step == 0 {
-                    loss_start = avg;
-                }
-                loss_end = avg;
             }
+            if let Some(b) = ckpt.params.get("bias") {
+                if b.len() == head.bias.len() {
+                    head.bias = b.clone();
+                }
+            }
+            if let Some(wz) = ckpt.params.get("jepa.w_z") {
+                if wz.len() == jepa.w_z.len() {
+                    jepa.w_z = wz.clone();
+                }
+            }
+            if let Some(wa) = ckpt.params.get("jepa.w_a") {
+                if wa.len() == jepa.w_a.len() {
+                    jepa.w_a = wa.clone();
+                }
+            }
+            if let Some(jb) = ckpt.params.get("jepa.bias") {
+                if jb.len() == jepa.bias.len() {
+                    jepa.bias = jb.clone();
+                }
+            }
+            start_step = ckpt.step;
+        }
 
-            // Never optimize against test or substitute training data for a missing validation set.
-            let eval_slice = &val_rows;
-            let mut correct = 0_usize;
-            let mut pred_latents = Vec::with_capacity(eval_slice.len());
-            for row in eval_slice {
+        let cand_basis: Vec<Vec<f32>> = (0..action_dim)
+            .map(|i| {
+                let mut v = vec![0.0_f32; action_dim];
+                v[i] = 1.0;
+                v
+            })
+            .collect();
+
+        let edge_count = train_rows
+            .iter()
+            .filter(|r| r.next_hidden.is_some())
+            .count();
+        let mut loss_start = 0.0_f32;
+        let mut loss_end = 0.0_f32;
+
+        for step in 0..steps_n {
+            let mut step_loss = 0.0_f32;
+            for row in &train_rows {
                 let scores =
                     head.score_candidates(&row.hidden, &cand_basis[..row.candidate_count])?;
-                let conf = evaluate_calibrated_confidence(&scores, head.calibration_temp, 0.35);
-                if conf.best_index == row.chosen_index {
-                    correct += 1;
+                let (loss, d_scores) = ranking_loss_and_grad(&scores, row.chosen_index)?;
+                step_loss += loss;
+                for (c, &g) in d_scores.iter().enumerate() {
+                    head.bias[c] -= lr * g / (train_rows.len() as f32);
+                    let row_off = c * feats.hidden_dim;
+                    for (j, &h_j) in row.hidden.iter().enumerate() {
+                        head.proj_hidden[row_off + j] -= lr * g * h_j / (train_rows.len() as f32);
+                    }
                 }
-                pred_latents.push(jepa.predict(&row.hidden, &cand_basis[row.chosen_index])?);
+                if let Some(ref nh) = row.next_hidden {
+                    let _ =
+                        jepa.train_step(&row.hidden, &cand_basis[row.chosen_index], nh, lr * 0.5)?;
+                }
             }
-            let eval_acc = if eval_slice.is_empty() {
-                None
-            } else {
-                Some((correct as f32) / (eval_slice.len() as f32))
-            };
-            let eff_rank = if pred_latents.len() >= 2 {
-                Some(checked_effective_rank(&pred_latents)?)
-            } else {
-                None
-            };
-
-            if let Some(sk) = save_ckpt {
-                let ckpt = ComposeTapeCheckpoint {
-                    graph_semantic_digest: train_plan.semantic_digest.clone(),
-                    plan_digest: train_plan.plan_digest.clone(),
-                    checkpoint_signature: train_plan.checkpoint_signature.clone(),
-                    step: start_step + steps_n as u64,
-                    params: BTreeMap::from([
-                        ("weight".to_string(), head.proj_hidden.clone()),
-                        ("bias".to_string(), head.bias.clone()),
-                    ]),
-                };
-                ckpt.save_json(Path::new(sk))?;
+            let avg = step_loss / (train_rows.len() as f32);
+            if step == 0 {
+                loss_start = avg;
             }
+            loss_end = avg;
+        }
 
-            let bundle = head.to_head_bundle(
-                "jev_candidate_head",
-                &feats.base_content_sha256,
-                &feats.graph_semantic_digest,
-                &feats.observer_spec_digest,
-                provenance,
-            );
-            (
-                bundle,
-                TV_COMPOSE_HEAD_SCHEMA_V1,
-                loss_start,
-                loss_end,
-                eval_acc,
-                eff_rank,
-                start_step + steps_n as u64,
-            )
+        let eval_slice = &val_rows;
+        let mut correct = 0_usize;
+        let mut pred_latents = Vec::with_capacity(eval_slice.len());
+        for row in eval_slice {
+            let scores = head.score_candidates(&row.hidden, &cand_basis[..row.candidate_count])?;
+            let conf = evaluate_calibrated_confidence(&scores, head.calibration_temp, 0.35);
+            if conf.best_index == row.chosen_index {
+                correct += 1;
+            }
+            pred_latents.push(jepa.predict(&row.hidden, &cand_basis[row.chosen_index])?);
+        }
+        let eval_acc = if eval_slice.is_empty() {
+            None
+        } else {
+            Some((correct as f32) / (eval_slice.len() as f32))
         };
+        let eff_rank = if pred_latents.len() >= 2 {
+            Some(checked_effective_rank(&pred_latents)?)
+        } else {
+            None
+        };
+
+        if let Some(sk) = save_ckpt {
+            let mut params = BTreeMap::from([
+                ("weight".to_string(), head.proj_hidden.clone()),
+                ("bias".to_string(), head.bias.clone()),
+            ]);
+            if edge_count > 0 {
+                params.insert("jepa.w_z".to_string(), jepa.w_z.clone());
+                params.insert("jepa.w_a".to_string(), jepa.w_a.clone());
+                params.insert("jepa.bias".to_string(), jepa.bias.clone());
+            }
+            let ckpt = ComposeTapeCheckpoint {
+                graph_semantic_digest: train_plan.semantic_digest.clone(),
+                plan_digest: train_plan.plan_digest.clone(),
+                checkpoint_signature: train_plan.checkpoint_signature.clone(),
+                step: start_step + steps_n as u64,
+                params,
+            };
+            ckpt.save_json(Path::new(sk))?;
+        }
+
+        let mut bundle = head.to_head_bundle(
+            "jev_candidate_head",
+            &feats.base_content_sha256,
+            &feats.graph_semantic_digest,
+            &feats.observer_spec_digest,
+            provenance,
+        );
+        if edge_count > 0 {
+            bundle.tensors.push(tensvode_model_ir::HeadTensorEntry {
+                name: "jepa.w_z".to_string(),
+                shape: vec![jepa.latent_dim, jepa.latent_dim],
+                values: jepa.w_z.clone(),
+            });
+            bundle.tensors.push(tensvode_model_ir::HeadTensorEntry {
+                name: "jepa.w_a".to_string(),
+                shape: vec![jepa.latent_dim, jepa.action_dim],
+                values: jepa.w_a.clone(),
+            });
+            bundle.tensors.push(tensvode_model_ir::HeadTensorEntry {
+                name: "jepa.bias".to_string(),
+                shape: vec![jepa.latent_dim],
+                values: jepa.bias.clone(),
+            });
+        }
+        (
+            bundle,
+            TV_COMPOSE_HEAD_SCHEMA_V1,
+            loss_start,
+            loss_end,
+            eval_acc,
+            eff_rank,
+            start_step + steps_n as u64,
+            edge_count > 0,
+        )
+    };
     let bundle_sha = save_head_bundle_dir(&bundle, Path::new(out_dir))?;
     let mut readout_sha: Option<String> = None;
     if let Some(ro_dir) = export_readout {
@@ -989,6 +1103,7 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
     let mut out = BTreeMap::new();
     out.insert("bundle_sha256".to_string(), DocValue::Str(bundle_sha));
     out.insert("fixture_only".into(), DocValue::Bool(is_fixture));
+    out.insert("forecast_capable".into(), DocValue::Bool(forecast_capable));
     out.insert("head_schema".into(), DocValue::Str(head_schema_str.into()));
     out.insert("provenance".into(), DocValue::Str(provenance.into()));
     if let Some(rsha) = readout_sha {

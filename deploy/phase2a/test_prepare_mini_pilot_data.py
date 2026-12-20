@@ -77,6 +77,30 @@ class PrepareMiniPilotDataDisjointTests(unittest.TestCase):
             self.assertEqual(calib_clusters & holdout_clusters, set())
             self.assertTrue(any("base64" in c or "obfuscated" in c for c in calib_clusters))
 
+            # Verify tv-jev-transition/v3 multi-step ordered trajectories have real successor edges,
+            # strict temporal order, terminal/truncated separation, and zero cross-split family overlap.
+            v3_rows = [
+                json.loads(line)
+                for line in (out_dir / "stage2_jev_transitions_v3.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertGreater(len(v3_rows), 0)
+            v3_train_fams = {r["family_id"] for r in v3_rows if r["split"] == "train"}
+            v3_val_fams = {r["family_id"] for r in v3_rows if r["split"] == "val"}
+            self.assertEqual(v3_train_fams & v3_val_fams, set())
+            real_edges = 0
+            for r in v3_rows:
+                self.assertEqual(r["schema"], "tv-jev-transition/v3")
+                obs = r["observed"]
+                tgt = r["target"]
+                self.assertLessEqual(obs["feature_time"], obs["cutoff_event"])
+                self.assertLess(obs["cutoff_event"], tgt["execution_event"])
+                self.assertFalse(tgt["terminal"] and tgt["truncated"])
+                if tgt["successor_ref"] is not None:
+                    self.assertLessEqual(tgt["execution_event"], tgt["successor_event"])
+                    real_edges += 1
+            self.assertGreater(real_edges, 0)
+
     def test_default_120_zero_template_overlap(self) -> None:
         self._assert_zero_leakage(120)
 

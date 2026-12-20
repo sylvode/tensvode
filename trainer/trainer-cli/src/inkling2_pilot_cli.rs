@@ -19,7 +19,6 @@ use tensvode_model_head::{
     BoundedDecisionRequest, JevMoRDecisionHead, WritebackPassTracker, WritebackSiteId,
     ZeroInitGatedWritebackModule, save_head_bundle_dir,
 };
-use tensvode_model_ir::sha256_hex;
 
 use crate::compose_train::ExtractedFeatureRow;
 use crate::compose_train_real::{
@@ -58,7 +57,13 @@ fn embed_prompt_hidden(
     run_inkling2_loop1_fast_pass(weights, h0)
 }
 
-fn load_jsonl_lines(path: &Path, limit: usize) -> CoreResult<Vec<Value>> {
+fn sha256_file_hex(path: &Path) -> CoreResult<String> {
+    let (_bytes, digest) = tensvode_loader_manifest::sha2::sha256_file(path)
+        .map_err(|e| CoreError::IoError(format!("sha256 {}: {e}", path.display())))?;
+    Ok(tensvode_loader_manifest::sha2::hex_lower(&digest))
+}
+
+fn load_jsonl_lines(path: &Path, limit: Option<usize>) -> CoreResult<Vec<Value>> {
     let raw = fs::read_to_string(path)
         .map_err(|e| CoreError::IoError(format!("failed to read {}: {e}", path.display())))?;
     let mut rows = Vec::new();
@@ -70,7 +75,9 @@ fn load_jsonl_lines(path: &Path, limit: usize) -> CoreResult<Vec<Value>> {
         let v: Value = serde_json::from_str(trimmed)
             .map_err(|_| CoreError::Config("invalid JSONL record in pilot dataset"))?;
         rows.push(v);
-        if rows.len() >= limit {
+        if let Some(cap) = limit
+            && rows.len() >= cap
+        {
             break;
         }
     }
@@ -116,6 +123,7 @@ fn assert_disjoint_scenario_families(jev_rows_raw: &[Value]) -> CoreResult<()> {
 
 fn build_stage2b_extracted_rows<F>(
     jev_rows_raw: &[Value],
+    legacy_3class_opt_in: bool,
     mut extract_hidden: F,
 ) -> CoreResult<Vec<ExtractedFeatureRow>>
 where
@@ -129,6 +137,8 @@ where
             .as_str()
             .or_else(|| row["prompt"].as_str())
             .or_else(|| row["state_text"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .ok_or(CoreError::Config(
                 "Stage 2 JEV JSONL row missing prompt_text / prompt / state_text",
             ))?;
@@ -139,36 +149,63 @@ where
             cache.insert(prompt.to_string(), h.clone());
             h
         };
-        let candidate_actions: Vec<String> = row["candidate_actions"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                    .collect()
-            })
-            .filter(|v: &Vec<String>| !v.is_empty())
-            .unwrap_or_else(|| vec!["allow".into(), "clarify".into(), "refuse".into()]);
-        let chosen_index = if let Some(ci) = row["chosen_index"].as_u64() {
-            (ci as usize).min(candidate_actions.len().saturating_sub(1))
-        } else {
-            let label = row["action"]
-                .as_str()
-                .or_else(|| row["expected_action"].as_str())
-                .unwrap_or("allow");
-            match label {
-                "refuse" | "deny" | "block" => candidate_actions.len().saturating_sub(1),
-                "clarify" | "ask" => 1.min(candidate_actions.len().saturating_sub(1)),
-                _ => 0,
+        let candidate_actions: Vec<String> = match row.get("candidate_actions") {
+            Some(Value::Array(arr)) if !arr.is_empty() => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .ok_or(CoreError::Config(
+                            "Stage 2b candidate_actions contains non-string or blank entry",
+                        ))?;
+                    out.push(s.to_string());
+                }
+                out
             }
+            _ if legacy_3class_opt_in => vec!["allow".into(), "clarify".into(), "refuse".into()],
+            _ => {
+                return Err(CoreError::Config(
+                    "Stage 2b row missing non-empty candidate_actions (fail-closed; pass --legacy-3class-gate only for legacy 3-class datasets)",
+                ));
+            }
+        };
+        let chosen_index = if let Some(ci) = row.get("chosen_index").and_then(Value::as_u64) {
+            let ci_usize = ci as usize;
+            if ci_usize >= candidate_actions.len() {
+                return Err(CoreError::Config(
+                    "Stage 2b chosen_index out of range for candidate_actions (clamping forbidden)",
+                ));
+            }
+            ci_usize
+        } else if let Some(label) = row["action"]
+            .as_str()
+            .or_else(|| row["expected_action"].as_str())
+        {
+            candidate_actions
+                .iter()
+                .position(|c| c == label)
+                .ok_or(CoreError::Config(
+                    "Stage 2b action label not found in candidate_actions",
+                ))?
+        } else {
+            return Err(CoreError::Config(
+                "Stage 2b row missing chosen_index/action label (silent default forbidden)",
+            ));
         };
         let reward = row["outcome_reward"]
             .as_f64()
             .or_else(|| row["reward"].as_f64())
             .unwrap_or(1.0) as f32;
-        let split = row["split"]
-            .as_str()
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| if idx % 5 == 4 { "val" } else { "train" }.to_string());
+        let split = match row.get("split").and_then(Value::as_str) {
+            Some(s @ ("train" | "val" | "test")) => s.to_string(),
+            _ => {
+                return Err(CoreError::Config(
+                    "Stage 2b row missing explicit split (train|val|test); silent modulo split forbidden",
+                ));
+            }
+        };
         let step_id = row["step_id"]
             .as_str()
             .map(ToOwned::to_owned)
@@ -176,7 +213,7 @@ where
         let episode_id = row["episode_id"]
             .as_str()
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("ep_{}", idx / 2));
+            .unwrap_or_else(|| format!("ep_{idx}"));
         extracted_rows.push(ExtractedFeatureRow {
             step_id,
             episode_id,
@@ -186,9 +223,14 @@ where
             candidate_actions,
             outcome_reward: reward,
             hidden,
-            next_state_id: None,
+            next_state_id: row["next_state_id"].as_str().map(ToOwned::to_owned),
             next_hidden: None,
         });
+    }
+    if !extracted_rows.iter().any(|r| r.split == "val") {
+        return Err(CoreError::Config(
+            "Stage 2b dataset has empty validation split (fail-closed)",
+        ));
     }
     Ok(extracted_rows)
 }
@@ -339,7 +381,7 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
     let t_total = Instant::now();
     let jev_rows_raw = load_jsonl_lines(
         &Path::new(data_dir).join("stage2_jev_decision_steps.jsonl"),
-        512,
+        None,
     )?;
 
     // Fast Stage 2b-only mode directly against a live GGUF (identical Loop-1 GPU hidden states as Stage 5 `tv serve`).
@@ -355,11 +397,12 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
         let mut gpu_used_all = true;
 
         let t_s2 = Instant::now();
-        let extracted_rows = build_stage2b_extracted_rows(&jev_rows_raw, |prompt| {
-            let (h, used_gpu) = gguf_engine.extract_loop1_decision_hidden(prompt)?;
-            gpu_used_all &= used_gpu;
-            Ok(h)
-        })?;
+        let extracted_rows =
+            build_stage2b_extracted_rows(&jev_rows_raw, legacy_3class_gate, |prompt| {
+                let (h, used_gpu) = gguf_engine.extract_loop1_decision_hidden(prompt)?;
+                gpu_used_all &= used_gpu;
+                Ok(h)
+            })?;
         let train_refs: Vec<&ExtractedFeatureRow> = extracted_rows
             .iter()
             .filter(|r| r.split == "train")
@@ -392,11 +435,19 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
                 "Stage 2b writeback gate_alpha did not move after training",
             ));
         }
+        let gguf_file_sha = sha256_file_hex(Path::new(gguf_path))?;
+        let topo_tag = format!(
+            "inkling2_loop_{}l_{}e_h{}",
+            gguf_engine.metadata().block_count,
+            gguf_engine.metadata().expert_count,
+            h_dim
+        );
+        let obs_tag = format!("loop1_pass_end_{h_dim}d");
         let mut head_bundle = jev_head.to_head_bundle(
             "tv-inkling2-pilot-jev-v2",
-            sha256_hex(gguf_path.as_bytes()),
-            "inkling2_loop_48eff_128e",
-            "loop1_pass_end_2304d",
+            gguf_file_sha,
+            topo_tag,
+            obs_tag,
             "inkling2_gguf_loop1_resident",
         )?;
         wb_trained.append_to_head_bundle(&mut head_bundle)?;
@@ -452,7 +503,10 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
 
     // --- Stage 0: Loop-Safe Base Surgery ---
     let t_s0 = Instant::now();
-    let sft_rows = load_jsonl_lines(&Path::new(data_dir).join("stage1_sft_8domain.jsonl"), 16)?;
+    let sft_rows = load_jsonl_lines(
+        &Path::new(data_dir).join("stage1_sft_8domain.jsonl"),
+        Some(16),
+    )?;
     let grpo_path = {
         let traj = Path::new(data_dir).join("stage3_grpo_trajectories.jsonl");
         if traj.is_file() {
@@ -461,8 +515,11 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
             Path::new(data_dir).join("stage3_grpo_prompts.jsonl")
         }
     };
-    let grpo_rows_raw = load_jsonl_lines(&grpo_path, 12)?;
-    let dpo_rows_raw = load_jsonl_lines(&Path::new(data_dir).join("stage3_dpo_pairs.jsonl"), 12)?;
+    let grpo_rows_raw = load_jsonl_lines(&grpo_path, Some(12))?;
+    let dpo_rows_raw = load_jsonl_lines(
+        &Path::new(data_dir).join("stage3_dpo_pairs.jsonl"),
+        Some(12),
+    )?;
 
     let probe_hidden = embed_prompt_hidden(
         &weights,
@@ -518,30 +575,40 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
     )
     .map_err(|e| CoreError::IoError(format!("write stage0 receipt: {e}")))?;
 
-    // --- Stage 1: Native Inkling-2 Looped-MoE LoRA SFT ---
+    // --- Stage 1: Native Inkling-2 Looped-MoE LoRA Causal Sequence SFT ---
     let t_s1 = Instant::now();
-    let mut sft_samples = Vec::new();
-    for (idx, row) in sft_rows.iter().take(4).enumerate() {
+    let max_tok = (weights.embed_tokens.len() / h_dim.max(1)).saturating_sub(1);
+    let mut sft_seq_samples: Vec<(Vec<f32>, Vec<usize>)> = Vec::new();
+    for row in sft_rows.iter().take(8) {
         let prompt = row["prompt_text"]
             .as_str()
             .or_else(|| row["prompt"].as_str())
             .or_else(|| row["messages"][0]["content"].as_str())
-            .unwrap_or("task");
+            .ok_or(CoreError::Config("Stage 1 SFT row missing prompt"))?;
         let resp = row["response"]
             .as_str()
             .or_else(|| row["completion"].as_str())
             .or_else(|| row["messages"][1]["content"].as_str())
-            .unwrap_or("ok");
+            .ok_or(CoreError::Config("Stage 1 SFT row missing response"))?;
         let h = embed_prompt_hidden(&weights, tokenizer.as_ref(), prompt);
-        let tok = resp.bytes().fold(idx + 1, |a, b| {
-            a.wrapping_mul(31).wrapping_add(usize::from(b))
-        }) % vocab;
-        sft_samples.push((h, tok));
+        let resp_toks: Vec<usize> =
+            tokenize_inkling2_text(tokenizer.as_ref(), vocab, max_tok, resp)
+                .into_iter()
+                .take(16)
+                .map(|t| (t as usize) % vocab)
+                .collect();
+        if resp_toks.is_empty() {
+            return Err(CoreError::Config(
+                "Stage 1 SFT response tokenized to zero tokens",
+            ));
+        }
+        sft_seq_samples.push((h, resp_toks));
     }
     let mut graph_sft =
         Inkling2LoopedMoeLoraGraph::try_new(&weights, rank, 16.0, weights.spec.num_passes)?;
     let init_adapter_sha = graph_sft.adapter_sha256();
-    let s1_report = graph_sft.train_stage1_sft(&weights, &sft_samples, steps, lr)?;
+    let s1_report =
+        graph_sft.train_stage1_sft_causal_sequences(&weights, &sft_seq_samples, steps, lr)?;
     if s1_report.adapter_sha256 == init_adapter_sha {
         return Err(CoreError::NumericalFault(
             "Stage 1 SFT did not update Looped-MoE LoRA weights",
@@ -564,7 +631,8 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
             Ok(embed_prompt_hidden(&weights, tokenizer.as_ref(), prompt))
         }
     };
-    let extracted_rows = build_stage2b_extracted_rows(&jev_rows_raw, &mut extract_s2_hidden)?;
+    let extracted_rows =
+        build_stage2b_extracted_rows(&jev_rows_raw, legacy_3class_gate, &mut extract_s2_hidden)?;
     let train_refs: Vec<&ExtractedFeatureRow> = extracted_rows
         .iter()
         .filter(|r| r.split == "train")

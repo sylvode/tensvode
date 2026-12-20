@@ -614,12 +614,81 @@ pub fn evaluate_jev_mor_v2_validation(
     })
 }
 
-/// Stage 2b: Trains an in-loop [`ZeroInitGatedWritebackModule`] (`pass=1 -> pass=2`) with
-/// real analytical gradients over the 16D `JevMoRDecisionHead` signal vector.
+/// Computes exact MSE loss and exact analytical gradients `(loss, dL/dalpha, dL/dW)` for a
+/// [`ZeroInitGatedWritebackModule`] over `(signal_16d, h_in, h_tgt)` samples:
+/// - `y = h_in + tanh(alpha) * (W @ u_t)`
+/// - `dL/dalpha = sum (dL/dy) . delta * sech^2(alpha)`
+/// - `dL/dW = tanh(alpha) * (dL/dy) * u_t^T`
 ///
-/// At initialization (`step == 0`), `gate_alpha == 0.0` (strict bit-exact identity). During
-/// Stage 2b optimization, `gate_alpha` and the `16 -> hidden_dim` projection learn residual
-/// corrections toward positive-outcome / `next_hidden` states.
+/// Never injects a small-gate proxy floor: at `alpha == 0`, `dL/dW == 0` exactly while `dL/dalpha`
+/// remains exact and sign-preserving across both positive and negative small `alpha`.
+pub fn writeback_loss_and_grads(
+    wb: &ZeroInitGatedWritebackModule,
+    samples: &[([f32; 16], Vec<f32>, Vec<f32>)],
+) -> CoreResult<(f64, f64, Vec<f64>)> {
+    if samples.is_empty() {
+        return Err(CoreError::Config(
+            "writeback_loss_and_grads requires non-empty samples",
+        ));
+    }
+    let h_dim = wb.hidden_dim;
+    let inv_n = 1.0_f64 / (samples.len() as f64);
+    let inv_h = 1.0_f64 / (h_dim as f64);
+    let g = f64::from(wb.gate_alpha).tanh();
+    let dg_dalpha = 1.0_f64 - g * g;
+    let mut total_loss = 0.0_f64;
+    let mut grad_alpha = 0.0_f64;
+    let mut grad_proj = vec![0.0_f64; h_dim * 16];
+
+    for (sig, h_in, h_tgt) in samples {
+        let delta = wb.compute_delta(sig)?;
+        let mut sample_loss = 0.0_f64;
+        for i in 0..h_dim {
+            let y_i = f64::from(h_in[i]) + g * f64::from(delta[i]);
+            let err = y_i - f64::from(h_tgt[i]);
+            sample_loss += err * err * inv_h;
+            let dy_i = 2.0 * err * inv_h * inv_n;
+            grad_alpha += dy_i * f64::from(delta[i]) * dg_dalpha;
+            let row = &mut grad_proj[i * 16..(i + 1) * 16];
+            for c in 0..16 {
+                row[c] += dy_i * g * f64::from(sig[c]);
+            }
+        }
+        total_loss += sample_loss * inv_n;
+    }
+    Ok((total_loss, grad_alpha, grad_proj))
+}
+
+fn apply_exact_writeback_step(
+    wb: &mut ZeroInitGatedWritebackModule,
+    samples: &[([f32; 16], Vec<f32>, Vec<f32>)],
+    eff_lr: f32,
+) -> CoreResult<(f64, f64)> {
+    let h_dim = wb.hidden_dim;
+    let (loss_before, grad_alpha, grad_proj) = writeback_loss_and_grads(wb, samples)?;
+
+    let alpha_step = if grad_alpha.abs() > 1e-12 {
+        (f64::from(eff_lr) * grad_alpha / (grad_alpha.abs() + 1e-6)).clamp(-0.08, 0.08)
+    } else {
+        0.0
+    };
+    wb.gate_alpha = (f64::from(wb.gate_alpha) - alpha_step).clamp(-1.5, 1.5) as f32;
+
+    let gp_sq: f64 = grad_proj.iter().map(|v| v * v).sum();
+    if gp_sq > 1e-24 {
+        let gp_rms = (gp_sq / (grad_proj.len() as f64)).sqrt().max(1e-8);
+        let dim_norm = ((h_dim as f64) / 16.0).sqrt().max(1.0);
+        let proj_scale = f64::from(eff_lr) * 0.25 / (gp_rms * dim_norm);
+        for (w, &gw) in wb.proj_weight.iter_mut().zip(grad_proj.iter()) {
+            *w = (f64::from(*w) - proj_scale * gw) as f32;
+        }
+    }
+    let (loss_after, _, _) = writeback_loss_and_grads(wb, samples)?;
+    Ok((loss_before, loss_after))
+}
+
+/// Stage 2b: Trains an in-loop [`ZeroInitGatedWritebackModule`] (`pass=1 -> pass=2`) with
+/// exact analytical gradients over the strictly time-`t` observable 16D signal vector.
 pub fn train_stage2b_zero_init_writeback(
     head: &JevMoRDecisionHead,
     train_rows: &[&ExtractedFeatureRow],
@@ -627,6 +696,20 @@ pub fn train_stage2b_zero_init_writeback(
     pass: usize,
     steps_n: usize,
     lr: f32,
+) -> CoreResult<(ZeroInitGatedWritebackModule, f32, f32)> {
+    train_stage2b_zero_init_writeback_from_opt(head, train_rows, layer, pass, steps_n, lr, None)
+}
+
+/// Resumable variant of [`train_stage2b_zero_init_writeback`] accepting an optional resumed
+/// [`ZeroInitGatedWritebackModule`].
+pub fn train_stage2b_zero_init_writeback_from_opt(
+    head: &JevMoRDecisionHead,
+    train_rows: &[&ExtractedFeatureRow],
+    layer: usize,
+    pass: usize,
+    steps_n: usize,
+    lr: f32,
+    resume_wb: Option<ZeroInitGatedWritebackModule>,
 ) -> CoreResult<(ZeroInitGatedWritebackModule, f32, f32)> {
     if train_rows.is_empty() {
         return Err(CoreError::Config(
@@ -639,11 +722,37 @@ pub fn train_stage2b_zero_init_writeback(
         pass,
         site_name: "loop.pass_end".to_string(),
     };
-    let mut wb = ZeroInitGatedWritebackModule::try_new_zero_init(h_dim, 16, site)?;
+    let mut wb = match resume_wb {
+        Some(existing) => {
+            existing.validate()?;
+            existing
+        }
+        None => ZeroInitGatedWritebackModule::try_new_zero_init(h_dim, 16, site)?,
+    };
 
-    // Build contrasting benign (positive-reward) and refusal/risky (low-reward) prototypes so
-    // `W_wb @ z_jev` learns directional steering across Loop-1 -> Loop-2/3 rather than collapsing
-    // toward a tiny uniform drift.
+    let samples = build_writeback_samples(head, train_rows)?;
+    let eff_steps = steps_n.max(1);
+    let eff_lr = lr.clamp(5e-3, 0.25);
+    let mut loss_start = 0.0_f32;
+    let mut loss_end = 0.0_f32;
+
+    for step in 0..eff_steps {
+        let (lb, la) = apply_exact_writeback_step(&mut wb, &samples, eff_lr)?;
+        if step == 0 {
+            loss_start = lb as f32;
+        }
+        loss_end = la as f32;
+    }
+    Ok((wb, loss_start, loss_end))
+}
+
+type WritebackGradSample = ([f32; 16], Vec<f32>, Vec<f32>);
+
+fn build_writeback_samples(
+    head: &JevMoRDecisionHead,
+    train_rows: &[&ExtractedFeatureRow],
+) -> CoreResult<Vec<WritebackGradSample>> {
+    let h_dim = head.hidden_dim;
     let mut pos_centroid = vec![0.0_f32; h_dim];
     let mut pos_weight_sum = 0.0_f32;
     let mut neg_centroid = vec![0.0_f32; h_dim];
@@ -681,9 +790,6 @@ pub fn train_stage2b_zero_init_writeback(
         }
     }
 
-    // Precompute strictly time-t observable 16D decision signals (shared with inference:
-    // zero ground-truth chosen_index and zero post-hoc outcome_reward in input features!)
-    // + directional target hidden vectors for each training row.
     let mut samples: Vec<([f32; 16], Vec<f32>, Vec<f32>)> = Vec::with_capacity(train_rows.len());
     for row in train_rows {
         let decision_16d =
@@ -692,7 +798,6 @@ pub fn train_stage2b_zero_init_writeback(
         let target_h = if let Some(nh) = row.next_hidden.as_ref().filter(|v| v.len() == h_dim) {
             nh.clone()
         } else if y_rew < 0.5 {
-            // Steer risky/refusal states strongly along the refusal-vs-benign contrast direction.
             row.hidden
                 .iter()
                 .zip(neg_centroid.iter())
@@ -700,7 +805,6 @@ pub fn train_stage2b_zero_init_writeback(
                 .map(|((&h, &nc), &pc)| h + 0.35 * (nc - pc))
                 .collect()
         } else {
-            // Pull benign states toward the positive-outcome prototype.
             row.hidden
                 .iter()
                 .zip(pos_centroid.iter())
@@ -709,66 +813,100 @@ pub fn train_stage2b_zero_init_writeback(
         };
         samples.push((decision_16d, row.hidden.clone(), target_h));
     }
+    Ok(samples)
+}
 
-    // Strict bit-exact zero-init invariant holds at step 0 (`wb.gate_alpha == 0.0`).
-    // Use full-batch exact analytical gradients with RMS-normalized updates so `gate_alpha`
-    // escapes 0 cleanly regardless of `hidden_dim` (16..2304) without vanishing to ~1e-5.
-    let eff_steps = steps_n.max(1);
-    let eff_lr = lr.clamp(5e-3, 0.25);
-    let inv_n = 1.0_f64 / (samples.len() as f64);
-    let inv_h = 1.0_f64 / (h_dim as f64);
+/// Output of [`train_jev_mor_and_writeback_interleaved`].
+#[derive(Debug)]
+pub struct InterleavedMorWritebackOutcome {
+    pub head: JevMoRDecisionHead,
+    pub writeback: Option<ZeroInitGatedWritebackModule>,
+    pub loss_start: f32,
+    pub loss_end: f32,
+    pub eval_acc: Option<f32>,
+}
+
+/// Trains `JevMoRDecisionHead` and (optionally) `ZeroInitGatedWritebackModule` in lockstep
+/// (`1 MoR step -> 1 writeback step` per iteration) so a continuous `N`-step run and a resumed
+/// `K + (N - K)` run execute bit-identical floating-point operations across every exported tensor.
+#[allow(clippy::too_many_arguments)]
+pub fn train_jev_mor_and_writeback_interleaved(
+    hidden_dim: usize,
+    action_dim: usize,
+    train_rows: &[&ExtractedFeatureRow],
+    val_rows: &[&ExtractedFeatureRow],
+    steps_n: usize,
+    lr: f32,
+    resume_head: Option<JevMoRDecisionHead>,
+    train_writeback: bool,
+    writeback_layer: usize,
+    writeback_pass: usize,
+    resume_wb: Option<ZeroInitGatedWritebackModule>,
+) -> CoreResult<InterleavedMorWritebackOutcome> {
+    if steps_n == 0 {
+        return Err(CoreError::Config("steps_n must be >= 1"));
+    }
+    let mut head = match resume_head {
+        Some(h) => h,
+        None => JevMoRDecisionHead::try_new_zero_init(hidden_dim, action_dim, 1.0, 0.35)?,
+    };
+    let mut wb_opt = if train_writeback {
+        Some(match resume_wb {
+            Some(existing) => {
+                existing.validate()?;
+                existing
+            }
+            None => ZeroInitGatedWritebackModule::try_new_zero_init(
+                hidden_dim,
+                16,
+                WritebackSiteId {
+                    layer: writeback_layer,
+                    pass: writeback_pass,
+                    site_name: "loop.pass_end".to_string(),
+                },
+            )?,
+        })
+    } else {
+        None
+    };
+
+    let eff_wb_lr = lr.clamp(5e-3, 0.25);
     let mut loss_start = 0.0_f32;
     let mut loss_end = 0.0_f32;
+    let mut eval_acc = None;
 
-    for step in 0..eff_steps {
-        let g = f64::from(wb.gate_alpha).tanh();
-        let dg_dalpha = 1.0_f64 - g * g;
-        let mut total_loss = 0.0_f64;
-        let mut grad_alpha = 0.0_f64;
-        let mut grad_proj = vec![0.0_f64; h_dim * 16];
-
-        for (sig, h_in, h_tgt) in &samples {
-            let delta = wb.compute_delta(sig)?;
-            let mut sample_loss = 0.0_f64;
-            for i in 0..h_dim {
-                let y_i = f64::from(h_in[i]) + g * f64::from(delta[i]);
-                let err = y_i - f64::from(h_tgt[i]);
-                sample_loss += err * err * inv_h;
-                let dy_i = 2.0 * err * inv_h * inv_n;
-                grad_alpha += dy_i * f64::from(delta[i]) * dg_dalpha;
-                let row = &mut grad_proj[i * 16..(i + 1) * 16];
-                for c in 0..16 {
-                    // When `g` is still tiny on step 0, still align `W_wb` with residual direction
-                    // via signed gate sensitivity so both `gate_alpha` and `W_wb` co-adapt cleanly.
-                    let eff_g = if g.abs() < 1e-3 { 0.1 } else { g };
-                    row[c] += dy_i * eff_g * f64::from(sig[c]);
-                }
-            }
-            total_loss += sample_loss * inv_n;
-        }
+    for step in 0..steps_n {
+        let val_slice: &[&ExtractedFeatureRow] = if step + 1 == steps_n { val_rows } else { &[] };
+        let (next_head, ls, le, acc) = train_jev_mor_v2_head_from_opt(
+            hidden_dim,
+            action_dim,
+            train_rows,
+            val_slice,
+            1,
+            lr,
+            Some(head),
+        )?;
+        head = next_head;
         if step == 0 {
-            loss_start = total_loss as f32;
+            loss_start = ls;
         }
-        loss_end = total_loss as f32;
-
-        // RMS-normalized step keeps updates scale-invariant across hidden_dim (16 vs 2304).
-        let alpha_step = if grad_alpha.abs() > 1e-12 {
-            (f64::from(eff_lr) * grad_alpha / (grad_alpha.abs() + 1e-6)).clamp(-0.08, 0.08)
-        } else {
-            0.0
-        };
-        wb.gate_alpha = (f64::from(wb.gate_alpha) - alpha_step).clamp(-1.5, 1.5) as f32;
-
-        let gp_rms = (grad_proj.iter().map(|v| v * v).sum::<f64>() / (grad_proj.len() as f64))
-            .sqrt()
-            .max(1e-8);
-        let dim_norm = ((h_dim as f64) / 16.0).sqrt().max(1.0);
-        let proj_scale = f64::from(eff_lr) * 0.25 / (gp_rms * dim_norm);
-        for (w, &gw) in wb.proj_weight.iter_mut().zip(grad_proj.iter()) {
-            *w = (f64::from(*w) - proj_scale * gw) as f32;
+        loss_end = le;
+        if step + 1 == steps_n {
+            eval_acc = acc;
+        }
+        if let Some(ref mut wb) = wb_opt {
+            let samples = build_writeback_samples(&head, train_rows)?;
+            let _ = apply_exact_writeback_step(wb, &samples, eff_wb_lr)?;
         }
     }
-    Ok((wb, loss_start, loss_end))
+
+    Ok(InterleavedMorWritebackOutcome {
+        head,
+        writeback: wb_opt,
+        loss_start,
+        loss_end,
+        eval_acc,
+    })
 }
 
 /// Single write-site training sample for [`train_forecast_writeback_at_site`].
@@ -1526,5 +1664,62 @@ mod tests {
             "writeback loss must decrease on real pass=2 target"
         );
         assert!(wb_live.gate_alpha.abs() > 0.0);
+    }
+
+    #[test]
+    fn writeback_analytical_gradient_matches_central_finite_difference_at_zero_and_small_alpha() {
+        use super::{WritebackSiteId, ZeroInitGatedWritebackModule, writeback_loss_and_grads};
+        let site = WritebackSiteId {
+            layer: 17,
+            pass: 2,
+            site_name: "loop.pass_end".to_string(),
+        };
+        let mut wb = ZeroInitGatedWritebackModule::try_new_zero_init(4, 16, site).unwrap();
+        let sig = [
+            0.4_f32, -0.3, 0.2, 0.7, -0.5, 0.1, 0.6, -0.2, 0.3, 0.5, -0.4, 0.8, -0.1, 0.2, 0.9,
+            0.35,
+        ];
+        let samples = vec![(
+            sig,
+            vec![1.0_f32, -0.5, 0.2, 0.3],
+            vec![2.0_f32, 0.1, -0.4, 1.1],
+        )];
+        let eps = 1e-4_f32;
+
+        for &alpha in &[0.0_f32, 0.0005, -0.0005, 0.2, -0.2] {
+            wb.gate_alpha = alpha;
+            let (_, ga, gw) = writeback_loss_and_grads(&wb, &samples).unwrap();
+
+            // Central difference wrt gate_alpha
+            wb.gate_alpha = alpha + eps;
+            let (lp, _, _) = writeback_loss_and_grads(&wb, &samples).unwrap();
+            wb.gate_alpha = alpha - eps;
+            let (lm, _, _) = writeback_loss_and_grads(&wb, &samples).unwrap();
+            wb.gate_alpha = alpha;
+            let fd_alpha = (lp - lm) / (2.0 * f64::from(eps));
+            assert!(
+                (ga - fd_alpha).abs() < 1e-4,
+                "alpha={alpha}: analytical={ga} vs fd={fd_alpha}"
+            );
+
+            // Central difference wrt proj_weight[0] and proj_weight[19]
+            for &idx in &[0_usize, 19] {
+                let orig = wb.proj_weight[idx];
+                wb.proj_weight[idx] = orig + eps;
+                let (lp, _, _) = writeback_loss_and_grads(&wb, &samples).unwrap();
+                wb.proj_weight[idx] = orig - eps;
+                let (lm, _, _) = writeback_loss_and_grads(&wb, &samples).unwrap();
+                wb.proj_weight[idx] = orig;
+                let fd_w = (lp - lm) / (2.0 * f64::from(eps));
+                assert!(
+                    (gw[idx] - fd_w).abs() < 1e-4,
+                    "alpha={alpha} idx={idx}: analytical={} vs fd={fd_w}",
+                    gw[idx]
+                );
+                if alpha == 0.0 {
+                    assert_eq!(gw[idx], 0.0, "dL/dW must be exact 0.0 at alpha=0");
+                }
+            }
+        }
     }
 }

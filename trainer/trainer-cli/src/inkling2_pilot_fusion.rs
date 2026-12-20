@@ -161,10 +161,11 @@ where
             });
         }
     }
-    for mut g in by_group {
+    for g in by_group {
         if g.rollouts.len() < 2 {
-            let alt = (g.rollouts[0].0 + 1) % vocab.max(2);
-            g.rollouts.push((alt, -0.5));
+            return Err(CoreError::Config(
+                "Stage 3 GRPO group requires >= 2 real rollouts (synthetic negative fabrication is disabled)",
+            ));
         }
         groups.push(Inkling2GrpoSample {
             prompt_hidden: embed_prompt(&g.prompt),

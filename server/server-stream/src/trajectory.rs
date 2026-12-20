@@ -50,13 +50,14 @@ pub struct TrajectoryDatasetManifest {
     pub jsonl_path: String,
     pub record_count: u64,
     pub dropped_records: u64,
+    #[serde(default)]
+    pub write_errors: u64,
     pub bytes_written: u64,
     pub sha256_hex: String,
 }
 
 enum TapCommand {
     Record(Box<TrajectoryRecord>),
-    FlushAndStop,
 }
 
 /// Validates that `path` does not point into any `sealed_holdout` directory (RT22 iron rule).
@@ -133,16 +134,86 @@ fn redact_prefixed_token(input: &str, prefix: &str, replacement: &str) -> String
 
 /// Non-blocking bounded-ring trajectory recorder for PRX RSI training corpora.
 pub struct RealtimeTrajectoryTap {
-    tx: SyncSender<TapCommand>,
+    tx: Option<SyncSender<TapCommand>>,
     record_media_debug: bool,
     dropped_counter: Arc<AtomicU64>,
+    write_errors: Arc<AtomicU64>,
     output_path: PathBuf,
     manifest_path: PathBuf,
     worker: Option<JoinHandle<CoreResult<TrajectoryDatasetManifest>>>,
 }
 
+fn open_exclusive_trajectory_file(requested: &Path) -> CoreResult<(PathBuf, File)> {
+    use std::fs::OpenOptions;
+    // Fast path: create requested path exclusively without truncating any existing file.
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(requested)
+    {
+        Ok(f) => return Ok((requested.to_path_buf(), f)),
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(CoreError::IoError(format!(
+                "failed to create trajectory file {}: {e}",
+                requested.display()
+            )));
+        }
+        Err(_) => {}
+    }
+    // Restart on an existing path: allocate an exclusive run-stamped shard file instead of truncating.
+    let pid = std::process::id();
+    let stem = requested
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("trajectory");
+    let ext = requested
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("jsonl");
+    let parent = requested.parent().unwrap_or_else(|| Path::new("."));
+    for seq in 1_u32..=10_000 {
+        let candidate = parent.join(format!("{stem}.run-{pid}-{seq:04}.{ext}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => return Ok((candidate, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(CoreError::IoError(format!(
+                    "failed to create exclusive trajectory shard {}: {e}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Err(CoreError::IoError(
+        "exhausted exclusive trajectory shard suffixes".to_string(),
+    ))
+}
+
+fn publish_manifest_atomic(path: &Path, manifest: &TrajectoryDatasetManifest) -> CoreResult<()> {
+    let manifest_json = serde_json::to_string_pretty(manifest)
+        .map_err(|e| CoreError::IoError(format!("manifest serialization failed: {e}")))?;
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp);
+    {
+        let mut f = File::create(&tmp_path)
+            .map_err(|e| CoreError::IoError(format!("manifest tmp create failed: {e}")))?;
+        f.write_all(manifest_json.as_bytes())
+            .map_err(|e| CoreError::IoError(format!("manifest tmp write failed: {e}")))?;
+        f.sync_all()
+            .map_err(|e| CoreError::IoError(format!("manifest tmp sync failed: {e}")))?;
+    }
+    fs::rename(&tmp_path, path)
+        .map_err(|e| CoreError::IoError(format!("manifest atomic rename failed: {e}")))
+}
+
 impl RealtimeTrajectoryTap {
-    /// Opens a background trajectory writer at `cfg.output_path`, rejecting `sealed_holdout` paths.
+    /// Opens a background trajectory writer at `cfg.output_path`, rejecting `sealed_holdout` paths
+    /// and never truncating pre-existing trajectory logs on restart.
     pub fn open(cfg: &TrajectoryTapConfig) -> CoreResult<Option<Self>> {
         let Some(ref path) = cfg.output_path else {
             return Ok(None);
@@ -154,16 +225,17 @@ impl RealtimeTrajectoryTap {
             fs::create_dir_all(parent)
                 .map_err(|e| CoreError::IoError(format!("failed to create trajectory dir: {e}")))?;
         }
-        let manifest_path = manifest_path_for(path);
+        let (actual_path, file) = open_exclusive_trajectory_file(path)?;
+        let manifest_path = manifest_path_for(&actual_path);
         validate_non_holdout_path(&manifest_path)?;
 
-        let file = File::create(path)
-            .map_err(|e| CoreError::IoError(format!("failed to create trajectory file: {e}")))?;
         let ring_cap = cfg.ring_capacity.max(16);
         let (tx, rx) = mpsc::sync_channel::<TapCommand>(ring_cap);
         let dropped_counter = Arc::new(AtomicU64::new(0));
+        let write_errors = Arc::new(AtomicU64::new(0));
         let dropped_clone = Arc::clone(&dropped_counter);
-        let out_path_clone = path.clone();
+        let write_err_clone = Arc::clone(&write_errors);
+        let out_path_clone = actual_path.clone();
         let manifest_path_clone = manifest_path.clone();
 
         let worker = thread::Builder::new()
@@ -177,37 +249,45 @@ impl RealtimeTrajectoryTap {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         TapCommand::Record(rec) => {
-                            if let Ok(mut line) = serde_json::to_string(&rec) {
-                                line.push('\n');
-                                let raw = line.as_bytes();
-                                if writer.write_all(raw).is_ok() {
-                                    let _ = writer.flush();
-                                    hasher.update(raw);
-                                    record_count = record_count.saturating_add(1);
-                                    bytes_written = bytes_written.saturating_add(raw.len() as u64);
-                                    // Refresh SHA-256 manifest incrementally on the background I/O thread
-                                    // so live consumers (`tv-train ingest --manifest`) see a consistent digest.
-                                    let snap_hex = hex_lower(&hasher.clone().finalize());
-                                    let snap_manifest = TrajectoryDatasetManifest {
-                                        schema: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
-                                        jsonl_path: out_path_clone.display().to_string(),
-                                        record_count,
-                                        dropped_records: dropped_clone.load(Ordering::Acquire),
-                                        bytes_written,
-                                        sha256_hex: snap_hex,
-                                    };
-                                    if let Ok(mj) = serde_json::to_string_pretty(&snap_manifest) {
-                                        let _ = fs::write(&manifest_path_clone, mj.as_bytes());
-                                    }
-                                }
+                            let Ok(mut line) = serde_json::to_string(&rec) else {
+                                write_err_clone.fetch_add(1, Ordering::AcqRel);
+                                continue;
+                            };
+                            line.push('\n');
+                            let raw = line.as_bytes();
+                            if writer.write_all(raw).is_err() || writer.flush().is_err() {
+                                write_err_clone.fetch_add(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            hasher.update(raw);
+                            record_count = record_count.saturating_add(1);
+                            bytes_written = bytes_written.saturating_add(raw.len() as u64);
+                            let snap_hex = hex_lower(&hasher.clone().finalize());
+                            let snap_manifest = TrajectoryDatasetManifest {
+                                schema: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
+                                jsonl_path: out_path_clone.display().to_string(),
+                                record_count,
+                                dropped_records: dropped_clone.load(Ordering::Acquire),
+                                write_errors: write_err_clone.load(Ordering::Acquire),
+                                bytes_written,
+                                sha256_hex: snap_hex,
+                            };
+                            if publish_manifest_atomic(&manifest_path_clone, &snap_manifest)
+                                .is_err()
+                            {
+                                write_err_clone.fetch_add(1, Ordering::AcqRel);
                             }
                         }
-                        TapCommand::FlushAndStop => break,
                     }
                 }
-                writer
-                    .flush()
-                    .map_err(|e| CoreError::IoError(format!("trajectory flush failed: {e}")))?;
+                if let Err(e) = writer.flush() {
+                    write_err_clone.fetch_add(1, Ordering::AcqRel);
+                    return Err(CoreError::IoError(format!("trajectory flush failed: {e}")));
+                }
+                if let Err(e) = writer.get_ref().sync_data() {
+                    write_err_clone.fetch_add(1, Ordering::AcqRel);
+                    return Err(CoreError::IoError(format!("trajectory sync failed: {e}")));
+                }
 
                 let digest = hasher.finalize();
                 let sha256_hex = hex_lower(&digest);
@@ -216,23 +296,21 @@ impl RealtimeTrajectoryTap {
                     jsonl_path: out_path_clone.display().to_string(),
                     record_count,
                     dropped_records: dropped_clone.load(Ordering::Acquire),
+                    write_errors: write_err_clone.load(Ordering::Acquire),
                     bytes_written,
                     sha256_hex,
                 };
-                let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|e| {
-                    CoreError::IoError(format!("manifest serialization failed: {e}"))
-                })?;
-                fs::write(&manifest_path_clone, manifest_json.as_bytes())
-                    .map_err(|e| CoreError::IoError(format!("manifest write failed: {e}")))?;
+                publish_manifest_atomic(&manifest_path_clone, &manifest)?;
                 Ok(manifest)
             })
             .map_err(|e| CoreError::IoError(format!("failed to spawn trajectory thread: {e}")))?;
 
         Ok(Some(Self {
-            tx,
+            tx: Some(tx),
             record_media_debug: cfg.record_media_debug,
             dropped_counter,
-            output_path: path.clone(),
+            write_errors,
+            output_path: actual_path,
             manifest_path,
             worker: Some(worker),
         }))
@@ -246,8 +324,12 @@ impl RealtimeTrajectoryTap {
         if !self.record_media_debug {
             record.media_debug_b64 = None;
         }
+        let Some(ref tx) = self.tx else {
+            self.dropped_counter.fetch_add(1, Ordering::AcqRel);
+            return;
+        };
         if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
-            self.tx.try_send(TapCommand::Record(Box::new(record)))
+            tx.try_send(TapCommand::Record(Box::new(record)))
         {
             self.dropped_counter.fetch_add(1, Ordering::AcqRel);
         }
@@ -257,6 +339,12 @@ impl RealtimeTrajectoryTap {
     #[must_use]
     pub fn dropped_records(&self) -> u64 {
         self.dropped_counter.load(Ordering::Acquire)
+    }
+
+    /// Number of write, flush, or manifest publish errors encountered by the background writer.
+    #[must_use]
+    pub fn write_errors(&self) -> u64 {
+        self.write_errors.load(Ordering::Acquire)
     }
 
     /// Output JSONL path.
@@ -271,10 +359,10 @@ impl RealtimeTrajectoryTap {
         &self.manifest_path
     }
 
-    /// Flushes all queued trajectory events, joins the background writer, and returns the
-    /// SHA-256 verified [`TrajectoryDatasetManifest`].
+    /// Closes the sender so queued items drain without blocking even on a full ring, joins the
+    /// background writer, and returns the SHA-256 verified [`TrajectoryDatasetManifest`].
     pub fn flush_and_close(mut self) -> CoreResult<TrajectoryDatasetManifest> {
-        let _ = self.tx.send(TapCommand::FlushAndStop);
+        drop(self.tx.take());
         if let Some(handle) = self.worker.take() {
             handle
                 .join()
@@ -289,7 +377,8 @@ impl RealtimeTrajectoryTap {
 
 impl Drop for RealtimeTrajectoryTap {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(TapCommand::FlushAndStop);
+        // Drop sender first so rx.recv() drains cleanly and exits without deadlocking on a full ring.
+        drop(self.tx.take());
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -359,6 +448,55 @@ mod tests {
         let mut h = Sha256::new();
         h.update(contents.as_bytes());
         assert_eq!(manifest.sha256_hex, hex_lower(&h.finalize()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trajectory_restart_never_truncates_and_full_ring_drop_completes_promptly() {
+        let dir = std::env::temp_dir().join(format!("tv_traj_excl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out_file = dir.join("traj.jsonl");
+
+        // Run 1 writes 1 record.
+        let mut cfg = TrajectoryTapConfig::with_path(out_file.clone(), false);
+        cfg.ring_capacity = 16;
+        let tap1 = RealtimeTrajectoryTap::open(&cfg).unwrap().unwrap();
+        let make_rec = |turn: u32| TrajectoryRecord {
+            schema: String::new(),
+            rt_session_id: "rt_1".to_string(),
+            isolation_domain: 1,
+            turn_index: turn,
+            event_kind: "assistant_turn".to_string(),
+            ts_us: u64::from(turn),
+            transport: RealtimeTransportKind::TcpWebSocket,
+            token_count: 5,
+            ttft_ms: None,
+            barge_in_latency_ms: None,
+            stale_frames_dropped: 0,
+            action_status: None,
+            summary_redacted: format!("turn-{turn}"),
+            media_debug_b64: None,
+        };
+        tap1.record_nonblocking(make_rec(1));
+        let m1 = tap1.flush_and_close().unwrap();
+        assert_eq!(m1.record_count, 1);
+
+        // Run 2 on the same configured path must NOT truncate Run 1; allocates exclusive shard.
+        let tap2 = RealtimeTrajectoryTap::open(&cfg).unwrap().unwrap();
+        assert_ne!(tap2.output_path(), out_file.as_path());
+        for i in 0..64 {
+            tap2.record_nonblocking(make_rec(i + 10));
+        }
+        let start = std::time::Instant::now();
+        let m2 = tap2.flush_and_close().unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(m2.record_count + m2.dropped_records, 64);
+        assert_eq!(m2.write_errors, 0);
+
+        // Run 1 file remains completely intact.
+        let run1_text = fs::read_to_string(&out_file).unwrap();
+        assert!(run1_text.contains("turn-1"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

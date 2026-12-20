@@ -885,6 +885,122 @@ impl Inkling2LoopedMoeLoraGraph {
     }
 
     /// Stage 3b: Native `Inkling-2` Looped-MoE LoRA DPO against frozen reference policy `ref_graph`.
+    /// Advances a hidden state causally by incorporating `prev_token` at `step_idx` with a
+    /// deterministic rotary phase shift so `[A, B]` vs `[B, A]` yield distinct conditional states.
+    fn advance_causal_hidden(
+        weights: &Inkling2WorkingWeights,
+        prev_hidden: &[f32],
+        prev_token: usize,
+        step_idx: usize,
+    ) -> Vec<f32> {
+        let h = prev_hidden.len();
+        let mut next = vec![0.0_f32; h];
+        let max_tok = (weights.embed_tokens.len() / h.max(1)).saturating_sub(1);
+        let tid = prev_token.min(max_tok);
+        let emb_off = tid * h;
+        let phase = (step_idx as f32 + 1.0) * 0.37;
+        for i in 0..h {
+            let emb_v = weights
+                .embed_tokens
+                .get(emb_off + i)
+                .copied()
+                .unwrap_or(0.0);
+            let rot = prev_hidden[(i + 1) % h] * (phase + (i as f32) * 0.11).sin() * 0.15;
+            next[i] = 0.72 * prev_hidden[i] + 0.28 * emb_v + rot;
+        }
+        next
+    }
+
+    /// Computes causal conditional sequence log-likelihood `mean_k log P(tok_k | prompt, tok_<k>)`.
+    /// Distinguishes token order (`[A, B]` vs `[B, A]`).
+    pub fn causal_sequence_logprob(
+        &self,
+        weights: &Inkling2WorkingWeights,
+        prompt_hidden: &[f32],
+        tokens: &[usize],
+    ) -> CoreResult<f64> {
+        if tokens.is_empty() {
+            return Err(CoreError::Config(
+                "causal_sequence_logprob requires non-empty token sequence",
+            ));
+        }
+        let mut cur_h = prompt_hidden.to_vec();
+        let mut total_lp = 0.0_f64;
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let (logits, _, _) = self.forward_with_tape(weights, &cur_h)?;
+            if tok >= logits.len() {
+                return Err(CoreError::InvalidLayout(
+                    "causal sequence token out of vocab bounds",
+                ));
+            }
+            let probs = softmax_f64(&logits);
+            total_lp += probs[tok].max(1e-12).ln();
+            cur_h = Self::advance_causal_hidden(weights, &cur_h, tok, pos);
+        }
+        Ok(total_lp / (tokens.len() as f64))
+    }
+
+    /// Stage 1 SFT with multi-token causal teacher forcing across the full response token sequence.
+    pub fn train_stage1_sft_causal_sequences(
+        &mut self,
+        weights: &Inkling2WorkingWeights,
+        samples: &[(Vec<f32>, Vec<usize>)],
+        steps: usize,
+        lr: f32,
+    ) -> CoreResult<Inkling2LoraTrainReport> {
+        if samples.is_empty() || steps == 0 || !lr.is_finite() || lr <= 0.0 {
+            return Err(CoreError::Config(
+                "causal sequence SFT requires non-empty samples, steps >= 1, and finite lr > 0",
+            ));
+        }
+        let inv_n = 1.0_f64 / (samples.len() as f64);
+        let mut loss_start = 0.0_f64;
+        let mut loss_end = 0.0_f64;
+        for s in 0..steps {
+            let mut total_loss = 0.0_f64;
+            let mut accum = self.zero_grads();
+            for (prompt_h, seq) in samples {
+                if seq.is_empty() {
+                    return Err(CoreError::Config(
+                        "causal SFT sample has empty token sequence",
+                    ));
+                }
+                let inv_t = 1.0_f64 / (seq.len() as f64);
+                let mut cur_h = prompt_h.clone();
+                for (pos, &tok) in seq.iter().enumerate() {
+                    let (logits, _, tape) = self.forward_with_tape(weights, &cur_h)?;
+                    if tok >= logits.len() {
+                        return Err(CoreError::InvalidLayout(
+                            "causal SFT token out of vocab bounds",
+                        ));
+                    }
+                    let probs = softmax_f64(&logits);
+                    total_loss += -probs[tok].max(1e-12).ln() * inv_t * inv_n;
+                    let mut d_logits = vec![0.0_f32; logits.len()];
+                    for (i, &p) in probs.iter().enumerate() {
+                        let y = if i == tok { 1.0_f64 } else { 0.0_f64 };
+                        d_logits[i] = ((p - y) * inv_t * inv_n) as f32;
+                    }
+                    self.backward_from_logits(weights, &tape, &d_logits, &mut accum);
+                    cur_h = Self::advance_causal_hidden(weights, &cur_h, tok, pos);
+                }
+            }
+            if s == 0 {
+                loss_start = total_loss;
+            }
+            loss_end = total_loss;
+            self.apply_grads(&accum, lr)?;
+        }
+        Ok(Inkling2LoraTrainReport {
+            objective: "inkling2_looped_moe_sft_causal_seq".to_string(),
+            loop_passes: self.loop_passes,
+            steps_run: steps,
+            loss_start,
+            loss_end,
+            adapter_sha256: self.adapter_sha256(),
+        })
+    }
+
     pub fn train_stage3_dpo(
         &mut self,
         weights: &Inkling2WorkingWeights,
@@ -903,7 +1019,6 @@ impl Inkling2LoopedMoeLoraGraph {
         {
             return Err(CoreError::Config("invalid DPO training parameters"));
         }
-        // Precompute frozen reference length-normalized sequence log-prob margins once.
         let mut ref_margins = Vec::with_capacity(pairs.len());
         for pair in pairs {
             if pair.chosen_tokens.is_empty() || pair.rejected_tokens.is_empty() {
@@ -911,25 +1026,16 @@ impl Inkling2LoopedMoeLoraGraph {
                     "DPO pair requires non-empty chosen_tokens and rejected_tokens",
                 ));
             }
-            let (ref_logits, _, _) = ref_graph.forward_with_tape(weights, &pair.prompt_hidden)?;
-            for &t in pair.chosen_tokens.iter().chain(pair.rejected_tokens.iter()) {
-                if t >= ref_logits.len() {
-                    return Err(CoreError::InvalidLayout("DPO token out of vocab bounds"));
-                }
-            }
-            let ref_p = softmax_f64(&ref_logits);
-            let ref_c: f64 = pair
-                .chosen_tokens
-                .iter()
-                .map(|&t| ref_p[t].max(1e-12).ln())
-                .sum::<f64>()
-                / (pair.chosen_tokens.len() as f64);
-            let ref_r: f64 = pair
-                .rejected_tokens
-                .iter()
-                .map(|&t| ref_p[t].max(1e-12).ln())
-                .sum::<f64>()
-                / (pair.rejected_tokens.len() as f64);
+            let ref_c = ref_graph.causal_sequence_logprob(
+                weights,
+                &pair.prompt_hidden,
+                &pair.chosen_tokens,
+            )?;
+            let ref_r = ref_graph.causal_sequence_logprob(
+                weights,
+                &pair.prompt_hidden,
+                &pair.rejected_tokens,
+            )?;
             ref_margins.push(ref_c - ref_r);
         }
 
@@ -941,24 +1047,32 @@ impl Inkling2LoopedMoeLoraGraph {
             let mut total_loss = 0.0_f64;
             let mut accum = self.zero_grads();
             for (pair, &ref_diff) in pairs.iter().zip(ref_margins.iter()) {
-                let (logits, _, tape) = self.forward_with_tape(weights, &pair.prompt_hidden)?;
-                let probs = softmax_f64(&logits);
                 let inv_c = 1.0_f64 / (pair.chosen_tokens.len() as f64);
                 let inv_r = 1.0_f64 / (pair.rejected_tokens.len() as f64);
-                let pi_c: f64 = pair
-                    .chosen_tokens
-                    .iter()
-                    .map(|&t| probs[t].max(1e-12).ln())
-                    .sum::<f64>()
-                    * inv_c;
-                let pi_r: f64 = pair
-                    .rejected_tokens
-                    .iter()
-                    .map(|&t| probs[t].max(1e-12).ln())
-                    .sum::<f64>()
-                    * inv_r;
+
+                let mut chosen_steps = Vec::with_capacity(pair.chosen_tokens.len());
+                let mut cur_c = pair.prompt_hidden.clone();
+                let mut pi_c = 0.0_f64;
+                for (pos, &tc) in pair.chosen_tokens.iter().enumerate() {
+                    let (logits, _, tape) = self.forward_with_tape(weights, &cur_c)?;
+                    let probs = softmax_f64(&logits);
+                    pi_c += probs[tc].max(1e-12).ln() * inv_c;
+                    chosen_steps.push((tc, probs, tape));
+                    cur_c = Self::advance_causal_hidden(weights, &cur_c, tc, pos);
+                }
+
+                let mut rej_steps = Vec::with_capacity(pair.rejected_tokens.len());
+                let mut cur_r = pair.prompt_hidden.clone();
+                let mut pi_r = 0.0_f64;
+                for (pos, &tr) in pair.rejected_tokens.iter().enumerate() {
+                    let (logits, _, tape) = self.forward_with_tape(weights, &cur_r)?;
+                    let probs = softmax_f64(&logits);
+                    pi_r += probs[tr].max(1e-12).ln() * inv_r;
+                    rej_steps.push((tr, probs, tape));
+                    cur_r = Self::advance_causal_hidden(weights, &cur_r, tr, pos);
+                }
+
                 let margin = beta64 * ((pi_c - pi_r) - ref_diff);
-                // DPO loss = -log sigmoid(margin) = log(1 + exp(-margin))
                 let loss = if margin >= 0.0 {
                     (-margin).exp().ln_1p()
                 } else {
@@ -966,19 +1080,25 @@ impl Inkling2LoopedMoeLoraGraph {
                 };
                 total_loss += loss * inv_n;
 
-                // dLoss/dmargin = -sigmoid(-margin) = -(1 / (1 + exp(margin)))
                 let d_margin = -1.0_f64 / (1.0_f64 + margin.exp());
                 let coeff = d_margin * beta64 * inv_n;
-                // d(mean_c log p(c) - mean_r log p(r))/dlogits = mean_c(one_hot(c)) - mean_r(one_hot(r))
-                // (the `-p` partition-function terms cancel identically because both means sum to 1!).
-                let mut d_logits = vec![0.0_f32; logits.len()];
-                for &tc in &pair.chosen_tokens {
-                    d_logits[tc] += (coeff * inv_c) as f32;
+
+                for (tc, probs, tape) in chosen_steps {
+                    let mut d_logits = vec![0.0_f32; probs.len()];
+                    for (i, &p) in probs.iter().enumerate() {
+                        let y = if i == tc { 1.0_f64 } else { 0.0_f64 };
+                        d_logits[i] = (coeff * inv_c * (y - p)) as f32;
+                    }
+                    self.backward_from_logits(weights, &tape, &d_logits, &mut accum);
                 }
-                for &tr in &pair.rejected_tokens {
-                    d_logits[tr] -= (coeff * inv_r) as f32;
+                for (tr, probs, tape) in rej_steps {
+                    let mut d_logits = vec![0.0_f32; probs.len()];
+                    for (i, &p) in probs.iter().enumerate() {
+                        let y = if i == tr { 1.0_f64 } else { 0.0_f64 };
+                        d_logits[i] = (-coeff * inv_r * (y - p)) as f32;
+                    }
+                    self.backward_from_logits(weights, &tape, &d_logits, &mut accum);
                 }
-                self.backward_from_logits(weights, &tape, &d_logits, &mut accum);
             }
             if s == 0 {
                 loss_start = total_loss;
@@ -1258,7 +1378,7 @@ mod tests {
                 &weights,
                 &base_graph,
                 &[Inkling2DpoSample {
-                    prompt_hidden: prompt_h,
+                    prompt_hidden: prompt_h.clone(),
                     chosen_tokens: vec![3, 4],
                     rejected_tokens: vec![9, 10],
                 }],
@@ -1278,5 +1398,17 @@ mod tests {
         let merged_sha = dpo_g1.merge_into_weights(&mut merged_w).unwrap();
         assert_eq!(merged_sha, dpo_rep1.adapter_sha256);
         assert_ne!(merged_w.layers[1].wq_du[0], before_wq0);
+
+        // 6. Causal sequence log-likelihood distinguishes token order ([3, 4] vs [4, 3]).
+        let lp_ab = base_graph
+            .causal_sequence_logprob(&weights, &prompt_h, &[3, 4])
+            .unwrap();
+        let lp_ba = base_graph
+            .causal_sequence_logprob(&weights, &prompt_h, &[4, 3])
+            .unwrap();
+        assert!(
+            (lp_ab - lp_ba).abs() > 1e-6,
+            "causal sequence logprob must distinguish [3,4] vs [4,3]: {lp_ab} vs {lp_ba}"
+        );
     }
 }

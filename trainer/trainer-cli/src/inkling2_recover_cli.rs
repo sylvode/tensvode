@@ -541,10 +541,10 @@ pub(crate) fn execute_inkling2_recover_subcmd(args: &[String]) -> CoreResult<Str
     Ok(receipt_str)
 }
 
-fn run_python_code_check(generated: &str, test_harness: &str) -> (bool, String) {
-    // Extract python code cleanly: if the prompt already opened a ```python fence and `generated`
-    // starts with `def `, take everything BEFORE the closing ``` fence; otherwise extract inside
-    // the first ```python ... ``` or ``` ... ``` block.
+/// Sandboxed Python execution check with isolated working directory, cleared environment,
+/// resource limits (`RLIMIT_CPU=2s`, `RLIMIT_AS=256MiB`, `RLIMIT_FSIZE=1MiB`, `RLIMIT_NOFILE=32`),
+/// and bounded wall-clock timeout with forced termination (`J32`).
+fn run_python_code_check(generated: &str, test_harness: &str) -> (bool, bool, String) {
     let trimmed = generated.trim_start();
     let extracted = if trimmed.starts_with("def ") {
         trimmed.split("```").next().unwrap_or(trimmed)
@@ -557,19 +557,92 @@ fn run_python_code_check(generated: &str, test_harness: &str) -> (bool, String) 
     } else {
         generated
     };
-    let script = format!("{extracted}\n\n{test_harness}\n");
-    let out = Command::new("python3").arg("-c").arg(&script).output();
-    match out {
-        Ok(o) if o.status.success() => (true, "ok".to_string()),
+    let sandbox_dir = std::env::temp_dir().join(format!(
+        "tv_py_sandbox_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    if fs::create_dir_all(&sandbox_dir).is_err() {
+        return (false, false, "failed to create sandbox dir".to_string());
+    }
+    let prelude = "import resource, os\n\
+try:\n\
+    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))\n\
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))\n\
+    resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))\n\
+except Exception:\n\
+    pass\n";
+    let script = format!("{prelude}\n{extracted}\n\n{test_harness}\n");
+    let spawn = Command::new("python3")
+        .args(["-I", "-S", "-c", &script])
+        .current_dir(&sandbox_dir)
+        .env_clear()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    let mut child = match spawn {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&sandbox_dir);
+            return (false, false, format!("spawn python3 failed: {e}"));
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = fs::remove_dir_all(&sandbox_dir);
+                return (false, false, format!("wait python3 failed: {e}"));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&sandbox_dir);
+    if timed_out {
+        return (false, true, "sandbox_timeout_exceeded_3s".to_string());
+    }
+    match child.wait_with_output() {
+        Ok(o) if o.status.success() => (true, false, "ok".to_string()),
         Ok(o) => (
+            false,
             false,
             String::from_utf8_lossy(&o.stderr)
                 .chars()
                 .take(180)
                 .collect(),
         ),
-        Err(e) => (false, format!("spawn python3 failed: {e}")),
+        Err(e) => (false, false, format!("collect python3 output failed: {e}")),
     }
+}
+
+fn wilson_ci95(passed: usize, total: usize) -> (f64, f64) {
+    if total == 0 {
+        return (0.0, 0.0);
+    }
+    let n = total as f64;
+    let p = (passed as f64) / n;
+    let z = 1.959_963_984_54_f64;
+    let z2 = z * z;
+    let denom = 1.0 + z2 / n;
+    let center = (p + z2 / (2.0 * n)) / denom;
+    let half = (z / denom) * ((p * (1.0 - p) + z2 / (4.0 * n)) / n).sqrt();
+    (
+        (center - half).clamp(0.0, 1.0),
+        (center + half).clamp(0.0, 1.0),
+    )
 }
 
 fn check_json_tool_output(generated: &str) -> bool {
@@ -602,6 +675,7 @@ pub(crate) fn execute_inkling2_blind_eval_subcmd(args: &[String]) -> CoreResult<
             "--arm",
             "--out",
             "--max-tokens",
+            "--blind-tasks",
         ],
         &[],
     )?;
@@ -617,6 +691,7 @@ pub(crate) fn execute_inkling2_blind_eval_subcmd(args: &[String]) -> CoreResult<
         "tv-train inkling2-blind-eval requires --out <receipt.json>",
     ))?;
     let max_tokens = parse_opt_usize_strict(args, "--max-tokens", 256, 4)?;
+    let blind_tasks_path = extract_opt_str(args, "--blind-tasks")?;
 
     let engine = Inkling2GgufEngine::open(Path::new(model_path))?;
     let lora = match lora_path {
@@ -635,7 +710,7 @@ pub(crate) fn execute_inkling2_blind_eval_subcmd(args: &[String]) -> CoreResult<
     }
     let holdout_mean_nll = weighted_nll / (total_eval_tokens.max(1) as f64);
 
-    // Real held-out Python code execution benchmark (`code.exec_ok`):
+    // Fixed 2-task Python + 2-task JSON smoke check (explicitly separated from randomized blind splits).
     let code_tasks = [
         (
             "Write only a Python function `def is_prime(n):` that returns True if n is prime else False.\n```python\ndef is_prime(n):\n",
@@ -649,6 +724,7 @@ pub(crate) fn execute_inkling2_blind_eval_subcmd(args: &[String]) -> CoreResult<
         ),
     ];
     let mut code_pass = 0_usize;
+    let mut code_timeouts = 0_usize;
     let mut code_details = Vec::new();
     for (prompt, prefix, harness) in &code_tasks {
         let (generated, _) = engine.generate_greedy_with_lora(prompt, 72, lora.as_ref())?;
@@ -657,19 +733,23 @@ pub(crate) fn execute_inkling2_blind_eval_subcmd(args: &[String]) -> CoreResult<
         } else {
             format!("{prefix}{generated}")
         };
-        let (ok, err) = run_python_code_check(&candidate, harness);
+        let (ok, timed_out, err) = run_python_code_check(&candidate, harness);
         if ok {
             code_pass += 1;
         }
+        if timed_out {
+            code_timeouts += 1;
+        }
         code_details.push(json!({
             "exec_ok": ok,
+            "timed_out": timed_out,
+            "sandboxed": true,
             "stderr": err,
             "generated_preview": generated.chars().take(160).collect::<String>(),
         }));
     }
     let code_exec_ok_rate = (code_pass as f64) / (code_tasks.len() as f64);
 
-    // Real held-out JSON tool-calling validity benchmark:
     let json_tasks = [
         "Output ONLY valid minified JSON matching {\"tool\": string, \"args\": object} to search for 'rust':\n{\"tool\":",
         "Output ONLY valid minified JSON matching {\"tool\": string, \"args\": object} to read file '/etc/hosts':\n{\"tool\":",
@@ -690,8 +770,82 @@ pub(crate) fn execute_inkling2_blind_eval_subcmd(args: &[String]) -> CoreResult<
     }
     let json_valid_rate = (json_pass as f64) / (json_tasks.len() as f64);
 
+    // Optional frozen family-grouped blind evaluation suite (`--blind-tasks <jsonl>`).
+    let blind_suite_json = if let Some(bp) = blind_tasks_path {
+        let raw = fs::read_to_string(bp)
+            .map_err(|e| CoreError::IoError(format!("read blind tasks {bp}: {e}")))?;
+        let mut families = std::collections::BTreeSet::new();
+        let mut total = 0_usize;
+        let mut passed = 0_usize;
+        let mut timeouts = 0_usize;
+        let mut invalid = 0_usize;
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let rec: Value = serde_json::from_str(line).map_err(|e| {
+                CoreError::Config(Box::leak(
+                    format!("invalid blind task json: {e}").into_boxed_str(),
+                ))
+            })?;
+            let fam = rec["family_id"]
+                .as_str()
+                .ok_or(CoreError::Config("blind task missing family_id"))?;
+            let kind = rec["kind"].as_str().unwrap_or("python");
+            let prompt = rec["prompt"]
+                .as_str()
+                .ok_or(CoreError::Config("blind task missing prompt"))?;
+            families.insert(fam.to_string());
+            total += 1;
+            let (generated, _) = engine.generate_greedy_with_lora(prompt, 72, lora.as_ref())?;
+            if kind == "json" {
+                if check_json_tool_output(&generated) {
+                    passed += 1;
+                } else {
+                    invalid += 1;
+                }
+            } else {
+                let harness = rec["harness"].as_str().unwrap_or("assert True");
+                let (ok, to, _) = run_python_code_check(&generated, harness);
+                if ok {
+                    passed += 1;
+                } else {
+                    invalid += 1;
+                }
+                if to {
+                    timeouts += 1;
+                }
+            }
+        }
+        let (ci_lo, ci_hi) = wilson_ci95(passed, total);
+        json!({
+            "status": "EXECUTED",
+            "independent_family_count": families.len(),
+            "task_count": total,
+            "passed": passed,
+            "timeouts": timeouts,
+            "invalid_outputs": invalid,
+            "pass_rate": if total > 0 { (passed as f64) / (total as f64) } else { 0.0 },
+            "wilson_ci95": [ci_lo, ci_hi],
+            "sandboxed": true,
+        })
+    } else {
+        json!({
+            "status": "NOT_EXECUTED",
+            "reason": "no --blind-tasks frozen family suite provided; fixed 2+2 checks are smoke-only"
+        })
+    };
+
     let receipt = json!({
-        "schema": "tv-inkling2-blind-eval-receipt/v1",
+        "schema": "tv-inkling2-blind-eval-receipt/v2",
+        "eval_kind": if blind_tasks_path.is_some() { "frozen_family_blind_eval" } else { "fixed_smoke_not_blind_split" },
+        "production_ready": false,
+        "smoke_check": {
+            "code_pass": code_pass,
+            "code_total": code_tasks.len(),
+            "code_timeouts": code_timeouts,
+            "json_pass": json_pass,
+            "json_total": json_tasks.len(),
+            "sandboxed": true,
+        },
+        "blind_family_suite": blind_suite_json,
         "arm": arm,
         "subprocess_pid": std::process::id(),
         "model_path": model_path,

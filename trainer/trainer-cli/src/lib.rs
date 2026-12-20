@@ -8,6 +8,7 @@ pub mod compose_train;
 pub mod compose_train_real;
 #[allow(clippy::collapsible_if, clippy::chunks_exact_to_as_chunks)]
 pub mod evidence_b01_b10;
+pub mod forecast_data;
 pub mod handoff_cli;
 pub mod inkling2_looped_moe_lora;
 #[allow(clippy::collapsible_if)]
