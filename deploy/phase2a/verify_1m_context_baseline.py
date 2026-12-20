@@ -320,6 +320,26 @@ def run_tv_tcp_probe(host: str, port: int, api_key: str | None) -> dict[str, Any
         sock.close()
 
 
+def validate_verification_mode(health: dict[str, Any], verify_mode: str) -> None:
+    """Enforces explicit deployment mode lock separating GGUF, sidecar, and embedded fused TVQPACK."""
+    src = str(health.get("source") or (health.get("receipt") or {}).get("model_source") or "").strip().lower()
+    head_src = str(health.get("jev_head_source") or "").strip().lower()
+    if verify_mode == "embedded":
+        validate_fused_stage5_acceptance(health)
+    elif verify_mode == "sidecar":
+        if head_src != "sidecar":
+            raise AssertionError(
+                f"mode=sidecar requires jev_head_source == 'sidecar', observed {head_src!r}"
+            )
+    elif verify_mode == "gguf":
+        if src == "tvqpack":
+            raise AssertionError(
+                f"mode=gguf rejects tvqpack source (observed source={src!r})"
+            )
+    elif verify_mode != "auto":
+        raise AssertionError(f"unsupported verify_mode: {verify_mode!r}")
+
+
 def verify_endpoint(
     base_url: str,
     api_key: str | None,
@@ -328,6 +348,7 @@ def verify_endpoint(
     expected_manifest: dict[str, Any] | None = None,
     require_tcp: bool | None = None,
     require_fused_tvqpack: bool = False,
+    verify_mode: str = "auto",
 ) -> dict[str, Any]:
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or "127.0.0.1"
@@ -358,8 +379,9 @@ def verify_endpoint(
         raise AssertionError(f"/health invalid/empty jev_head_sha256: {health.get('jev_head_sha256')!r}")
     if not isinstance(health.get("quant_codec"), str) or not str(health.get("quant_codec")).strip():
         raise AssertionError(f"/health invalid/empty quant_codec: {health.get('quant_codec')!r}")
-    if require_fused_tvqpack:
-        validate_fused_stage5_acceptance(health)
+    effective_mode = "embedded" if require_fused_tvqpack else verify_mode
+    if effective_mode != "auto":
+        validate_verification_mode(health, effective_mode)
 
     # External approved manifest verification (F01 / U20: never trust self-echoed or empty manifests).
     manifest_checked = False
@@ -518,12 +540,15 @@ def verify_endpoint(
         "jev_head_source": health.get("jev_head_source"),
         "writeback_enabled": health.get("writeback_enabled"),
         "writeback_site": health.get("writeback_site"),
-        "fused_tvqpack_acceptance_locked": require_fused_tvqpack,
+        "verification_mode": effective_mode,
+        "fused_tvqpack_acceptance_locked": effective_mode == "embedded",
         "backend": health.get("backend"),
         "is_demo_model": is_demo,
         "external_manifest_verified": manifest_checked,
         "context_baseline_target": BASELINE_CONTEXT_1M,
         "observed_context_length": ctx_len,
+        "context_1m_config_capability": ctx_capability_1m,
+        "context_1m_execution_verified": executed_1m_forward,
         "context_capability_1m": ctx_capability_1m,
         "executed_1m_forward": executed_1m_forward,
         "context_1m_status": ctx_status,
@@ -566,6 +591,7 @@ def main() -> int:
     parser.add_argument("--require-non-demo", action="store_true", help="Fail if server reports demo/tier0 model")
     parser.add_argument("--expected-manifest", help="External approved JSON manifest with expected J1 digests")
     parser.add_argument("--require-fused-tvqpack", action="store_true", help="Lock Stage 5 acceptance to standalone fused TVQPACK (source=tvqpack, adapter_sha256!=none, jev_head_source=embedded)")
+    parser.add_argument("--mode", choices=("auto", "gguf", "sidecar", "embedded"), default="auto", help="Explicit artifact verification mode lock (gguf | sidecar | embedded)")
     parser.add_argument("--allow-skip-tcp", action="store_true", help="Allow skipping tv-tcp/v1 (marks receipt INCOMPLETE)")
     parser.add_argument("--out", help="Optional output JSON receipt path")
     args = parser.parse_args()
@@ -582,6 +608,7 @@ def main() -> int:
         expected_manifest=expected_manifest,
         require_tcp=(False if args.allow_skip_tcp else None),
         require_fused_tvqpack=args.require_fused_tvqpack,
+        verify_mode=args.mode,
     )
     rendered = json.dumps(receipt, indent=2)
     if args.out:

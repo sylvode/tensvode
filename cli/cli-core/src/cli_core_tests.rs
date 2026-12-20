@@ -509,5 +509,5 @@ fn tv_version_flag_outputs_package_version() {
     assert_eq!(execute_tv_cli(&s(&["tv", "--version"])).unwrap(), expected);
     assert_eq!(execute_tv_cli(&s(&["tv", "-V"])).unwrap(), expected);
     assert_eq!(execute_tv_cli(&s(&["tv", "version"])).unwrap(), expected);
-    assert!(expected.ends_with("0.6.0"));
+    assert!(expected.ends_with("0.6.1"));
 }

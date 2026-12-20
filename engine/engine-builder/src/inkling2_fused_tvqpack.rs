@@ -163,6 +163,7 @@ pub fn encode_inkling2_fused_payload(
     bool,
     Option<WritebackSiteId>,
     Option<f32>,
+    Inkling2PayloadBlockSummary,
 )> {
     weights.spec.validate()?;
     let spec_json = serde_json::to_vec(&weights.spec)
@@ -183,6 +184,11 @@ pub fn encode_inkling2_fused_payload(
     let q_fmt = Inkling2ExpertQuantFormat::default_from_env();
     let h = weights.spec.hidden_size;
     let inter = weights.spec.intermediate_size;
+    let mut q4_slabs = 0_usize;
+    let mut q2_slabs = 0_usize;
+    let mut packed_bytes = 0_usize;
+    let mut scale_bytes = 0_usize;
+    let mut total_elems = 0_usize;
     for l in &weights.layers {
         write_u32(&mut buf, l.layer_idx as u32);
         buf.push(u8::from(l.in_loop_core));
@@ -194,32 +200,58 @@ pub fn encode_inkling2_fused_payload(
         write_f32_slice(&mut buf, &l.wo_ud);
         write_f32_slice(&mut buf, &l.router_weight);
         write_f32_slice(&mut buf, &l.router_bias);
-        if let Some(ref s13) = l.packed_w13 {
-            s13.encode_v5(&mut buf);
+        let s13_owned;
+        let s13_ref = if let Some(ref s13) = l.packed_w13 {
+            s13
         } else {
-            let s13 = Inkling2PackedExpertSlab::pack_from_f32_experts(
+            s13_owned = Inkling2PackedExpertSlab::pack_from_f32_experts(
                 &l.experts_w13,
                 2 * inter,
                 h,
                 q_fmt,
                 n_threads,
             )?;
-            s13.encode_v5(&mut buf);
+            &s13_owned
+        };
+        s13_ref.encode_v5(&mut buf);
+        match s13_ref.format {
+            Inkling2ExpertQuantFormat::Group32Q4 => q4_slabs += 1,
+            Inkling2ExpertQuantFormat::Group32Q2 => q2_slabs += 1,
         }
-        if let Some(ref s2) = l.packed_w2 {
-            s2.encode_v5(&mut buf);
+        packed_bytes += s13_ref.packed.len();
+        scale_bytes += s13_ref.scales_f16.len() * 2;
+        total_elems += s13_ref.n_experts * s13_ref.rows * s13_ref.cols;
+
+        let s2_owned;
+        let s2_ref = if let Some(ref s2) = l.packed_w2 {
+            s2
         } else {
-            let s2 = Inkling2PackedExpertSlab::pack_from_f32_experts(
+            s2_owned = Inkling2PackedExpertSlab::pack_from_f32_experts(
                 &l.experts_w2,
                 h,
                 inter,
                 q_fmt,
                 n_threads,
             )?;
-            s2.encode_v5(&mut buf);
+            &s2_owned
+        };
+        s2_ref.encode_v5(&mut buf);
+        match s2_ref.format {
+            Inkling2ExpertQuantFormat::Group32Q4 => q4_slabs += 1,
+            Inkling2ExpertQuantFormat::Group32Q2 => q2_slabs += 1,
         }
+        packed_bytes += s2_ref.packed.len();
+        scale_bytes += s2_ref.scales_f16.len() * 2;
+        total_elems += s2_ref.n_experts * s2_ref.rows * s2_ref.cols;
         encode_causal_layer_params(&mut buf, &l.causal);
     }
+    let block_summary = Inkling2PayloadBlockSummary::from_counts(
+        q4_slabs,
+        q2_slabs,
+        packed_bytes,
+        scale_bytes,
+        total_elems,
+    );
 
     let mut jev_head_sha256 = None;
     let mut writeback_enabled = false;
@@ -243,7 +275,143 @@ pub fn encode_inkling2_fused_payload(
         buf.push(0);
     }
 
-    Ok((buf, jev_head_sha256, writeback_enabled, wb_site, wb_alpha))
+    Ok((
+        buf,
+        jev_head_sha256,
+        writeback_enabled,
+        wb_site,
+        wb_alpha,
+        block_summary,
+    ))
+}
+
+/// Actual quantized block telemetry counted directly from encoded/decoded TVQPACK v5 slabs.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Inkling2PayloadBlockSummary {
+    pub actual_block_codec: String,
+    pub actual_avg_bits: f64,
+    pub actual_q4_slabs: usize,
+    pub actual_q2_slabs: usize,
+    pub actual_packed_bytes: usize,
+    pub actual_scale_bytes: usize,
+    pub actual_total_elems: usize,
+}
+
+impl Inkling2PayloadBlockSummary {
+    #[must_use]
+    pub fn from_counts(
+        q4_slabs: usize,
+        q2_slabs: usize,
+        packed_bytes: usize,
+        scale_bytes: usize,
+        total_elems: usize,
+    ) -> Self {
+        let actual_block_codec = match (q4_slabs, q2_slabs) {
+            (q4, 0) if q4 > 0 => crate::inkling2_group_quant::INKLING2_CODEC_Q4_G32.to_string(),
+            (0, q2) if q2 > 0 => crate::inkling2_group_quant::INKLING2_CODEC_Q2_G32.to_string(),
+            (q4, q2) if q4 > 0 && q2 > 0 => "tvq.inkling2.mixed_q4_q2_g32_v1".to_string(),
+            _ => "tvq.inkling2.unquantized_f32_v1".to_string(),
+        };
+        let actual_avg_bits = if total_elems > 0 {
+            ((packed_bytes + scale_bytes) as f64) * 8.0 / (total_elems as f64)
+        } else {
+            0.0
+        };
+        Self {
+            actual_block_codec,
+            actual_avg_bits,
+            actual_q4_slabs: q4_slabs,
+            actual_q2_slabs: q2_slabs,
+            actual_packed_bytes: packed_bytes,
+            actual_scale_bytes: scale_bytes,
+            actual_total_elems: total_elems,
+        }
+    }
+
+    #[must_use]
+    pub fn from_weights(weights: &Inkling2WorkingWeights) -> Self {
+        let mut q4 = 0_usize;
+        let mut q2 = 0_usize;
+        let mut packed_bytes = 0_usize;
+        let mut scale_bytes = 0_usize;
+        let mut total_elems = 0_usize;
+        for l in &weights.layers {
+            for slab in [l.packed_w13.as_ref(), l.packed_w2.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                match slab.format {
+                    Inkling2ExpertQuantFormat::Group32Q4 => q4 += 1,
+                    Inkling2ExpertQuantFormat::Group32Q2 => q2 += 1,
+                }
+                packed_bytes += slab.packed.len();
+                scale_bytes += slab.scales_f16.len() * 2;
+                total_elems += slab.n_experts * slab.rows * slab.cols;
+            }
+        }
+        Self::from_counts(q4, q2, packed_bytes, scale_bytes, total_elems)
+    }
+}
+
+/// Builds the canonical `quant.manifest.json` separating planner choices from actual encoded block tags.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_inkling2_manifest_json(
+    weights: &Inkling2WorkingWeights,
+    lineage: &Inkling2FusionLineage,
+    tokenizer_sha256: Option<&str>,
+    jev_head_sha256: Option<&str>,
+    writeback_enabled: bool,
+    wb_site: Option<&WritebackSiteId>,
+    wb_alpha: Option<f32>,
+    protected_item_count: usize,
+    payload_sha256: &str,
+    payload_bytes: usize,
+    merkle_root_sha256: &str,
+    block_summary: &Inkling2PayloadBlockSummary,
+    planned_choices: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    let planned_codec = if lineage.quant_codec.trim().is_empty() {
+        INKLING2_FUSED_QUANT_CODEC.to_string()
+    } else {
+        lineage.quant_codec.clone()
+    };
+    let actual_codec = block_summary.actual_block_codec.clone();
+    serde_json::json!({
+        "schema": INKLING2_FUSED_TVQPACK_SCHEMA,
+        "model_type": weights.spec.model_type,
+        "source_format": weights.source_format,
+        "base_sha256": weights.base_sha256,
+        "tokenizer_sha256": tokenizer_sha256,
+        "context_baseline_tokens": weights.spec.context_baseline_tokens,
+        "physical_layers": weights.spec.num_hidden_layers,
+        "effective_layers_3pass": weights.spec.effective_layer_count(weights.spec.num_passes),
+        "active_experts": weights.spec.n_routed_experts,
+        "abliteration_patch_sha256": lineage.abliteration_patch_sha256,
+        "sft_adapter_sha256": lineage.sft_adapter_sha256,
+        "rl_adapter_sha256": lineage.rl_adapter_sha256,
+        "adapter_sha256": lineage.merged_adapter_sha256,
+        "planned_codec": planned_codec,
+        "quant_codec": actual_codec,
+        "actual_block_codec": block_summary.actual_block_codec,
+        "actual_avg_bits": block_summary.actual_avg_bits,
+        "actual_q4_slabs": block_summary.actual_q4_slabs,
+        "actual_q2_slabs": block_summary.actual_q2_slabs,
+        "actual_packed_bytes": block_summary.actual_packed_bytes,
+        "actual_scale_bytes": block_summary.actual_scale_bytes,
+        "actual_payload_bytes": payload_bytes,
+        "jev_head_sha256": jev_head_sha256,
+        "jev_head_source": jev_head_sha256.map(|_| "embedded"),
+        "writeback_enabled": writeback_enabled,
+        "writeback_layer": wb_site.map(|s| s.layer),
+        "writeback_pass": wb_site.map(|s| s.pass),
+        "writeback_gate_alpha": wb_alpha,
+        "protected_layers_verified": protected_item_count,
+        "moe_expert_layers_2bpw": block_summary.actual_q2_slabs / 2,
+        "moe_expert_layers_4bpw": block_summary.actual_q4_slabs / 2,
+        "payload_sha256": payload_sha256,
+        "merkle_root_sha256": merkle_root_sha256,
+        "planned_choices": planned_choices,
+    })
 }
 
 /// Checks whether a directory holds a `tv-tvqpack-inkling2/v1` standalone fused package.
@@ -279,6 +447,7 @@ pub struct Inkling2FusedRuntime {
     manifest_sha256: String,
     payload_sha256: String,
     verified_payload_bytes: usize,
+    block_summary: Inkling2PayloadBlockSummary,
     parent_reads: AtomicUsize,
     zone_a_cache: Mutex<HashMap<(FusedCacheEpochKey, Vec<u32>), Inkling2CausalDecodeSession>>,
     cache_generation: AtomicUsize,
@@ -401,6 +570,26 @@ impl Inkling2FusedRuntime {
             }
         };
 
+        let block_summary = Inkling2PayloadBlockSummary::from_weights(&weights);
+        if let Some(declared_codec) = manifest["actual_block_codec"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && declared_codec != block_summary.actual_block_codec
+        {
+            return Err(CoreError::ArtifactCorrupted(
+                "quant.manifest.json actual_block_codec mismatches decoded payload block tags",
+            ));
+        }
+        if let Some(declared_bits) = manifest["actual_avg_bits"].as_f64()
+            && (!declared_bits.is_finite()
+                || (declared_bits - block_summary.actual_avg_bits).abs() > 0.05)
+        {
+            return Err(CoreError::ArtifactCorrupted(
+                "quant.manifest.json actual_avg_bits mismatches decoded payload blocks",
+            ));
+        }
+
         let opt_str = |key: &str| -> Option<String> {
             manifest[key]
                 .as_str()
@@ -493,6 +682,7 @@ impl Inkling2FusedRuntime {
             manifest_sha256,
             payload_sha256: actual_payload_sha,
             verified_payload_bytes,
+            block_summary,
             parent_reads: AtomicUsize::new(0),
             zone_a_cache: Mutex::new(HashMap::new()),
             cache_generation: AtomicUsize::new(1),
@@ -533,6 +723,30 @@ impl Inkling2FusedRuntime {
     #[must_use]
     pub fn verified_payload_bytes(&self) -> usize {
         self.verified_payload_bytes
+    }
+
+    #[must_use]
+    pub fn block_summary(&self) -> &Inkling2PayloadBlockSummary {
+        &self.block_summary
+    }
+
+    /// Runs the 3-way writeback ablation harness across multiple distinct task prompts so
+    /// generalization is verified across coding, tool/agent, and safety domains.
+    pub fn run_multi_task_writeback_ablation(
+        &self,
+        prompts: &[&str],
+    ) -> CoreResult<Vec<(String, Inkling2WritebackAblationReport)>> {
+        if prompts.is_empty() {
+            return Err(CoreError::Config(
+                "run_multi_task_writeback_ablation requires at least one prompt",
+            ));
+        }
+        let mut out = Vec::with_capacity(prompts.len());
+        for &p in prompts {
+            let rep = self.run_writeback_ablation_harness(p)?;
+            out.push((p.to_string(), rep));
+        }
+        Ok(out)
     }
 
     #[must_use]

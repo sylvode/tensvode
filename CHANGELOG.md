@@ -2,6 +2,27 @@
 
 All notable changes to Tensvode are documented in this file.
 
+## [0.6.1] - Unreleased
+
+### Added
+
+- **Open Next-Step Forecast & Adaptive Reasoning (`POST /v1/forecasts`)**:
+  - Added `ComputeValueHead`, `ForecastHeadV3` (`tv-jev-forecast/v3`), `ForecastMode` (`predict_only`, `shadow`, `adaptive`, `adaptive_writeback`), strict bound-candidate scoring (`action_id` + semantic embedding alignment), and `POST /v1/forecasts` with `output_kind` separation (`structured_forecast` with zero LM-head calls vs `text_generation`), `needs_candidates` handling, and explicit `legacy_3class_used: false` reporting.
+  - Added `tv-jev-transition/v3` multi-step trajectory dataset generation and strict acyclic, temporally ordered, zero-cross-split validation (`forecast_data.rs`) with representation-collapse diagnostics and 5-control paired bootstrap evaluation.
+  - Added resumable causal Loop-1 probe (`probe_token_loop1` / `continue_from_loop1_probe`), explicit backend capability reporting (`Inkling2BackendCapabilities`), and multi-task 3-way writeback ablation + post-quantization decision verification in `tv-train inkling2-pilot --verify-tvqpack`.
+- **Atomic Generation Leases & Non-Blocking Realtime `StateTick`**:
+  - Bound `(backend, decision_head, writeback, tokenizer/receipt, cache_namespace, generation_id)` atomically inside `LiveSnapshotPayload` across `/v1/quant/activate`, `/v1/quant/rollback`, `/health`, `/v1/models`, `/v1/decisions`, `/v1/forecasts`, and `StateTick`, while forbidding implicit hidden-dimension folding for embedded and sidecar heads.
+  - Added non-blocking latest-frame coalescing `StateTick` workers in `server-ws` and `server-quic` so slow pre-judgments never block `ControlInterrupt` frames, superseded ticks never write stale results, and `queue_wait_ms` vs `compute_ms` are reported separately.
+
+### Fixed
+
+- Unified causal Loop-1 `H1` extraction across training, online serving, and Zone-A cache snapshots (labeling the order-invariant mean path explicitly as `proxy_mean`), eliminated per-token head/writeback weight cloning on normal decode, and fixed `Inkling2VarLoopRuntime` early-stop slot isolation + bit-exact cold replay on depth escalation.
+- Eliminated writeback input leakage by sharing the strictly time-`t` observable encoder (`encode_mor_t_observable_writeback_16d`) between training and inference, replaced the small-gate gradient floor with exact analytical `writeback_loss_and_grads`, and fixed interleaved MoR + writeback checkpoint save/resume to be bit-exact across restarts.
+- Enforced 3-color cycle detection on transition edges, persisted JEPA predictor weights in checkpoint/bundle exports, upgraded pilot SFT/DPO/GRPO to causal token-order-sensitive sequences without synthetic negative fabrication, and rejected summary-only telemetry records in `tv-train ingest --training-only --strict`.
+- Fixed `StateTick` revision handling to compute on immutable snapshots before CAS-commit (supporting idempotent `frame_rev == 0` replay, safe retry after failure, and mutually exclusive `act` vs `escalate`), fixed `max_new_tokens=1` pending-token carry in stateful `Inkling2ChatSession`, fixed per-token writeback tracker reset in generic CPU execution, and failed closed when Metal batched prefill/verify is requested with non-zero writeback gate.
+- Implemented real seeded temperature/top-p sampling, stop-sequence trimming, byte-buffered UTF-8 streaming (lossless across multibyte Georgian/CJK/emoji token boundaries), and prefill-excluded `decode_tok_s` on fused `TVQPACK` generation.
+- Separated `planned_codec` from actual encoded block tags (`actual_block_codec`, `actual_avg_bits`, `actual_q4_slabs`, `actual_q2_slabs`) in `TVQPACK v5` manifests with fail-closed mismatch detection, hardened `tv-train inkling2-blind-eval` Python execution with subprocess sandboxing and smoke-vs-blind separation, and aligned DIY CLI flags, `TV_INKLING2_ALLOW_VARLOOP_OVERRIDE=1`, and Stage 5 mode locks (`gguf` / `sidecar` / `embedded`).
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

@@ -736,12 +736,16 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
         .sum::<f32>()
         .sqrt();
 
+    let topo_tag = format!(
+        "inkling2_loop_{}l_{}e_h{}",
+        weights.spec.num_hidden_layers, weights.spec.n_routed_experts, h_dim
+    );
     let mut head_bundle = jev_head.to_head_bundle(
         "tv-inkling2-pilot-jev-v2",
         &weights.base_sha256,
-        "inkling2_loop_48eff_128e",
-        "loop1_pass_end_2304d",
-        "inkling2_native_nvfp4",
+        &topo_tag,
+        format!("loop1_pass_end_{h_dim}d"),
+        "inkling2_native",
     )?;
     wb_trained.append_to_head_bundle(&mut head_bundle)?;
     let head_bundle_dir = out_dir.join("jev_head_bundle");
@@ -903,11 +907,14 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
             "calib_cluster_count": calib_corpus.calib_cluster_count,
             "holdout_cluster_count": calib_corpus.holdout_cluster_count,
             "obfuscated_injection_calib_samples": calib_corpus.obfuscated_injection_count,
-            "ste_2bit_qat": {
+            "ste_group_qat": {
                 "steps_run": qat_report.steps_run,
                 "updated_experts": qat_report.updated_experts,
                 "ptq_reconstruction_mse": qat_report.ptq_reconstruction_mse,
                 "qat_reconstruction_mse": qat_report.qat_reconstruction_mse,
+                "planned_codec": lineage.quant_codec,
+                "actual_block_codec": independent_verify_json["actual_block_codec"],
+                "actual_avg_bits": independent_verify_json["actual_avg_bits"],
             },
             "tvqpack_receipt": tvq_receipt,
             "independent_process_reload": independent_verify_json,

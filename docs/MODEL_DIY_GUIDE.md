@@ -82,21 +82,20 @@ Prepare a calibration split (`calib_split.json`) strictly disjoint from your eva
 ```sh
 # Profile routing activity across all 24 physical layers x 128 experts (all 3 loop passes)
 tv component profile \
-  --model "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/Inkling-2-Mini-UD-Q4_K_M.gguf" \
-  --dataset "$DIY_OUT/splits/calib_split.json" \
-  --domains code,tools,reasoning \
+  --input "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/Inkling-2-Mini-UD-Q4_K_M.gguf" \
+  --split "$DIY_OUT/splits/calib_split.json" \
   --out "$DIY_OUT/pipeline_a/profile.json"
 
 # Negative guard check: holdout exposure must fail closed with exit code 32
 tv component profile \
-  --model "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/Inkling-2-Mini-UD-Q4_K_M.gguf" \
-  --dataset "$DIY_OUT/splits/sealed_holdout_split.json" \
+  --input "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/Inkling-2-Mini-UD-Q4_K_M.gguf" \
+  --split "$DIY_OUT/splits/sealed_holdout_split.json" \
   --out "$DIY_OUT/pipeline_a/should_fail.json"
 ```
 
-### 2.2 Select, Extract, Isolate-Verify, and Reconstruct
+### 2.2 Select, Extract, Materialize, Isolate-Verify, and Reconstruct
 
-Create constraint files targeting `K=96` (`-22.4%` size) and `K=64` (`-44.4%` size) experts per layer. Selecting fewer than 8 experts or desynchronizing `gate/up/down` projections is rejected automatically (`exit 55` for projection desync).
+Create constraint files targeting `K=96` (`-22.4%` size) and `K=64` (`-44.4%` size) experts per layer. Selecting fewer than 8 experts or desynchronizing `gate/up/down` projections is rejected automatically (`exit 55` for projection desync). Always resolve the materialized shard name from the bundle manifest and copy as a real standalone file rather than relying on relative symlinks.
 
 ```sh
 for K in 96 64; do
@@ -106,27 +105,31 @@ for K in 96 64; do
     --constraints "$DIY_OUT/splits/constraints_k${K}.json" \
     --out "$DIY_OUT/pipeline_a/selection_k${K}.json"
 
-  # 2. Rewrite physical GGUF v3 + inverse delta bundle
+  # 2. Extract component specification + inverse delta
   tv component extract \
-    --model "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/Inkling-2-Mini-UD-Q4_K_M.gguf" \
+    --input "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/Inkling-2-Mini-UD-Q4_K_M.gguf" \
     --selection "$DIY_OUT/pipeline_a/selection_k${K}.json" \
-    --format gguf_v3 \
-    --with-inverse \
+    --out "$DIY_OUT/pipeline_a/component_k${K}"
+
+  # 3. Materialize standalone GGUF v3 bundle
+  tv component materialize \
+    --input "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/Inkling-2-Mini-UD-Q4_K_M.gguf" \
+    --component "$DIY_OUT/pipeline_a/component_k${K}" \
     --out "$DIY_OUT/pipeline_a/bundle_k${K}"
 
-  # 3. Verify zero parent dependency (parent_reads == 0)
+  # 4. Verify zero parent dependency (parent_reads == 0)
   tv compose verify --bundle "$DIY_OUT/pipeline_a/bundle_k${K}" --isolate-parent
 
-  # 4. Assemble standalone directory with optional mmproj + dspark
+  # 5. Copy the manifest-declared shard into a standalone directory (no relative symlinks)
   mkdir -p "$DIY_OUT/pipeline_a/standalone_k${K}"
-  ln -sf "$DIY_OUT/pipeline_a/bundle_k${K}/child_model.gguf" \
-    "$DIY_OUT/pipeline_a/standalone_k${K}/inkling2-diy-code-k${K}.gguf"
-  ln -sf "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/mmproj-F16.gguf" \
+  CHILD_GGUF="$(ls "$DIY_OUT/pipeline_a/bundle_k${K}"/*.gguf | head -n 1)"
+  cp -f "$CHILD_GGUF" "$DIY_OUT/pipeline_a/standalone_k${K}/inkling2-diy-code-k${K}.gguf"
+  cp -f "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/mmproj-F16.gguf" \
     "$DIY_OUT/pipeline_a/standalone_k${K}/mmproj-F16.gguf"
-  ln -sf "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/dspark-Inkling-2-Mini-Q8_0.gguf" \
+  cp -f "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/dspark-Inkling-2-Mini-Q8_0.gguf" \
     "$DIY_OUT/pipeline_a/standalone_k${K}/dspark-Inkling-2-Mini-Q8_0.gguf"
 
-  # 5. Run standalone inference with DSpark speculative decoding
+  # 6. Run bare standalone inference with DSpark speculative decoding
   tv infer --model "$DIY_OUT/pipeline_a/standalone_k${K}/inkling2-diy-code-k${K}.gguf" \
     --prompt "Write a Python function fib(n):" \
     --max-tokens 64 --temperature 0.0
@@ -159,12 +162,12 @@ Additional verification highlights:
 
 ### 3.1 Variable Loop Depth (`36L / 48L / 60L` With Zero Extra Weights)
 
-Because `Inkling-2-Mini` defaults to `FixedDepth`, overriding loop passes without opt-in fails closed with exit code `16`. Enabling `TV_INKLING2_ALLOW_VARLOOP=1` lets you trade latency for reasoning depth on the exact same weight file (DSpark, which is trained for 48L, is automatically disabled when `passes != 3`):
+Because `Inkling-2-Mini` defaults to `FixedDepth`, overriding loop passes without opt-in fails closed with exit code `16`. Enabling `TV_INKLING2_ALLOW_VARLOOP_OVERRIDE=1` lets you trade latency for reasoning depth on the exact same weight file (DSpark, which is trained for 48L, is automatically disabled when `passes != 3`):
 
 ```sh
 for PASSES in 2 3 4; do
   TV_INKLING2_LOOP_PASSES="$PASSES" \
-  TV_INKLING2_ALLOW_VARLOOP=1 \
+  TV_INKLING2_ALLOW_VARLOOP_OVERRIDE=1 \
   TV_INKLING2_NO_DSPARK=1 \
   tv infer --model "$MODELS_ROOT/Inkling-2-Mini-UD-Q4_K_M/Inkling-2-Mini-UD-Q4_K_M.gguf" \
     --prompt "A train travels 120 km in 1.5 hours and then 80 km in 1 hour. What is its average speed?" \
@@ -185,8 +188,7 @@ Validate a `tv-compose/v1` overlay offline, then stage, activate, and roll back 
 ```sh
 # Offline static validation
 tv compose validate \
-  --model "$DIY_OUT/pipeline_a/standalone_k96/inkling2-diy-code-k96.gguf" \
-  --overlay "$DIY_OUT/pipeline_b/overlay1_readonly_tap.json"
+  --spec "$DIY_OUT/pipeline_b/overlay1_readonly_tap.json"
 ```
 
 Verified overlay measurements on `standalone_k96` (`12.0 GiB`):
@@ -252,18 +254,14 @@ tv-train inkling2-blind-eval --model "$K96" \
   --split "$HOLDOUT" --arm k96_recovered --out "$DIY_OUT/pipeline_c/blind_k96_rec.json"
 ```
 
-### Measured Blind-Evaluation Results (`sealed_holdout`)
+### Smoke Checks vs. Family-Grouped Blind Evaluation
 
-| Arm | Experts | Holdout Mean NLL | `ΔNLL` vs Parent | Perplexity | `code.exec_ok` (`python3`) | `json_valid` | Release Verdict |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `parent_baseline` | 128 | `6.4328` | `0.0000` | `621.92` | `100%` | `100%` | Baseline |
-| `k96_unrecovered` | 96 | `6.3891` | `-0.0437` | `595.30` | `50%` | `100%` | Needs recovery |
-| **`k96_recovered`** | **96** | **`6.2678`** | **`-0.1650`** | **`527.30`** | **`100%`** | **`100%`** | **`production`** |
-| `k96_recovered` (resumed reload) | 96 | `6.2678` | `-0.1650` | `527.30` | `100%` | `100%` | Bit-exact reload parity |
-| `k64_unrecovered` | 64 | `6.6784` | `+0.2456` | `795.04` | `50%` | `100%` | `research` |
-| `k64_recovered` | 64 | `6.5507` | `+0.1179` | `699.73` | `50%` | `100%` | `research` |
+`tv-train inkling2-blind-eval` separates the built-in sandboxed `2+2` Python/JSON smoke check (`eval_kind: "fixed_smoke_not_blind_split"`, `production_ready: false`) from formal family-grouped blind evaluation via `--blind-tasks <tasks.jsonl>` (which reports Wilson 95% confidence intervals per family and executes model code in an isolated, resource-limited subprocess).
 
-Notice the honest release discipline: `K=96` recovers code execution pass rate from `50%` back to `100%` and outperforms the parent NLL, qualifying for `production`. `K=64` improves after short recovery (`6.6784 -> 6.5507`) but still trails the quality bar and remains labeled `research` until trained with a larger domain recovery budget.
+Also distinguish the three distinct serving paths and never combine throughput from one path with quality from another:
+- **Bare `K=96` GGUF** (no LoRA): runs with DSpark speculative decoding (`106.65 tok/s` measured on M5 Max).
+- **Recovered `K=96` GGUF + LoRA** (`TV_INKLING2_LORA=<adapter.tvilora>`): routes through the Metal LoRA logits path (bypassing DSpark) to apply recovery weights.
+- **128-expert fused `TVQPACK v5`** (`Group32Q4` actual blocks): single-backbone serving with auto-mounted embedded JEV head, `layer=17 pass=2` writeback, and `POST /v1/forecasts` (`predict_only` / `shadow` / `adaptive` / `adaptive_writeback`).
 
 ### 4.3 Teacher-Student KL Handoff and Unseen Subnet Extraction
 
@@ -359,7 +357,7 @@ MODELS_ROOT=/path/to/models DIY_OUT=./diy-out/inkling2-mini \
 
 ### Which Artifacts to Keep After Running
 
-- **Keep for daily deployment**: `standalone_k96/` (`12.0 GiB` GGUF + `mmproj` + `dspark`) — cuts 22.4% disk and memory footprint, runs at `106.65 tok/s` with DSpark, and passes 100% code execution and JSON validity after recovery; ideal for 16–24 GB edge Macs and single 24 GB GPUs.
+- **Keep for daily deployment**: `standalone_k96/` (`12.0 GiB` bare GGUF + `mmproj` + `dspark` for speculative throughput; mount `TV_INKLING2_LORA` separately when running the recovered logits path) or the 128-expert fused `TVQPACK v5` package when deploying embedded JEV forecasting and writeback.
 - **Keep for zero-cost reasoning boost**: `varloop` (`passes = 4`, `60L`) and `tv-compose/v1` overlay configs — zero extra model storage while unlocking step-by-step reasoning and live head hot-swaps.
 - **Clean up intermediate verification bundles**: `bundle_k96/`, `bundle_k64/`, and `standalone_k64/` (unless you plan to run a full-scale domain recovery pass on `K=64`) can be removed after reconstruction verification to reclaim ~40 GiB of disk space.
 

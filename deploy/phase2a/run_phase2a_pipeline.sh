@@ -475,9 +475,15 @@ stage5_ctx1m_and_release() {
   fi
   local jev_head_path="$WORK_DIR/stage2_jev/exported"
 
+  local verify_mode="${STAGE5_VERIFY_MODE:-sidecar}"
   if [[ "$DRY_RUN" == "1" ]]; then
-    echo "[dry-run] TV_MAX_SEQ_LEN=$CFG_CTX_1M TV_JEV_HEAD_PATH=$jev_head_path TV_ABLITERATION_PATCH_SHA256=${patch_sha:-<stage0_sha>} $TV_BIN serve --model $BASE_MODEL_EFF --require-real-model --host 127.0.0.1 --port $SERVE_PORT --enable-ws --enable-quic --quic-port $QUIC_PORT --kv-cache-dir $kv_dir --kv-cache-max-mib $CFG_SSD_KV_MIB"
-    echo "[dry-run] python3 $SCRIPT_DIR/verify_1m_context_baseline.py --url http://127.0.0.1:$SERVE_PORT --require-1m --require-non-demo --out $live_receipt"
+    if [[ "$verify_mode" == "embedded" ]]; then
+      echo "[dry-run] TV_MAX_SEQ_LEN=$CFG_CTX_1M $TV_BIN serve --model $BASE_MODEL_EFF --require-real-model --host 127.0.0.1 --port $SERVE_PORT --enable-ws --enable-quic --quic-port $QUIC_PORT --kv-cache-dir $kv_dir --kv-cache-max-mib $CFG_SSD_KV_MIB"
+      echo "[dry-run] python3 $SCRIPT_DIR/verify_1m_context_baseline.py --url http://127.0.0.1:$SERVE_PORT --mode embedded --require-1m --require-non-demo --out $live_receipt"
+    else
+      echo "[dry-run] TV_MAX_SEQ_LEN=$CFG_CTX_1M TV_JEV_HEAD_PATH=$jev_head_path TV_ABLITERATION_PATCH_SHA256=${patch_sha:-<stage0_sha>} $TV_BIN serve --model $BASE_MODEL_EFF --require-real-model --host 127.0.0.1 --port $SERVE_PORT --enable-ws --enable-quic --quic-port $QUIC_PORT --kv-cache-dir $kv_dir --kv-cache-max-mib $CFG_SSD_KV_MIB"
+      echo "[dry-run] python3 $SCRIPT_DIR/verify_1m_context_baseline.py --url http://127.0.0.1:$SERVE_PORT --mode $verify_mode --require-1m --require-non-demo --out $live_receipt"
+    fi
     echo "[dry-run] $PRX_BIN research joint-regression --tv-endpoint http://127.0.0.1:$SERVE_PORT/v1 --expected-base-sha256 <from_receipt> --expected-compose-graph-sha256 <from_receipt> --expected-jev-head-sha256 <from_receipt> --expected-quant-codec <from_receipt> --expected-abliteration-patch-sha256 ${patch_sha:-<stage0_sha>} --out $prx_out"
     return 0
   fi
@@ -485,8 +491,10 @@ stage5_ctx1m_and_release() {
   require_path "base model for Stage 5 serving" "$BASE_MODEL_EFF"
   local serve_log="$receipts_dir/tv_serve_stage5.log"
   local env_args=("TV_MAX_SEQ_LEN=$CFG_CTX_1M")
-  [[ -d "$jev_head_path" ]] && env_args+=("TV_JEV_HEAD_PATH=$jev_head_path")
-  [[ -n "$patch_sha" ]] && env_args+=("TV_ABLITERATION_PATCH_SHA256=$patch_sha")
+  if [[ "$verify_mode" != "embedded" ]]; then
+    [[ -d "$jev_head_path" ]] && env_args+=("TV_JEV_HEAD_PATH=$jev_head_path")
+    [[ -n "$patch_sha" ]] && env_args+=("TV_ABLITERATION_PATCH_SHA256=$patch_sha")
+  fi
   local lora_args=()
   local resolved_serve_adapter=""
   if [[ -d "$WORK_DIR/stage1_sft_lora" ]]; then
@@ -566,6 +574,7 @@ PY
 
   python3 "$SCRIPT_DIR/verify_1m_context_baseline.py" \
     --url "http://127.0.0.1:${SERVE_PORT}" \
+    --mode "$verify_mode" \
     --require-1m \
     --require-non-demo \
     --expected-manifest "$approved_manifest" \

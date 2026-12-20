@@ -1052,6 +1052,28 @@ mod tests {
         let expected_proxy = run_inkling2_loop1_fast_pass(ink2.weights(), h0);
         assert_eq!(proxy_out.hidden, expected_proxy);
 
+        // 7. Actual block tags vs manifest truth: actual_block_codec matches real Q4 blocks,
+        //    and tampering quant.manifest.json to falsely claim Q2 fails closed!
+        let summary = ink2.block_summary();
+        assert_eq!(
+            summary.actual_block_codec,
+            crate::inkling2_group_quant::INKLING2_CODEC_Q4_G32
+        );
+        assert!(summary.actual_q4_slabs > 0 && summary.actual_q2_slabs == 0);
+        assert!((summary.actual_avg_bits - 4.5).abs() < 0.05);
+
+        // Tamper manifest actual_block_codec -> Q2 while payload holds Q4 blocks -> MUST fail closed.
+        let mpath = dir.join("quant.manifest.json");
+        let mut mdoc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&mpath).unwrap()).unwrap();
+        mdoc["actual_block_codec"] =
+            serde_json::json!(crate::inkling2_group_quant::INKLING2_CODEC_Q2_G32);
+        std::fs::write(&mpath, serde_json::to_vec_pretty(&mdoc).unwrap()).unwrap();
+        assert!(
+            TvqPackRuntimeEngine::open(&dir).is_err(),
+            "mismatched actual_block_codec in quant.manifest.json must fail closed"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

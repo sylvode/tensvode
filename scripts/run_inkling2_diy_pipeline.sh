@@ -7,14 +7,18 @@
 # All outputs and receipts are written out-of-tree under $DIY_OUT (never committed to Git).
 #
 # Usage:
-#   scripts/run_inkling2_diy_pipeline.sh [--wave all|d1|d2|d3|d4|d5]
+#   scripts/run_inkling2_diy_pipeline.sh [--wave all|d1|d2|d3|d4|d5|d6]
 
 set -euo pipefail
 
+abs_path() {
+  python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TV_REPO="${TV_REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
-MODELS_ROOT="${MODELS_ROOT:-./models}"
-DIY_OUT="${DIY_OUT:-./diy-out/inkling2-mini}"
+TV_REPO="$(abs_path "${TV_REPO:-$SCRIPT_DIR/..}")"
+MODELS_ROOT="$(abs_path "${MODELS_ROOT:-./models}")"
+DIY_OUT="$(abs_path "${DIY_OUT:-./diy-out/inkling2-mini}")"
 WAVE="all"
 
 while [[ $# -gt 0 ]]; do
@@ -24,7 +28,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--wave all|d1|d2|d3|d4|d5]"
+      echo "Usage: $0 [--wave all|d1|d2|d3|d4|d5|d6]"
       exit 0
       ;;
     *)
@@ -104,18 +108,17 @@ run_wave_d1() {
 }
 
 run_wave_d2() {
-  echo "=== Wave D2: Pipeline A (DIY02..DIY06 MoE Profile, Select, Prune, Reconstruct, Standalone) ==="
+  echo "=== Wave D2: Pipeline A (MoE Profile, Select, Extract, Materialize, Reconstruct, Standalone) ==="
   local calib="$SPLITS_DIR/calib_split.json"
   local holdout="$SPLITS_DIR/sealed_holdout_split.json"
 
   "$TV_BIN" component profile \
-    --model "$PARENT_GGUF" \
-    --dataset "$calib" \
-    --domains code,tools,reasoning \
+    --input "$PARENT_GGUF" \
+    --split "$calib" \
     --out "$PA_DIR/profile.json"
 
   set +e
-  "$TV_BIN" component profile --model "$PARENT_GGUF" --dataset "$holdout" --out "$PA_DIR/should_fail_holdout.json"
+  "$TV_BIN" component profile --input "$PARENT_GGUF" --split "$holdout" --out "$PA_DIR/should_fail_holdout.json"
   local rc_holdout=$?
   set -e
   if [[ "$rc_holdout" -ne 32 ]]; then
@@ -130,47 +133,71 @@ run_wave_d2() {
       --out "$PA_DIR/selection_k${k}.json"
 
     "$TV_BIN" component extract \
-      --model "$PARENT_GGUF" \
+      --input "$PARENT_GGUF" \
       --selection "$PA_DIR/selection_k${k}.json" \
-      --format gguf_v3 \
-      --with-inverse \
+      --out "$PA_DIR/component_k${k}"
+
+    "$TV_BIN" component materialize \
+      --input "$PARENT_GGUF" \
+      --component "$PA_DIR/component_k${k}" \
       --out "$PA_DIR/bundle_k${k}"
 
     "$TV_BIN" compose verify --bundle "$PA_DIR/bundle_k${k}" --isolate-parent
 
     local sdir="$PA_DIR/standalone_k${k}"
     mkdir -p "$sdir"
-    ln -sf "$PA_DIR/bundle_k${k}/child_model.gguf" "$sdir/inkling2-diy-code-k${k}.gguf"
-    ln -sf "$MMPROJ_GGUF" "$sdir/mmproj-F16.gguf"
-    ln -sf "$DSPARK_GGUF" "$sdir/dspark-Inkling-2-Mini-Q8_0.gguf"
+    local child_gguf
+    child_gguf="$(python3 - "$PA_DIR/bundle_k${k}" <<'PY'
+import json, pathlib, sys
+bdir = pathlib.Path(sys.argv[1])
+for mname in ("manifest.json", "bundle_manifest.json"):
+    mp = bdir / mname
+    if mp.is_file():
+        doc = json.loads(mp.read_text(encoding="utf-8"))
+        for key in ("materialized_path", "output_file", "child_model", "primary_shard"):
+            val = doc.get(key)
+            if isinstance(val, str) and val.strip():
+                p = (bdir / val) if not pathlib.Path(val).is_absolute() else pathlib.Path(val)
+                if p.is_file():
+                    print(p)
+                    sys.exit(0)
+ggufs = sorted(bdir.glob("*.gguf"))
+assert ggufs, f"no materialized .gguf found in {bdir}"
+print(ggufs[0])
+PY
+)"
+    cp -f "$child_gguf" "$sdir/inkling2-diy-code-k${k}.gguf"
+    [[ -f "$MMPROJ_GGUF" ]] && cp -f "$MMPROJ_GGUF" "$sdir/mmproj-F16.gguf"
+    [[ -f "$DSPARK_GGUF" ]] && cp -f "$DSPARK_GGUF" "$sdir/dspark-Inkling-2-Mini-Q8_0.gguf"
 
     "$TV_BIN" infer --model "$sdir/inkling2-diy-code-k${k}.gguf" \
       --prompt "Write a Python function fib(n):" --max-tokens 64 --temperature 0.0 \
-      > "$PA_DIR/diy06_standalone_k${k}_text_dspark.log" 2>&1
+      > "$PA_DIR/standalone_k${k}_text_dspark.log" 2>&1
   done
 
   "$TV_BIN" component reconstruct \
     --bundle "$PA_DIR/bundle_k64" \
     --out "$PA_DIR/reconstructed_parent.gguf" \
     > "$PA_DIR/reconstruct_k64_receipt.json"
-  rm -f "$PA_DIR/reconstructed_parent.gguf"
 }
 
 run_wave_d3() {
-  echo "=== Wave D3: Pipeline B (DIY07 Varloop + DIY08 Read-Only Tap & Gated Writeback) ==="
+  echo "=== Wave D3: Pipeline B (Variable Loop Depth + Read-Only Tap & Gated Writeback) ==="
   for passes in 2 3 4; do
-    TV_INKLING2_LOOP_PASSES="$passes" TV_INKLING2_ALLOW_VARLOOP=1 TV_INKLING2_NO_DSPARK=1 \
+    TV_INKLING2_LOOP_PASSES="$passes" TV_INKLING2_ALLOW_VARLOOP_OVERRIDE=1 TV_INKLING2_NO_DSPARK=1 \
       "$TV_BIN" infer --model "$PARENT_GGUF" \
       --prompt "Write a Python function fib(n):" --max-tokens 64 --temperature 0.0 \
       > "$PB_DIR/varloop_p${passes}.log" 2>&1
   done
 
   "$TV_BIN" compose validate \
-    --model "$PA_DIR/standalone_k96/inkling2-diy-code-k96.gguf" \
-    --overlay "$PB_DIR/overlay1_readonly_tap.json" \
+    --spec "$PB_DIR/overlay1_readonly_tap.json" \
     > "$PB_DIR/overlay1_validate_report.json"
 
-  (cd "$TV_REPO" && TV_INKLING2_CPU=1 cargo test --release -p tensvode-cli-infer --features metal,quic \
+  (cd "$TV_REPO" && TV_INKLING2_CPU=1 TV_DIY_OUT_DIR="$DIY_OUT" \
+    TV_DIY_STANDALONE_K96="$PA_DIR/standalone_k96/inkling2-diy-code-k96.gguf" \
+    TV_DIY_BIN="$TV_BIN" TV_DIY_TRAIN_BIN="$TV_TRAIN_BIN" \
+    cargo test --release -p tensvode-cli-infer --features metal,quic \
     --test inkling2_diy_live_e2e diy08_real_inkling2_tap_zero_diff_and_gated_writeback -- --ignored --nocapture)
 }
 
@@ -226,22 +253,46 @@ run_wave_d4() {
 }
 
 run_wave_d5() {
-  echo "=== Wave D5: Pipeline D (Live DIY08 Hot-Swap + DIY12 JSON Schema + DIY13 QUIC/WS/mmproj/Rollback + DIY14 PRX RSI) ==="
-  (cd "$TV_REPO" && cargo test --release -p tensvode-cli-infer --features metal,quic \
+  echo "=== Wave D5: Pipeline D (Live Hot-Swap + JSON Schema + QUIC/WS/mmproj/Rollback + Trajectory Ingest) ==="
+  (cd "$TV_REPO" && TV_DIY_OUT_DIR="$DIY_OUT" \
+    TV_DIY_STANDALONE_K96="$PA_DIR/standalone_k96/inkling2-diy-code-k96.gguf" \
+    TV_DIY_BIN="$TV_BIN" TV_DIY_TRAIN_BIN="$TV_TRAIN_BIN" \
+    cargo test --release -p tensvode-cli-infer --features metal,quic \
     --test inkling2_diy_live_e2e diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e -- --ignored --nocapture)
+  verify_base_sha256
+}
+
+run_wave_d6() {
+  echo "=== Wave D6: Single-Backbone Inkling-2 + JEV Fusion into Standalone TVQPACK v5 ==="
+  local pilot_data="$DIY_OUT/pilot_data"
+  local fused_out="$DIY_OUT/fused_pilot"
+  mkdir -p "$pilot_data" "$fused_out"
+  python3 "$TV_REPO/deploy/phase2a/prepare_mini_pilot_data.py" \
+    --out-dir "$pilot_data" \
+    --jev-count 160
+  "$TV_TRAIN_BIN" inkling2-pilot \
+    --model "$BASE_NVFP4_DIR" \
+    --data-dir "$pilot_data" \
+    --out "$fused_out" \
+    --steps 4 --qat-steps 2 --rank 8 --lr 5e-4
+  "$TV_TRAIN_BIN" inkling2-pilot \
+    --verify-tvqpack "$fused_out/tvqpack" \
+    --head-bundle "$fused_out/jev_head_bundle" \
+    > "$fused_out/independent_verify_receipt.json"
   verify_base_sha256
 }
 
 build_binaries
 case "$WAVE" in
-  all) run_wave_d1; run_wave_d2; run_wave_d3; run_wave_d4; run_wave_d5 ;;
+  all) run_wave_d1; run_wave_d2; run_wave_d3; run_wave_d4; run_wave_d5; run_wave_d6 ;;
   d1) run_wave_d1 ;;
   d2) run_wave_d2 ;;
   d3) run_wave_d3 ;;
   d4) run_wave_d4 ;;
   d5) run_wave_d5 ;;
+  d6) run_wave_d6 ;;
   *)
-    echo "Unknown wave: $WAVE (expected all|d1|d2|d3|d4|d5)" >&2
+    echo "Unknown wave: $WAVE (expected all|d1|d2|d3|d4|d5|d6)" >&2
     exit 2
     ;;
 esac

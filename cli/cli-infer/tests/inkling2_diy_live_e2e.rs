@@ -39,13 +39,43 @@ use tensvode_server_stream::{
 #[cfg(feature = "quic")]
 use tensvode_server_ws::{WsClientStream, WsMessage};
 
-const STANDALONE_K96_MODEL: &str = "/Users/nn/worker/tvdev/diy-out/inkling2-mini/pipeline_a/standalone_k96/inkling2-diy-code-k96.gguf";
+fn diy_out_root() -> PathBuf {
+    std::env::var("TV_DIY_OUT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::temp_dir().join(format!("tv_diy_live_e2e_{}", std::process::id()))
+        })
+}
+
+fn standalone_k96_model() -> String {
+    std::env::var("TV_DIY_STANDALONE_K96").unwrap_or_else(|_| {
+        diy_out_root()
+            .join("pipeline_a/standalone_k96/inkling2-diy-code-k96.gguf")
+            .to_string_lossy()
+            .into_owned()
+    })
+}
+
 #[cfg(feature = "quic")]
-const TEST_PNG_PATH: &str = "/Users/nn/worker/tvdev/diy-out/inkling2-mini/test_frame.png";
+fn test_png_path() -> PathBuf {
+    std::env::var("TV_DIY_TEST_PNG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| diy_out_root().join("test_frame.png"))
+}
+
 #[cfg(feature = "quic")]
-const TV_BIN: &str = "/Users/nn/worker/tvdev/code/tensvode/target/release/tv";
+fn tv_bin_path() -> PathBuf {
+    std::env::var("TV_DIY_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("target/release/tv"))
+}
+
 #[cfg(feature = "quic")]
-const TV_TRAIN_BIN: &str = "/Users/nn/worker/tvdev/code/tensvode/target/release/tv-train";
+fn tv_train_bin_path() -> PathBuf {
+    std::env::var("TV_DIY_TRAIN_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("target/release/tv-train"))
+}
 
 #[cfg(feature = "quic")]
 fn now_us() -> u64 {
@@ -141,7 +171,8 @@ fn diy08_real_inkling2_tap_zero_diff_and_gated_writeback() {
         Some("1"),
         "invoke diy08_real_inkling2_tap_zero_diff_and_gated_writeback with TV_INKLING2_CPU=1"
     );
-    let engine = Inkling2GgufEngine::open(Path::new(STANDALONE_K96_MODEL)).unwrap();
+    let k96_model = standalone_k96_model();
+    let engine = Inkling2GgufEngine::open(Path::new(&k96_model)).unwrap();
     let tokens = engine.encode_text("def fib").unwrap();
     let tok0 = tokens[0].0;
 
@@ -244,7 +275,7 @@ fn diy08_real_inkling2_tap_zero_diff_and_gated_writeback() {
 
     let receipt = json!({
         "schema": "tv-inkling2-diy08-tap-writeback/v1",
-        "model_path": STANDALONE_K96_MODEL,
+        "model_path": k96_model,
         "token_id": tok0,
         "vocab_size": logits_base.len(),
         "hidden_dim": hidden_base.len(),
@@ -260,7 +291,7 @@ fn diy08_real_inkling2_tap_zero_diff_and_gated_writeback() {
             "gate_0_05_max_abs_logit_diff": max_diff_wb1,
         },
     });
-    let out_dir = PathBuf::from("/Users/nn/worker/tvdev/diy-out/inkling2-mini/pipeline_b");
+    let out_dir = diy_out_root().join("pipeline_b");
     fs::create_dir_all(&out_dir).unwrap();
     fs::write(
         out_dir.join("diy08_tap_writeback_receipt.json"),
@@ -278,19 +309,19 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
 
     let http_port = pick_free_tcp_port();
     let quic_port = pick_free_tcp_port();
-    let pb_dir = PathBuf::from("/Users/nn/worker/tvdev/diy-out/inkling2-mini/pipeline_b");
-    let pd_dir = PathBuf::from("/Users/nn/worker/tvdev/diy-out/inkling2-mini/pipeline_d");
-    let traj_dir = pd_dir.join("trajectories");
-    let _ = fs::remove_dir_all(&traj_dir);
+    let pb_dir = diy_out_root().join("pipeline_b");
+    let pd_dir = diy_out_root().join("pipeline_d");
+    let traj_dir = pd_dir.join(format!("trajectories_{}", std::process::id()));
     fs::create_dir_all(&pb_dir).unwrap();
     fs::create_dir_all(&traj_dir).unwrap();
     let traj_file = traj_dir.join("prx_trajectories.jsonl");
 
-    let child = Command::new(TV_BIN)
+    let k96_model = standalone_k96_model();
+    let child = Command::new(tv_bin_path())
         .args([
             "serve",
             "--model",
-            STANDALONE_K96_MODEL,
+            &k96_model,
             "--host",
             "127.0.0.1",
             "--port",
@@ -470,7 +501,7 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         pb_dir.join("diy08_hotswap_receipt.json"),
         serde_json::to_string_pretty(&json!({
             "schema": "tv-inkling2-diy08-hotswap/v1",
-            "model_path": STANDALONE_K96_MODEL,
+            "model_path": k96_model,
             "overlay1_sha256": sha1,
             "overlay2_sha256": sha2,
             "concurrent_chat_status": chat_st,
@@ -575,7 +606,7 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         pd_dir.join("diy12_json_schema_receipt.json"),
         serde_json::to_string_pretty(&json!({
             "schema": "tv-inkling2-diy12-json-schema/v1",
-            "model_path": STANDALONE_K96_MODEL,
+            "model_path": k96_model,
             "positive_http_status": st_pos,
             "positive_output_json": parsed_action,
             "schema_features_verified": ["$defs", "$ref", "anyOf", "enum", "minimum/maximum", "additionalProperties=false"],
@@ -603,7 +634,7 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
     println!("DIY13 QUIC SessionReady: {ready_json}");
 
     // 1. Send REAL PNG frame (`test_frame.png`) over QUIC Per-Frame UniDi `VideoFrameChunk`!
-    let png_bytes = fs::read(TEST_PNG_PATH).unwrap();
+    let png_bytes = fs::read(test_png_path()).unwrap();
     let vid_frame = WireFrame::new(
         FrameKind::VideoFrameChunk,
         0,
@@ -822,7 +853,7 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
 
     let diy13_receipt = json!({
         "schema": "tv-inkling2-diy13-quic-ws-rollback/v1",
-        "model_path": STANDALONE_K96_MODEL,
+        "model_path": k96_model,
         "quic_port": live_quic_port,
         "http_ws_port": http_port,
         "mmproj_video_in_advertised": true,
@@ -870,7 +901,7 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         "expected >= 3 recorded trajectory events, got {manifest_json}"
     );
 
-    let ingest_out = Command::new(TV_TRAIN_BIN)
+    let ingest_out = Command::new(tv_train_bin_path())
         .args([
             "ingest",
             "--dataset",
@@ -893,11 +924,11 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
     );
 
     // Negative check: `tv serve --trajectory-out .../sealed_holdout/...` MUST fail-closed (exit 32)!
-    let holdout_out = Command::new(TV_BIN)
+    let holdout_out = Command::new(tv_bin_path())
         .args([
             "serve",
             "--model",
-            STANDALONE_K96_MODEL,
+            &k96_model,
             "--host",
             "127.0.0.1",
             "--port",
@@ -942,11 +973,12 @@ fn inkling2_tv_tcp_multiturn_chat_translation_and_barge_in_live() {
     use tensvode_server_ws::BinaryTcpClient;
 
     let http_port = pick_free_tcp_port();
-    let child = Command::new(TV_BIN)
+    let k96_model = standalone_k96_model();
+    let child = Command::new(tv_bin_path())
         .args([
             "serve",
             "--model",
-            STANDALONE_K96_MODEL,
+            &k96_model,
             "--host",
             "127.0.0.1",
             "--port",

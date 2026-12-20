@@ -1319,18 +1319,13 @@ impl Inkling2WorkingWeights {
             &cancel,
         )?;
 
-        // 2. Pack complete self-contained fused payload (`TVQINK2F`: 2-bit quantized experts +
-        // protected weights + full embedded `HeadBundle` with unified `bundle.content_sha256()`).
-        let (payload, jev_head_sha256, writeback_enabled, wb_site, wb_alpha) =
+        // 2. Pack complete self-contained fused payload (`TVQINK2F` v5) and count actual encoded block tags.
+        let (payload, jev_head_sha256, writeback_enabled, wb_site, wb_alpha, block_summary) =
             crate::inkling2_fused_tvqpack::encode_inkling2_fused_payload(self, jev_bundle)?;
         let jev_head_source = jev_head_sha256.as_ref().map(|_| "embedded".to_string());
         let writeback_layer = wb_site.as_ref().map(|s| s.layer);
         let writeback_pass = wb_site.as_ref().map(|s| s.pass);
-        let quant_codec = if lineage.quant_codec.trim().is_empty() {
-            crate::inkling2_fused_tvqpack::INKLING2_FUSED_QUANT_CODEC.to_string()
-        } else {
-            lineage.quant_codec.clone()
-        };
+        let quant_codec = block_summary.actual_block_codec.clone();
 
         let payload_sha256 = sha256_hex(&payload);
         std::fs::write(out_dir.join("payload.tvq"), &payload)
@@ -1354,37 +1349,33 @@ impl Inkling2WorkingWeights {
         };
 
         let gb = 1024.0_f64 * 1024.0 * 1024.0;
-        let receipt_stub = serde_json::json!({
-            "schema": crate::inkling2_fused_tvqpack::INKLING2_FUSED_TVQPACK_SCHEMA,
-            "model_type": self.spec.model_type,
-            "source_format": self.source_format,
-            "base_sha256": self.base_sha256,
-            "tokenizer_sha256": tokenizer_sha256,
-            "context_baseline_tokens": self.spec.context_baseline_tokens,
-            "physical_layers": self.spec.num_hidden_layers,
-            "effective_layers_3pass": self.spec.effective_layer_count(self.spec.num_passes),
-            "active_experts": self.spec.n_routed_experts,
-            "abliteration_patch_sha256": lineage.abliteration_patch_sha256,
-            "sft_adapter_sha256": lineage.sft_adapter_sha256,
-            "rl_adapter_sha256": lineage.rl_adapter_sha256,
-            "adapter_sha256": lineage.merged_adapter_sha256,
-            "quant_codec": quant_codec,
-            "jev_head_sha256": jev_head_sha256,
-            "jev_head_source": jev_head_source,
-            "writeback_enabled": writeback_enabled,
-            "writeback_layer": writeback_layer,
-            "writeback_pass": writeback_pass,
-            "writeback_gate_alpha": wb_alpha,
-            "protected_layers_verified": planned.protected_item_count,
-            "moe_expert_layers_2bpw": planned.moe_expert_item_count,
-            "payload_sha256": payload_sha256,
-            "merkle_root_sha256": sha256_hex(&merkle_json),
-            "choices": planned.plan.choices.iter().map(|c| serde_json::json!({
-                "item_id": c.item_id,
-                "option_id": c.option_id,
-                "bits_x100": c.bits_x100,
-            })).collect::<Vec<_>>(),
-        });
+        let planned_choices = planned
+            .plan
+            .choices
+            .iter()
+            .map(|c| {
+                serde_json::json!({
+                    "item_id": c.item_id,
+                    "option_id": c.option_id,
+                    "bits_x100": c.bits_x100,
+                })
+            })
+            .collect::<Vec<_>>();
+        let receipt_stub = crate::inkling2_fused_tvqpack::build_inkling2_manifest_json(
+            self,
+            lineage,
+            tokenizer_sha256.as_deref(),
+            jev_head_sha256.as_deref(),
+            writeback_enabled,
+            wb_site.as_ref(),
+            wb_alpha,
+            planned.protected_item_count,
+            &payload_sha256,
+            payload.len(),
+            &sha256_hex(&merkle_json),
+            &block_summary,
+            planned_choices,
+        );
         let manifest_bytes = serde_json::to_vec_pretty(&receipt_stub)
             .map_err(|e| CoreError::IoError(format!("serialize quant.manifest.json: {e}")))?;
         let manifest_sha256 = sha256_hex(&manifest_bytes);
