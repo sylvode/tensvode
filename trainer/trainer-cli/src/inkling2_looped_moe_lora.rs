@@ -88,29 +88,35 @@ impl LoopedLoraMat {
         &self,
         x: &[f32],
         mid: &[f32],
-        d_y: &[f32],
-        grad_a: &mut [f32],
-        grad_b: &mut [f32],
-        d_x: &mut [f32],
+        d_y: &[f64],
+        grad_a: &mut [f64],
+        grad_b: &mut [f64],
+        d_x: &mut [f64],
     ) {
         let sc = f64::from(self.scale);
         let mut d_mid = vec![0.0_f64; self.rank];
         for o in 0..self.out_dim {
-            let dy_s = sc * f64::from(d_y[o]);
+            let dy_s = sc * d_y[o];
+            if dy_s == 0.0 {
+                continue;
+            }
             let b_row = &self.b[o * self.rank..(o + 1) * self.rank];
             let gb_row = &mut grad_b[o * self.rank..(o + 1) * self.rank];
             for r in 0..self.rank {
-                gb_row[r] += (dy_s * f64::from(mid[r])) as f32;
+                gb_row[r] += dy_s * f64::from(mid[r]);
                 d_mid[r] += dy_s * f64::from(b_row[r]);
             }
         }
         for r in 0..self.rank {
             let dm = d_mid[r];
+            if dm == 0.0 {
+                continue;
+            }
             let a_row = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
             let ga_row = &mut grad_a[r * self.in_dim..(r + 1) * self.in_dim];
             for i in 0..self.in_dim {
-                ga_row[i] += (dm * f64::from(x[i])) as f32;
-                d_x[i] += (dm * f64::from(a_row[i])) as f32;
+                ga_row[i] += dm * f64::from(x[i]);
+                d_x[i] += dm * f64::from(a_row[i]);
             }
         }
     }
@@ -171,21 +177,21 @@ pub struct Inkling2LoopedMoeLoraGraph {
 
 #[derive(Clone, Debug)]
 struct LayerLoraGrad {
-    wq_a: Vec<f32>,
-    wq_b: Vec<f32>,
-    wo_a: Vec<f32>,
-    wo_b: Vec<f32>,
-    router_a: Vec<f32>,
-    router_b: Vec<f32>,
-    exp_w2_a: Vec<Vec<f32>>,
-    exp_w2_b: Vec<Vec<f32>>,
+    wq_a: Vec<f64>,
+    wq_b: Vec<f64>,
+    wo_a: Vec<f64>,
+    wo_b: Vec<f64>,
+    router_a: Vec<f64>,
+    router_b: Vec<f64>,
+    exp_w2_a: Vec<Vec<f64>>,
+    exp_w2_b: Vec<Vec<f64>>,
 }
 
 #[derive(Clone, Debug)]
 struct SelectedExpertTrace {
     expert_idx: usize,
-    sigmoid_score: f32,
-    route_weight: f32,
+    sigmoid_score: f64,
+    route_weight: f64,
     mid_act: Vec<f32>,
     lora_mid: Vec<f32>,
     expert_out: Vec<f32>,
@@ -195,12 +201,23 @@ struct SelectedExpertTrace {
 struct StepCache {
     layer_idx: usize,
     h_in: Vec<f32>,
-    q_pre: Vec<f32>,
+    h_attn: Vec<f32>,
+    inv_rms_attn: f64,
+    h_mlp: Vec<f32>,
+    inv_rms_mlp: f64,
     q_act: Vec<f32>,
     wq_mid: Vec<f32>,
     wo_mid: Vec<f32>,
     router_mid: Vec<f32>,
     selected_experts: Vec<SelectedExpertTrace>,
+}
+
+#[derive(Clone, Debug)]
+struct ForwardTrace {
+    logits: Vec<f32>,
+    h_pre_final: Vec<f32>,
+    inv_rms_final: f64,
+    tape: Vec<StepCache>,
 }
 
 /// Training summary returned by Stage 1 SFT / Stage 3a GRPO / Stage 3b DPO on `Inkling-2`.
@@ -339,28 +356,29 @@ impl Inkling2LoopedMoeLoraGraph {
         self.layers
             .iter()
             .map(|l| LayerLoraGrad {
-                wq_a: vec![0.0; l.wq_lora.a.len()],
-                wq_b: vec![0.0; l.wq_lora.b.len()],
-                wo_a: vec![0.0; l.wo_lora.a.len()],
-                wo_b: vec![0.0; l.wo_lora.b.len()],
-                router_a: vec![0.0; l.router_lora.a.len()],
-                router_b: vec![0.0; l.router_lora.b.len()],
+                wq_a: vec![0.0_f64; l.wq_lora.a.len()],
+                wq_b: vec![0.0_f64; l.wq_lora.b.len()],
+                wo_a: vec![0.0_f64; l.wo_lora.a.len()],
+                wo_b: vec![0.0_f64; l.wo_lora.b.len()],
+                router_a: vec![0.0_f64; l.router_lora.a.len()],
+                router_b: vec![0.0_f64; l.router_lora.b.len()],
                 exp_w2_a: l
                     .expert_w2_loras
                     .iter()
-                    .map(|m| vec![0.0; m.a.len()])
+                    .map(|m| vec![0.0_f64; m.a.len()])
                     .collect(),
                 exp_w2_b: l
                     .expert_w2_loras
                     .iter()
-                    .map(|m| vec![0.0; m.b.len()])
+                    .map(|m| vec![0.0_f64; m.b.len()])
                     .collect(),
             })
             .collect()
     }
 
     fn apply_grads(&mut self, grads: &[LayerLoraGrad], lr: f32) -> CoreResult<()> {
-        let mut sq_norm = 0.0_f64;
+        // Overflow-safe max-scaled L2 norm across all f64 gradients; fail closed on any non-finite entry.
+        let mut max_abs = 0.0_f64;
         for g in grads {
             for slice in [
                 g.wq_a.as_slice(),
@@ -376,7 +394,7 @@ impl Inkling2LoopedMoeLoraGraph {
                             "non-finite LoRA gradient detected in apply_grads",
                         ));
                     }
-                    sq_norm += f64::from(v) * f64::from(v);
+                    max_abs = max_abs.max(v.abs());
                 }
             }
             for (ga, gb) in g.exp_w2_a.iter().zip(g.exp_w2_b.iter()) {
@@ -386,37 +404,69 @@ impl Inkling2LoopedMoeLoraGraph {
                             "non-finite expert LoRA gradient detected in apply_grads",
                         ));
                     }
-                    sq_norm += f64::from(v) * f64::from(v);
+                    max_abs = max_abs.max(v.abs());
                 }
             }
         }
-        let grad_norm = sq_norm.sqrt();
+        let grad_norm = if max_abs == 0.0 {
+            0.0_f64
+        } else {
+            let inv_max = 1.0_f64 / max_abs;
+            let mut scaled_sq = 0.0_f64;
+            for g in grads {
+                for slice in [
+                    g.wq_a.as_slice(),
+                    g.wq_b.as_slice(),
+                    g.wo_a.as_slice(),
+                    g.wo_b.as_slice(),
+                    g.router_a.as_slice(),
+                    g.router_b.as_slice(),
+                ] {
+                    for &v in slice {
+                        let s = v * inv_max;
+                        scaled_sq += s * s;
+                    }
+                }
+                for (ga, gb) in g.exp_w2_a.iter().zip(g.exp_w2_b.iter()) {
+                    for &v in ga.iter().chain(gb.iter()) {
+                        let s = v * inv_max;
+                        scaled_sq += s * s;
+                    }
+                }
+            }
+            max_abs * scaled_sq.sqrt()
+        };
+        if !grad_norm.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "non-finite global LoRA gradient norm in apply_grads",
+            ));
+        }
         let max_grad_norm = 1.0_f64;
         let clip_scale = if grad_norm > max_grad_norm {
-            (max_grad_norm / grad_norm) as f32
+            max_grad_norm / grad_norm
         } else {
-            1.0_f32
+            1.0_f64
         };
-        let eff_lr = lr * clip_scale;
+        let eff_lr = f64::from(lr) * clip_scale;
 
         for (l, g) in self.layers.iter_mut().zip(grads.iter()) {
             for (w, &gw) in l.wq_lora.a.iter_mut().zip(g.wq_a.iter()) {
-                *w -= eff_lr * gw;
+                *w = (f64::from(*w) - eff_lr * gw) as f32;
             }
             for (w, &gw) in l.wq_lora.b.iter_mut().zip(g.wq_b.iter()) {
-                *w -= eff_lr * gw;
+                *w = (f64::from(*w) - eff_lr * gw) as f32;
             }
             for (w, &gw) in l.wo_lora.a.iter_mut().zip(g.wo_a.iter()) {
-                *w -= eff_lr * gw;
+                *w = (f64::from(*w) - eff_lr * gw) as f32;
             }
             for (w, &gw) in l.wo_lora.b.iter_mut().zip(g.wo_b.iter()) {
-                *w -= eff_lr * gw;
+                *w = (f64::from(*w) - eff_lr * gw) as f32;
             }
             for (w, &gw) in l.router_lora.a.iter_mut().zip(g.router_a.iter()) {
-                *w -= eff_lr * gw;
+                *w = (f64::from(*w) - eff_lr * gw) as f32;
             }
             for (w, &gw) in l.router_lora.b.iter_mut().zip(g.router_b.iter()) {
-                *w -= eff_lr * gw;
+                *w = (f64::from(*w) - eff_lr * gw) as f32;
             }
             for (e, (ga, gb)) in l
                 .expert_w2_loras
@@ -424,29 +474,35 @@ impl Inkling2LoopedMoeLoraGraph {
                 .zip(g.exp_w2_a.iter().zip(g.exp_w2_b.iter()))
             {
                 for (w, &gw) in e.a.iter_mut().zip(ga.iter()) {
-                    *w -= eff_lr * gw;
+                    *w = (f64::from(*w) - eff_lr * gw) as f32;
                 }
                 for (w, &gw) in e.b.iter_mut().zip(gb.iter()) {
-                    *w -= eff_lr * gw;
+                    *w = (f64::from(*w) - eff_lr * gw) as f32;
                 }
             }
         }
         Ok(())
     }
 
-    /// Runs unrolled prelude + `K * loop_core` + postlude + `lm_head` forward pass and records
-    /// per-step activations for exact tied-weight BPTT.
+    /// Runs unrolled prelude + `K * loop_core` + postlude + `final_norm` + `lm_head` forward pass
+    /// with per-layer `attn_norm` and `mlp_norm` RMSNorm, recording activations for exact tied-weight BPTT.
     fn forward_with_tape(
         &self,
         weights: &Inkling2WorkingWeights,
         prompt_hidden: &[f32],
-    ) -> CoreResult<(Vec<f32>, Vec<f32>, Vec<StepCache>)> {
+    ) -> CoreResult<ForwardTrace> {
         let h_dim = weights.spec.hidden_size;
         if prompt_hidden.len() != h_dim {
             return Err(CoreError::InvalidLayout(
                 "prompt_hidden length != hidden_size",
             ));
         }
+        if !prompt_hidden.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::NumericalFault(
+                "non-finite prompt_hidden passed to forward_with_tape",
+            ));
+        }
+        let eps = f64::from(weights.spec.rms_norm_eps.max(1e-6));
         let q_dim = weights.spec.q_dim();
         let inter = weights.spec.intermediate_size;
         let n_exp = weights.spec.n_routed_experts;
@@ -460,31 +516,34 @@ impl Inkling2LoopedMoeLoraGraph {
             let lora = &self.layers[layer_idx];
             let h_in = h.clone();
 
-            // 1. Shared attention residual block: q = (Wq + LoRA_q) h_in; a = tanh(q); d_attn = 0.25 * (Wo + LoRA_o) a
-            let mut q_pre = matvec_f32(&layer.wq_du, &h_in, q_dim, h_dim);
-            let wq_mid = lora.wq_lora.forward_add(&h_in, &mut q_pre);
+            // 1. Pre-attention RMSNorm + shared attention residual block:
+            //    h_attn = RMSNorm(h_in, attn_norm); q = (Wq + LoRA_q) h_attn; a = tanh(q); d_attn = (Wo + LoRA_o) a
+            let (h_attn, inv_rms_attn) = rms_norm_forward_f64(&h_in, &layer.attn_norm, eps)?;
+            let mut q_pre = matvec_f32(&layer.wq_du, &h_attn, q_dim, h_dim);
+            let wq_mid = lora.wq_lora.forward_add(&h_attn, &mut q_pre);
             let q_act: Vec<f32> = q_pre.iter().map(|&v| v.tanh()).collect();
             let mut attn_out = matvec_f32(&layer.wo_ud, &q_act, h_dim, q_dim);
             let wo_mid = lora.wo_lora.forward_add(&q_act, &mut attn_out);
 
-            // 2. Sigmoid Top-K MoE router + active expert down projections with LoRA
-            let mut r_logits = matvec_f32(&layer.router_weight, &h_in, n_exp, h_dim);
+            // 2. Pre-MLP RMSNorm + Sigmoid Top-K MoE router + active expert SwiGLU & LoRA
+            let (h_mlp, inv_rms_mlp) = rms_norm_forward_f64(&h_in, &layer.mlp_norm, eps)?;
+            let mut r_logits = matvec_f32(&layer.router_weight, &h_mlp, n_exp, h_dim);
             for (slot, &b) in r_logits.iter_mut().zip(layer.router_bias.iter()) {
                 *slot += b;
             }
-            let router_mid = lora.router_lora.forward_add(&h_in, &mut r_logits);
-            let mut scores: Vec<(usize, f32)> = r_logits
+            let router_mid = lora.router_lora.forward_add(&h_mlp, &mut r_logits);
+            let mut scores: Vec<(usize, f64)> = r_logits
                 .iter()
                 .enumerate()
-                .map(|(e, &z)| (e, 1.0_f32 / (1.0_f32 + (-z).exp())))
+                .map(|(e, &z)| (e, stable_sigmoid_f64(f64::from(z))))
                 .collect();
             scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let w_sum: f32 = scores[..top_k].iter().map(|x| x.1).sum::<f32>().max(1e-6);
+            let w_sum: f64 = scores[..top_k].iter().map(|x| x.1).sum::<f64>().max(1e-6);
 
-            let mut moe_out = vec![0.0_f32; h_dim];
+            let mut moe_out = vec![0.0_f64; h_dim];
             let selected_experts: Vec<SelectedExpertTrace> = if top_k >= 2 && h_dim >= 128 {
-                std::thread::scope(|s| {
-                    let h_in_ref = &h_in;
+                let results: CoreResult<Vec<SelectedExpertTrace>> = std::thread::scope(|s| {
+                    let h_mlp_ref = &h_mlp;
                     let handles: Vec<_> = scores[..top_k]
                         .iter()
                         .map(|&(e_idx, sig)| {
@@ -492,55 +551,81 @@ impl Inkling2LoopedMoeLoraGraph {
                             let w13 = &layer.experts_w13[e_idx];
                             let w2 = &layer.experts_w2[e_idx];
                             let e_lora = &lora.expert_w2_loras[e_idx];
-                            s.spawn(move || {
+                            s.spawn(move || -> CoreResult<SelectedExpertTrace> {
                                 let mut mid_act = vec![0.0_f32; inter];
-                                for j in 0..inter {
-                                    let gv = dot_f32_unrolled(
+                                for (j, m_slot) in mid_act.iter_mut().enumerate() {
+                                    let gv = dot_f64_from_f32(
                                         &w13[j * h_dim..(j + 1) * h_dim],
-                                        h_in_ref,
+                                        h_mlp_ref,
                                     );
-                                    let uv = dot_f32_unrolled(
+                                    let uv = dot_f64_from_f32(
                                         &w13[(inter + j) * h_dim..(inter + j + 1) * h_dim],
-                                        h_in_ref,
+                                        h_mlp_ref,
                                     );
-                                    let silu = gv / (1.0 + (-gv).exp());
-                                    mid_act[j] = silu * uv;
+                                    let (silu, _) = stable_silu_and_deriv_f64(gv);
+                                    let mv = silu * uv;
+                                    if !mv.is_finite() {
+                                        return Err(CoreError::NumericalFault(
+                                            "non-finite MoE SwiGLU activation in forward_with_tape",
+                                        ));
+                                    }
+                                    *m_slot = mv as f32;
                                 }
                                 let mut e_out = vec![0.0_f32; h_dim];
                                 for (r, slot) in e_out.iter_mut().enumerate() {
-                                    *slot =
-                                        dot_f32_unrolled(&w2[r * inter..(r + 1) * inter], &mid_act);
+                                    let ev =
+                                        dot_f64_from_f32(&w2[r * inter..(r + 1) * inter], &mid_act);
+                                    if !ev.is_finite() {
+                                        return Err(CoreError::NumericalFault(
+                                            "non-finite MoE w2 output in forward_with_tape",
+                                        ));
+                                    }
+                                    *slot = ev as f32;
                                 }
                                 let e_lora_mid = e_lora.forward_add(&mid_act, &mut e_out);
-                                SelectedExpertTrace {
+                                Ok(SelectedExpertTrace {
                                     expert_idx: e_idx,
                                     sigmoid_score: sig,
                                     route_weight: rw,
                                     mid_act,
                                     lora_mid: e_lora_mid,
                                     expert_out: e_out,
-                                }
+                                })
                             })
                         })
                         .collect();
-                    handles.into_iter().filter_map(|j| j.join().ok()).collect()
-                })
+                    let mut out = Vec::with_capacity(handles.len());
+                    for jh in handles {
+                        let trace = jh.join().map_err(|_| {
+                            CoreError::NumericalFault(
+                                "worker thread panicked in forward_with_tape MoE block",
+                            )
+                        })??;
+                        out.push(trace);
+                    }
+                    Ok(out)
+                });
+                results?
             } else {
                 let mut exps = Vec::with_capacity(top_k);
                 for &(e_idx, sig) in &scores[..top_k] {
                     let rw = sig / w_sum;
                     let w13 = &layer.experts_w13[e_idx];
                     let mut mid_act = vec![0.0_f32; inter];
-                    for j in 0..inter {
-                        let g_row = &w13[j * h_dim..(j + 1) * h_dim];
-                        let u_row = &w13[(inter + j) * h_dim..(inter + j + 1) * h_dim];
-                        let (mut gv, mut uv) = (0.0_f64, 0.0_f64);
-                        for c in 0..h_dim {
-                            gv += f64::from(g_row[c]) * f64::from(h_in[c]);
-                            uv += f64::from(u_row[c]) * f64::from(h_in[c]);
+                    for (j, m_slot) in mid_act.iter_mut().enumerate() {
+                        let gv = dot_f64_from_f32(&w13[j * h_dim..(j + 1) * h_dim], &h_mlp);
+                        let uv = dot_f64_from_f32(
+                            &w13[(inter + j) * h_dim..(inter + j + 1) * h_dim],
+                            &h_mlp,
+                        );
+                        let (silu, _) = stable_silu_and_deriv_f64(gv);
+                        let mv = silu * uv;
+                        if !mv.is_finite() {
+                            return Err(CoreError::NumericalFault(
+                                "non-finite MoE SwiGLU activation in forward_with_tape",
+                            ));
                         }
-                        let silu = gv / (1.0 + (-gv).exp());
-                        mid_act[j] = (silu * uv) as f32;
+                        *m_slot = mv as f32;
                     }
                     let mut e_out = matvec_f32(&layer.experts_w2[e_idx], &mid_act, h_dim, inter);
                     let e_lora_mid = lora.expert_w2_loras[e_idx].forward_add(&mid_act, &mut e_out);
@@ -557,17 +642,26 @@ impl Inkling2LoopedMoeLoraGraph {
             };
             for sel in &selected_experts {
                 for (dst, &ev) in moe_out.iter_mut().zip(sel.expert_out.iter()) {
-                    *dst += sel.route_weight * ev;
+                    *dst += sel.route_weight * f64::from(ev);
                 }
             }
 
             for i in 0..h_dim {
-                h[i] = h_in[i] + 0.25 * (attn_out[i] + moe_out[i]);
+                let next_v = f64::from(h_in[i]) + 0.25 * (f64::from(attn_out[i]) + moe_out[i]);
+                if !next_v.is_finite() {
+                    return Err(CoreError::NumericalFault(
+                        "non-finite residual hidden state in forward_with_tape",
+                    ));
+                }
+                h[i] = next_v as f32;
             }
             tape.push(StepCache {
                 layer_idx,
                 h_in,
-                q_pre,
+                h_attn,
+                inv_rms_attn,
+                h_mlp,
+                inv_rms_mlp,
                 q_act,
                 wq_mid,
                 wo_mid,
@@ -576,30 +670,50 @@ impl Inkling2LoopedMoeLoraGraph {
             });
         }
 
+        let (h_final, inv_rms_final) = rms_norm_forward_f64(&h, &weights.final_norm, eps)?;
         let vocab = weights.spec.vocab_size;
-        let logits = matvec_f32(&weights.lm_head, &h, vocab, h_dim);
-        Ok((logits, h, tape))
+        let logits = matvec_f32(&weights.lm_head, &h_final, vocab, h_dim);
+        if !logits.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::NumericalFault(
+                "non-finite logits produced in forward_with_tape",
+            ));
+        }
+        Ok(ForwardTrace {
+            logits,
+            h_pre_final: h,
+            inv_rms_final,
+            tape,
+        })
     }
 
-    /// Exact tied-weight BPTT backward pass from `d_logits` through `lm_head` and all unrolled
-    /// passes (accumulating gradients into the shared physical `loop_core` LoRA parameters).
+    /// Exact tied-weight BPTT backward pass in `f64` from `d_logits` through `lm_head`,
+    /// `final_norm`, and all unrolled passes (accumulating into shared physical `loop_core` LoRA params).
+    /// Fails closed if any intermediate gradient becomes non-finite.
     fn backward_from_logits(
         &self,
         weights: &Inkling2WorkingWeights,
-        tape: &[StepCache],
-        d_logits: &[f32],
+        trace: &ForwardTrace,
+        d_logits: &[f64],
         grads: &mut [LayerLoraGrad],
-    ) {
+    ) -> CoreResult<()> {
         let h_dim = weights.spec.hidden_size;
         let q_dim = weights.spec.q_dim();
         let inter = weights.spec.intermediate_size;
         let vocab = weights.spec.vocab_size;
 
-        // Backprop through frozen lm_head: d_h = lm_head^T @ d_logits (parallelized for large vocab).
-        let mut d_h = parallel_matvec_t_f32(&weights.lm_head, d_logits, vocab, h_dim);
+        // Backprop through frozen lm_head and final_norm: d_h_final = lm_head^T @ d_logits
+        let d_h_final = parallel_matvec_t_f64(&weights.lm_head, d_logits, vocab, h_dim)?;
+        let mut d_h = vec![0.0_f64; h_dim];
+        rms_norm_backward_f64(
+            &trace.h_pre_final,
+            &weights.final_norm,
+            trace.inv_rms_final,
+            &d_h_final,
+            &mut d_h,
+        );
 
         // Reverse through unrolled schedule; repeated loop_core physical layers accumulate into `grads[layer_idx]`.
-        for step in tape.iter().rev() {
+        for step in trace.tape.iter().rev() {
             let l_idx = step.layer_idx;
             let layer = &weights.layers[l_idx];
             let lora = &self.layers[l_idx];
@@ -607,10 +721,10 @@ impl Inkling2LoopedMoeLoraGraph {
 
             // Skip connection: d_h_in starts with d_h
             let mut d_h_in = d_h.clone();
-            let d_branch: Vec<f32> = d_h.iter().map(|&v| 0.25 * v).collect();
+            let d_branch: Vec<f64> = d_h.iter().map(|&v| 0.25 * v).collect();
 
-            // 1. Backprop through Wo + LoRA_o -> tanh(q_pre) -> Wq + LoRA_q
-            let mut d_q_act = parallel_matvec_t_f32(&layer.wo_ud, &d_branch, h_dim, q_dim);
+            // 1. Backprop through Wo + LoRA_o -> tanh(q_pre) -> Wq + LoRA_q -> attn_norm
+            let mut d_q_act = parallel_matvec_t_f64(&layer.wo_ud, &d_branch, h_dim, q_dim)?;
             lora.wo_lora.backward_accumulate(
                 &step.q_act,
                 &step.wo_mid,
@@ -619,50 +733,61 @@ impl Inkling2LoopedMoeLoraGraph {
                 &mut g.wo_b,
                 &mut d_q_act,
             );
-            let d_q_pre: Vec<f32> = d_q_act
+            let d_q_pre: Vec<f64> = d_q_act
                 .iter()
                 .zip(step.q_act.iter())
-                .map(|(&dq, &t)| dq * (1.0 - t * t))
+                .map(|(&dq, &t)| {
+                    let tf = f64::from(t);
+                    dq * (1.0 - tf * tf)
+                })
                 .collect();
-            let d_h_wq = parallel_matvec_t_f32(&layer.wq_du, &d_q_pre, q_dim, h_dim);
-            for (dst, &v) in d_h_in.iter_mut().zip(d_h_wq.iter()) {
-                *dst += v;
-            }
+            let mut d_h_attn = parallel_matvec_t_f64(&layer.wq_du, &d_q_pre, q_dim, h_dim)?;
             lora.wq_lora.backward_accumulate(
-                &step.h_in,
+                &step.h_attn,
                 &step.wq_mid,
                 &d_q_pre,
                 &mut g.wq_a,
                 &mut g.wq_b,
+                &mut d_h_attn,
+            );
+            rms_norm_backward_f64(
+                &step.h_in,
+                &layer.attn_norm,
+                step.inv_rms_attn,
+                &d_h_attn,
                 &mut d_h_in,
             );
 
-            // 2. Backprop through Top-K MoE experts (w2 LoRA + router LoRA via normalized sigmoid Jacobian)
+            // 2. Backprop through Top-K MoE experts (w2 LoRA + router LoRA via normalized sigmoid Jacobian) -> mlp_norm
             let w_sum: f64 = step
                 .selected_experts
                 .iter()
-                .map(|x| f64::from(x.sigmoid_score))
+                .map(|x| x.sigmoid_score)
                 .sum::<f64>()
                 .max(1e-6);
+            let mut d_h_mlp = vec![0.0_f64; h_dim];
             let mut d_rw = Vec::with_capacity(step.selected_experts.len());
             for sel in &step.selected_experts {
                 let e_idx = sel.expert_idx;
                 let rw = sel.route_weight;
                 let mut dot_e = 0.0_f64;
-                let mut d_e_out = vec![0.0_f32; h_dim];
+                let mut d_e_out = vec![0.0_f64; h_dim];
                 for i in 0..h_dim {
-                    dot_e += f64::from(d_branch[i]) * f64::from(sel.expert_out[i]);
+                    dot_e += d_branch[i] * f64::from(sel.expert_out[i]);
                     d_e_out[i] = rw * d_branch[i];
                 }
                 d_rw.push(dot_e);
 
-                let mut d_mid = vec![0.0_f32; inter];
+                let mut d_mid = vec![0.0_f64; inter];
                 let w2 = &layer.experts_w2[e_idx];
                 for r in 0..h_dim {
-                    let de = f64::from(d_e_out[r]);
+                    let de = d_e_out[r];
+                    if de == 0.0 {
+                        continue;
+                    }
                     let row = &w2[r * inter..(r + 1) * inter];
                     for c in 0..inter {
-                        d_mid[c] += (de * f64::from(row[c])) as f32;
+                        d_mid[c] += de * f64::from(row[c]);
                     }
                 }
                 lora.expert_w2_loras[e_idx].backward_accumulate(
@@ -673,26 +798,22 @@ impl Inkling2LoopedMoeLoraGraph {
                     &mut g.exp_w2_b[e_idx],
                     &mut d_mid,
                 );
-                // Backprop through frozen SwiGLU w13 into d_h_in
+                // Backprop through frozen SwiGLU w13 into d_h_mlp
                 let w13 = &layer.experts_w13[e_idx];
                 for j in 0..inter {
-                    let dm = f64::from(d_mid[j]);
+                    let dm = d_mid[j];
                     if dm == 0.0 {
                         continue;
                     }
                     let g_row = &w13[j * h_dim..(j + 1) * h_dim];
                     let u_row = &w13[(inter + j) * h_dim..(inter + j + 1) * h_dim];
-                    let (mut gv, mut uv) = (0.0_f64, 0.0_f64);
-                    for c in 0..h_dim {
-                        gv += f64::from(g_row[c]) * f64::from(step.h_in[c]);
-                        uv += f64::from(u_row[c]) * f64::from(step.h_in[c]);
-                    }
-                    let sg = 1.0 / (1.0 + (-gv).exp());
-                    let d_silu = sg * (1.0 + gv * (1.0 - sg));
+                    let gv = dot_f64_from_f32(g_row, &step.h_mlp);
+                    let uv = dot_f64_from_f32(u_row, &step.h_mlp);
+                    let (silu, d_silu) = stable_silu_and_deriv_f64(gv);
                     let d_g = dm * uv * d_silu;
-                    let d_u = dm * (gv * sg);
+                    let d_u = dm * silu;
                     for c in 0..h_dim {
-                        d_h_in[c] += (d_g * f64::from(g_row[c]) + d_u * f64::from(u_row[c])) as f32;
+                        d_h_mlp[c] += d_g * f64::from(g_row[c]) + d_u * f64::from(u_row[c]);
                     }
                 }
             }
@@ -702,13 +823,12 @@ impl Inkling2LoopedMoeLoraGraph {
                 .selected_experts
                 .iter()
                 .zip(d_rw.iter())
-                .map(|(e, &dr)| f64::from(e.route_weight) * dr)
+                .map(|(e, &dr)| e.route_weight * dr)
                 .sum();
-            let mut d_r_logits = vec![0.0_f32; weights.spec.n_routed_experts];
+            let mut d_r_logits = vec![0.0_f64; weights.spec.n_routed_experts];
             for (sel, &dr) in step.selected_experts.iter().zip(d_rw.iter()) {
-                let sig = f64::from(sel.sigmoid_score);
-                let dz = ((dr - mean_drw) / w_sum) * sig * (1.0 - sig);
-                d_r_logits[sel.expert_idx] = dz as f32;
+                let sig = sel.sigmoid_score;
+                d_r_logits[sel.expert_idx] = ((dr - mean_drw) / w_sum) * sig * (1.0 - sig);
             }
             for (e, &dz) in d_r_logits.iter().enumerate() {
                 if dz == 0.0 {
@@ -716,36 +836,33 @@ impl Inkling2LoopedMoeLoraGraph {
                 }
                 let row = &layer.router_weight[e * h_dim..(e + 1) * h_dim];
                 for c in 0..h_dim {
-                    d_h_in[c] += dz * row[c];
+                    d_h_mlp[c] += dz * f64::from(row[c]);
                 }
             }
             lora.router_lora.backward_accumulate(
-                &step.h_in,
+                &step.h_mlp,
                 &step.router_mid,
                 &d_r_logits,
                 &mut g.router_a,
                 &mut g.router_b,
+                &mut d_h_mlp,
+            );
+            rms_norm_backward_f64(
+                &step.h_in,
+                &layer.mlp_norm,
+                step.inv_rms_mlp,
+                &d_h_mlp,
                 &mut d_h_in,
             );
-            let _ = &step.q_pre;
-            // Guard against exponential f32 overflow across 48 unrolled BPTT layers while
-            // leaving compact / well-conditioned gradients bit-exact.
-            let dh_norm_sq: f64 = d_h_in.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-            let dh_norm = dh_norm_sq.sqrt();
-            if !dh_norm.is_finite() {
-                for v in &mut d_h_in {
-                    if !v.is_finite() {
-                        *v = 0.0;
-                    }
-                }
-            } else if dh_norm > 1e6 {
-                let inv = (1e6 / dh_norm) as f32;
-                for v in &mut d_h_in {
-                    *v *= inv;
-                }
+
+            if !d_h_in.iter().all(|v| v.is_finite()) {
+                return Err(CoreError::NumericalFault(
+                    "non-finite residual gradient detected in backward_from_logits",
+                ));
             }
             d_h = d_h_in;
         }
+        Ok(())
     }
 
     /// Computes exact cross-entropy loss and `d_logits` for `(prompt_hidden, target_token)`.
@@ -756,13 +873,13 @@ impl Inkling2LoopedMoeLoraGraph {
         prompt_hidden: &[f32],
         target_token: usize,
     ) -> CoreResult<(f64, Vec<LayerLoraGrad>)> {
-        let (logits, _, tape) = self.forward_with_tape(weights, prompt_hidden)?;
-        if target_token >= logits.len() {
+        let trace = self.forward_with_tape(weights, prompt_hidden)?;
+        if target_token >= trace.logits.len() {
             return Err(CoreError::InvalidLayout("target_token out of vocab bounds"));
         }
-        let (loss, d_logits) = cross_entropy_loss_and_grad(&logits, target_token);
+        let (loss, d_logits) = cross_entropy_loss_and_grad(&trace.logits, target_token)?;
         let mut grads = self.zero_grads();
-        self.backward_from_logits(weights, &tape, &d_logits, &mut grads);
+        self.backward_from_logits(weights, &trace, &d_logits, &mut grads)?;
         Ok((loss, grads))
     }
 
@@ -777,25 +894,25 @@ impl Inkling2LoopedMoeLoraGraph {
         if samples.is_empty() || steps == 0 || !lr.is_finite() || lr <= 0.0 {
             return Err(CoreError::Config("invalid SFT training parameters"));
         }
-        let inv_n = 1.0_f32 / (samples.len() as f32);
+        let inv_n = 1.0_f64 / (samples.len() as f64);
         let mut loss_start = 0.0_f64;
         let mut loss_end = 0.0_f64;
         for s in 0..steps {
             let mut total_loss = 0.0_f64;
             let mut accum = self.zero_grads();
             for (h, tok) in samples {
-                let (logits, _, tape) = self.forward_with_tape(weights, h)?;
-                if *tok >= logits.len() {
+                let trace = self.forward_with_tape(weights, h)?;
+                if *tok >= trace.logits.len() {
                     return Err(CoreError::InvalidLayout(
                         "SFT target_token out of vocab bounds",
                     ));
                 }
-                let (l, mut dl) = cross_entropy_loss_and_grad(&logits, *tok);
+                let (l, mut dl) = cross_entropy_loss_and_grad(&trace.logits, *tok)?;
                 for v in &mut dl {
                     *v *= inv_n;
                 }
-                total_loss += l / (samples.len() as f64);
-                self.backward_from_logits(weights, &tape, &dl, &mut accum);
+                total_loss += l * inv_n;
+                self.backward_from_logits(weights, &trace, &dl, &mut accum)?;
             }
             if s == 0 {
                 loss_start = total_loss;
@@ -824,7 +941,7 @@ impl Inkling2LoopedMoeLoraGraph {
         if groups.is_empty() || steps == 0 || !lr.is_finite() || lr <= 0.0 {
             return Err(CoreError::Config("invalid GRPO training parameters"));
         }
-        let inv_g = 1.0_f32 / (groups.len() as f32);
+        let inv_g = 1.0_f64 / (groups.len() as f64);
         let mut loss_start = 0.0_f64;
         let mut loss_end = 0.0_f64;
         for s in 0..steps {
@@ -836,8 +953,8 @@ impl Inkling2LoopedMoeLoraGraph {
                         "GRPO group requires at least 2 rollouts for group-relative advantage",
                     ));
                 }
-                let (logits, _, tape) = self.forward_with_tape(weights, &grp.prompt_hidden)?;
-                let probs = softmax_f64(&logits);
+                let trace = self.forward_with_tape(weights, &grp.prompt_hidden)?;
+                let probs = softmax_f64(&trace.logits)?;
                 let mean_r: f64 = grp.rollouts.iter().map(|(_, r)| f64::from(*r)).sum::<f64>()
                     / (grp.rollouts.len() as f64);
                 let var_r: f64 = grp
@@ -848,10 +965,10 @@ impl Inkling2LoopedMoeLoraGraph {
                     / (grp.rollouts.len() as f64);
                 let std_r = var_r.sqrt().max(1e-6);
 
-                let mut d_logits = vec![0.0_f32; logits.len()];
+                let mut d_logits = vec![0.0_f64; trace.logits.len()];
                 let inv_r = 1.0_f64 / (grp.rollouts.len() as f64);
                 for &(tok, rew) in &grp.rollouts {
-                    if tok >= logits.len() {
+                    if tok >= trace.logits.len() {
                         return Err(CoreError::InvalidLayout(
                             "GRPO rollout token out of vocab bounds",
                         ));
@@ -859,14 +976,14 @@ impl Inkling2LoopedMoeLoraGraph {
                     let adv = (f64::from(rew) - mean_r) / std_r;
                     let logp = probs[tok].max(1e-12).ln();
                     // Loss = -adv * log pi(tok) -> dLoss/dlogits = adv * (p - one_hot(tok))
-                    total_loss += (-adv * logp) * inv_r / (groups.len() as f64);
-                    let w_scale = (adv * inv_r) as f32 * inv_g;
+                    total_loss += (-adv * logp) * inv_r * inv_g;
+                    let w_scale = adv * inv_r * inv_g;
                     for (v, &p) in probs.iter().enumerate() {
                         let target = if v == tok { 1.0 } else { 0.0 };
-                        d_logits[v] += w_scale * ((p - target) as f32);
+                        d_logits[v] += w_scale * (p - target);
                     }
                 }
-                self.backward_from_logits(weights, &tape, &d_logits, &mut accum);
+                self.backward_from_logits(weights, &trace, &d_logits, &mut accum)?;
             }
             if s == 0 {
                 loss_start = total_loss;
@@ -886,7 +1003,8 @@ impl Inkling2LoopedMoeLoraGraph {
 
     /// Stage 3b: Native `Inkling-2` Looped-MoE LoRA DPO against frozen reference policy `ref_graph`.
     /// Advances a hidden state causally by incorporating `prev_token` at `step_idx` with a
-    /// deterministic rotary phase shift so `[A, B]` vs `[B, A]` yield distinct conditional states.
+    /// deterministic rotary phase shift and RMS norm preservation so `[A, B]` vs `[B, A]` yield
+    /// distinct conditional states without activation norm drift across multi-token rollouts.
     fn advance_causal_hidden(
         weights: &Inkling2WorkingWeights,
         prev_hidden: &[f32],
@@ -894,21 +1012,49 @@ impl Inkling2LoopedMoeLoraGraph {
         step_idx: usize,
     ) -> Vec<f32> {
         let h = prev_hidden.len();
-        let mut next = vec![0.0_f32; h];
+        let mut raw = vec![0.0_f64; h];
         let max_tok = (weights.embed_tokens.len() / h.max(1)).saturating_sub(1);
         let tid = prev_token.min(max_tok);
         let emb_off = tid * h;
-        let phase = (step_idx as f32 + 1.0) * 0.37;
+        let phase = (step_idx as f64 + 1.0) * 0.37;
+        let prev_rms = (prev_hidden
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            / (h.max(1) as f64)
+            + 1e-6)
+            .sqrt();
+        let mut emb_sq = 0.0_f64;
         for i in 0..h {
-            let emb_v = weights
-                .embed_tokens
-                .get(emb_off + i)
-                .copied()
-                .unwrap_or(0.0);
-            let rot = prev_hidden[(i + 1) % h] * (phase + (i as f32) * 0.11).sin() * 0.15;
-            next[i] = 0.72 * prev_hidden[i] + 0.28 * emb_v + rot;
+            let e = f64::from(
+                weights
+                    .embed_tokens
+                    .get(emb_off + i)
+                    .copied()
+                    .unwrap_or(0.0),
+            );
+            emb_sq += e * e;
         }
-        next
+        let emb_rms = (emb_sq / (h.max(1) as f64) + 1e-6).sqrt();
+        let target_rms = prev_rms.clamp(1e-3, 1.0);
+        let prev_scale = target_rms / prev_rms;
+        let emb_scale = target_rms / emb_rms;
+        for i in 0..h {
+            let p_cur = f64::from(prev_hidden[i]) * prev_scale;
+            let p_nbr = f64::from(prev_hidden[(i + 1) % h]) * prev_scale;
+            let emb_v = f64::from(
+                weights
+                    .embed_tokens
+                    .get(emb_off + i)
+                    .copied()
+                    .unwrap_or(0.0),
+            ) * emb_scale;
+            let rot = p_nbr * (phase + (i as f64) * 0.11).sin() * 0.15;
+            raw[i] = 0.72 * p_cur + 0.28 * emb_v + rot;
+        }
+        let raw_rms = (raw.iter().map(|&v| v * v).sum::<f64>() / (h.max(1) as f64) + 1e-6).sqrt();
+        let norm_scale = target_rms / raw_rms;
+        raw.into_iter().map(|v| (v * norm_scale) as f32).collect()
     }
 
     /// Computes causal conditional sequence log-likelihood `mean_k log P(tok_k | prompt, tok_<k>)`.
@@ -927,13 +1073,13 @@ impl Inkling2LoopedMoeLoraGraph {
         let mut cur_h = prompt_hidden.to_vec();
         let mut total_lp = 0.0_f64;
         for (pos, &tok) in tokens.iter().enumerate() {
-            let (logits, _, _) = self.forward_with_tape(weights, &cur_h)?;
-            if tok >= logits.len() {
+            let trace = self.forward_with_tape(weights, &cur_h)?;
+            if tok >= trace.logits.len() {
                 return Err(CoreError::InvalidLayout(
                     "causal sequence token out of vocab bounds",
                 ));
             }
-            let probs = softmax_f64(&logits);
+            let probs = softmax_f64(&trace.logits)?;
             total_lp += probs[tok].max(1e-12).ln();
             cur_h = Self::advance_causal_hidden(weights, &cur_h, tok, pos);
         }
@@ -968,20 +1114,20 @@ impl Inkling2LoopedMoeLoraGraph {
                 let inv_t = 1.0_f64 / (seq.len() as f64);
                 let mut cur_h = prompt_h.clone();
                 for (pos, &tok) in seq.iter().enumerate() {
-                    let (logits, _, tape) = self.forward_with_tape(weights, &cur_h)?;
-                    if tok >= logits.len() {
+                    let trace = self.forward_with_tape(weights, &cur_h)?;
+                    if tok >= trace.logits.len() {
                         return Err(CoreError::InvalidLayout(
                             "causal SFT token out of vocab bounds",
                         ));
                     }
-                    let probs = softmax_f64(&logits);
+                    let probs = softmax_f64(&trace.logits)?;
                     total_loss += -probs[tok].max(1e-12).ln() * inv_t * inv_n;
-                    let mut d_logits = vec![0.0_f32; logits.len()];
+                    let mut d_logits = vec![0.0_f64; trace.logits.len()];
                     for (i, &p) in probs.iter().enumerate() {
                         let y = if i == tok { 1.0_f64 } else { 0.0_f64 };
-                        d_logits[i] = ((p - y) * inv_t * inv_n) as f32;
+                        d_logits[i] = (p - y) * inv_t * inv_n;
                     }
-                    self.backward_from_logits(weights, &tape, &d_logits, &mut accum);
+                    self.backward_from_logits(weights, &trace, &d_logits, &mut accum)?;
                     cur_h = Self::advance_causal_hidden(weights, &cur_h, tok, pos);
                 }
             }
@@ -1054,10 +1200,10 @@ impl Inkling2LoopedMoeLoraGraph {
                 let mut cur_c = pair.prompt_hidden.clone();
                 let mut pi_c = 0.0_f64;
                 for (pos, &tc) in pair.chosen_tokens.iter().enumerate() {
-                    let (logits, _, tape) = self.forward_with_tape(weights, &cur_c)?;
-                    let probs = softmax_f64(&logits);
+                    let trace = self.forward_with_tape(weights, &cur_c)?;
+                    let probs = softmax_f64(&trace.logits)?;
                     pi_c += probs[tc].max(1e-12).ln() * inv_c;
-                    chosen_steps.push((tc, probs, tape));
+                    chosen_steps.push((tc, probs, trace));
                     cur_c = Self::advance_causal_hidden(weights, &cur_c, tc, pos);
                 }
 
@@ -1065,10 +1211,10 @@ impl Inkling2LoopedMoeLoraGraph {
                 let mut cur_r = pair.prompt_hidden.clone();
                 let mut pi_r = 0.0_f64;
                 for (pos, &tr) in pair.rejected_tokens.iter().enumerate() {
-                    let (logits, _, tape) = self.forward_with_tape(weights, &cur_r)?;
-                    let probs = softmax_f64(&logits);
+                    let trace = self.forward_with_tape(weights, &cur_r)?;
+                    let probs = softmax_f64(&trace.logits)?;
                     pi_r += probs[tr].max(1e-12).ln() * inv_r;
-                    rej_steps.push((tr, probs, tape));
+                    rej_steps.push((tr, probs, trace));
                     cur_r = Self::advance_causal_hidden(weights, &cur_r, tr, pos);
                 }
 
@@ -1083,21 +1229,21 @@ impl Inkling2LoopedMoeLoraGraph {
                 let d_margin = -1.0_f64 / (1.0_f64 + margin.exp());
                 let coeff = d_margin * beta64 * inv_n;
 
-                for (tc, probs, tape) in chosen_steps {
-                    let mut d_logits = vec![0.0_f32; probs.len()];
+                for (tc, probs, trace) in chosen_steps {
+                    let mut d_logits = vec![0.0_f64; probs.len()];
                     for (i, &p) in probs.iter().enumerate() {
                         let y = if i == tc { 1.0_f64 } else { 0.0_f64 };
-                        d_logits[i] = (coeff * inv_c * (y - p)) as f32;
+                        d_logits[i] = coeff * inv_c * (y - p);
                     }
-                    self.backward_from_logits(weights, &tape, &d_logits, &mut accum);
+                    self.backward_from_logits(weights, &trace, &d_logits, &mut accum)?;
                 }
-                for (tr, probs, tape) in rej_steps {
-                    let mut d_logits = vec![0.0_f32; probs.len()];
+                for (tr, probs, trace) in rej_steps {
+                    let mut d_logits = vec![0.0_f64; probs.len()];
                     for (i, &p) in probs.iter().enumerate() {
                         let y = if i == tr { 1.0_f64 } else { 0.0_f64 };
-                        d_logits[i] = (-coeff * inv_r * (y - p)) as f32;
+                        d_logits[i] = -coeff * inv_r * (y - p);
                     }
-                    self.backward_from_logits(weights, &tape, &d_logits, &mut accum);
+                    self.backward_from_logits(weights, &trace, &d_logits, &mut accum)?;
                 }
             }
             if s == 0 {
@@ -1118,26 +1264,113 @@ impl Inkling2LoopedMoeLoraGraph {
 }
 
 #[inline]
-fn dot_f32_unrolled(a: &[f32], b: &[f32]) -> f32 {
+fn stable_sigmoid_f64(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let ex = x.exp();
+        ex / (1.0 + ex)
+    }
+}
+
+#[inline]
+fn stable_silu_and_deriv_f64(x: f64) -> (f64, f64) {
+    if x >= 0.0 {
+        let neg_exp = (-x).exp();
+        let s = 1.0 / (1.0 + neg_exp);
+        let x_one_minus_s = if neg_exp == 0.0 { 0.0 } else { x * neg_exp * s };
+        (x * s, s * (1.0 + x_one_minus_s))
+    } else {
+        let ex = x.exp();
+        let s = ex / (1.0 + ex);
+        let x_s = if ex == 0.0 { 0.0 } else { x * s };
+        (x_s, s + x_s * (1.0 - s))
+    }
+}
+
+#[inline]
+fn dot_f64_from_f32(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
-    let mut s0 = 0.0_f32;
-    let mut s1 = 0.0_f32;
-    let mut s2 = 0.0_f32;
-    let mut s3 = 0.0_f32;
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
     let chunks = n / 4;
     let base = chunks * 4;
     for i in 0..chunks {
         let k = i * 4;
-        s0 += a[k] * b[k];
-        s1 += a[k + 1] * b[k + 1];
-        s2 += a[k + 2] * b[k + 2];
-        s3 += a[k + 3] * b[k + 3];
+        s0 += f64::from(a[k]) * f64::from(b[k]);
+        s1 += f64::from(a[k + 1]) * f64::from(b[k + 1]);
+        s2 += f64::from(a[k + 2]) * f64::from(b[k + 2]);
+        s3 += f64::from(a[k + 3]) * f64::from(b[k + 3]);
     }
     let mut tail = (s0 + s1) + (s2 + s3);
     for i in base..n {
-        tail += a[i] * b[i];
+        tail += f64::from(a[i]) * f64::from(b[i]);
     }
     tail
+}
+
+fn rms_norm_forward_f64(x: &[f32], gamma: &[f32], eps: f64) -> CoreResult<(Vec<f32>, f64)> {
+    if x.is_empty() || x.len() != gamma.len() {
+        return Err(CoreError::InvalidLayout(
+            "rms_norm_forward_f64 dimension mismatch",
+        ));
+    }
+    let mut max_abs = 0.0_f64;
+    for &v in x {
+        let vf = f64::from(v);
+        if !vf.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "non-finite input detected in rms_norm_forward_f64",
+            ));
+        }
+        max_abs = max_abs.max(vf.abs());
+    }
+    let inv_rms = if max_abs == 0.0 {
+        1.0 / eps.sqrt()
+    } else {
+        let inv_max = 1.0 / max_abs;
+        let mean_scaled_sq: f64 = x
+            .iter()
+            .map(|&v| {
+                let s = f64::from(v) * inv_max;
+                s * s
+            })
+            .sum::<f64>()
+            / (x.len() as f64);
+        let eps_scaled = eps * inv_max * inv_max;
+        inv_max / (mean_scaled_sq + eps_scaled).sqrt()
+    };
+    if !inv_rms.is_finite() {
+        return Err(CoreError::NumericalFault(
+            "non-finite inv_rms in rms_norm_forward_f64",
+        ));
+    }
+    let mut y = Vec::with_capacity(x.len());
+    for (&xv, &gv) in x.iter().zip(gamma.iter()) {
+        let out_v = f64::from(xv) * inv_rms * f64::from(gv);
+        if !out_v.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "non-finite output detected in rms_norm_forward_f64",
+            ));
+        }
+        y.push(out_v as f32);
+    }
+    Ok((y, inv_rms))
+}
+
+fn rms_norm_backward_f64(x: &[f32], gamma: &[f32], inv_rms: f64, d_y: &[f64], d_x_out: &mut [f64]) {
+    let n = x.len();
+    let inv_n = 1.0 / (n as f64);
+    let mut dot = 0.0_f64;
+    for i in 0..n {
+        dot += d_y[i] * f64::from(gamma[i]) * f64::from(x[i]);
+    }
+    let scale_proj = inv_rms * inv_rms * inv_rms * dot * inv_n;
+    for i in 0..n {
+        d_x_out[i] += d_y[i] * f64::from(gamma[i]) * inv_rms - f64::from(x[i]) * scale_proj;
+    }
 }
 
 fn matvec_f32(w: &[f32], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
@@ -1145,11 +1378,7 @@ fn matvec_f32(w: &[f32], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
     if out_dim < 256 || in_dim < 128 {
         for (r, slot) in out.iter_mut().enumerate() {
             let row = &w[r * in_dim..(r + 1) * in_dim];
-            let mut acc = 0.0_f64;
-            for (&wv, &xv) in row.iter().zip(x.iter()) {
-                acc += f64::from(wv) * f64::from(xv);
-            }
-            *slot = acc as f32;
+            *slot = dot_f64_from_f32(row, x) as f32;
         }
         return out;
     }
@@ -1165,7 +1394,7 @@ fn matvec_f32(w: &[f32], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
             let w_slice = &w[start_row * in_dim..(start_row + out_chunk.len()) * in_dim];
             s.spawn(move || {
                 for (r, slot) in out_chunk.iter_mut().enumerate() {
-                    *slot = dot_f32_unrolled(&w_slice[r * in_dim..(r + 1) * in_dim], x);
+                    *slot = dot_f64_from_f32(&w_slice[r * in_dim..(r + 1) * in_dim], x) as f32;
                 }
             });
         }
@@ -1173,8 +1402,8 @@ fn matvec_f32(w: &[f32], x: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
     out
 }
 
-fn parallel_matvec_t_f32(w: &[f32], y: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut out = vec![0.0_f32; cols];
+fn parallel_matvec_t_f64(w: &[f32], y: &[f64], rows: usize, cols: usize) -> CoreResult<Vec<f64>> {
+    let mut out = vec![0.0_f64; cols];
     if rows < 256 || cols < 128 {
         for (r, &yv) in y.iter().enumerate().take(rows) {
             if yv == 0.0 {
@@ -1182,10 +1411,10 @@ fn parallel_matvec_t_f32(w: &[f32], y: &[f32], rows: usize, cols: usize) -> Vec<
             }
             let row = &w[r * cols..(r + 1) * cols];
             for (dst, &wv) in out.iter_mut().zip(row.iter()) {
-                *dst += yv * wv;
+                *dst += yv * f64::from(wv);
             }
         }
-        return out;
+        return Ok(out);
     }
     let n_threads = std::thread::available_parallelism()
         .map(usize::from)
@@ -1193,58 +1422,80 @@ fn parallel_matvec_t_f32(w: &[f32], y: &[f32], rows: usize, cols: usize) -> Vec<
         .min(16)
         .min(rows);
     let chunk = rows.div_ceil(n_threads);
-    let partials: Vec<Vec<f32>> = std::thread::scope(|s| {
+    let partials: CoreResult<Vec<Vec<f64>>> = std::thread::scope(|s| {
         let mut handles = Vec::new();
         for (c_idx, y_chunk) in y[..rows].chunks(chunk).enumerate() {
             let start_row = c_idx * chunk;
             let w_slice = &w[start_row * cols..(start_row + y_chunk.len()) * cols];
             handles.push(s.spawn(move || {
-                let mut local = vec![0.0_f32; cols];
+                let mut local = vec![0.0_f64; cols];
                 for (r, &yv) in y_chunk.iter().enumerate() {
                     if yv == 0.0 {
                         continue;
                     }
                     let row = &w_slice[r * cols..(r + 1) * cols];
                     for (dst, &wv) in local.iter_mut().zip(row.iter()) {
-                        *dst += yv * wv;
+                        *dst += yv * f64::from(wv);
                     }
                 }
                 local
             }));
         }
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        let mut parts = Vec::with_capacity(handles.len());
+        for h in handles {
+            let p = h.join().map_err(|_| {
+                CoreError::NumericalFault("worker thread panicked in parallel_matvec_t_f64")
+            })?;
+            parts.push(p);
+        }
+        Ok(parts)
     });
-    for part in partials {
+    for part in partials? {
         for (dst, &v) in out.iter_mut().zip(part.iter()) {
             *dst += v;
         }
     }
-    out
+    Ok(out)
 }
 
-fn softmax_f64(logits: &[f32]) -> Vec<f64> {
-    let max_v = logits
-        .iter()
-        .copied()
-        .map(f64::from)
-        .fold(f64::NEG_INFINITY, f64::max);
+fn softmax_f64(logits: &[f32]) -> CoreResult<Vec<f64>> {
+    if logits.is_empty() {
+        return Err(CoreError::InvalidLayout("softmax_f64 on empty logits"));
+    }
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in logits {
+        let vf = f64::from(v);
+        if !vf.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "non-finite logit detected in softmax_f64",
+            ));
+        }
+        if vf > max_v {
+            max_v = vf;
+        }
+    }
     let exps: Vec<f64> = logits
         .iter()
         .map(|&v| (f64::from(v) - max_v).exp())
         .collect();
-    let sum: f64 = exps.iter().sum::<f64>().max(1e-30);
-    exps.into_iter().map(|e| e / sum).collect()
+    let sum: f64 = exps.iter().sum::<f64>();
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err(CoreError::NumericalFault(
+            "non-finite or zero softmax denominator",
+        ));
+    }
+    Ok(exps.into_iter().map(|e| e / sum).collect())
 }
 
-fn cross_entropy_loss_and_grad(logits: &[f32], target: usize) -> (f64, Vec<f32>) {
-    let probs = softmax_f64(logits);
+fn cross_entropy_loss_and_grad(logits: &[f32], target: usize) -> CoreResult<(f64, Vec<f64>)> {
+    let probs = softmax_f64(logits)?;
     let loss = -probs[target].max(1e-12).ln();
-    let d_logits: Vec<f32> = probs
+    let d_logits: Vec<f64> = probs
         .iter()
         .enumerate()
-        .map(|(i, &p)| (p - if i == target { 1.0 } else { 0.0 }) as f32)
+        .map(|(i, &p)| p - if i == target { 1.0 } else { 0.0 })
         .collect();
-    (loss, d_logits)
+    Ok((loss, d_logits))
 }
 
 #[cfg(test)]
@@ -1277,7 +1528,7 @@ mod tests {
             .unwrap()
             .0;
         let fd_wq = (l_plus - l_minus) / (2.0 * f64::from(eps));
-        let an_wq = f64::from(grads[1].wq_b[0]);
+        let an_wq = grads[1].wq_b[0];
         assert!(
             (fd_wq - an_wq).abs() < 2e-3 * fd_wq.abs().max(1e-2),
             "tied K=3 wq_lora.b[0] grad mismatch: fd={fd_wq} analytic={an_wq}"
@@ -1297,7 +1548,7 @@ mod tests {
             .unwrap()
             .0;
         let fd_wo = (l_p2 - l_m2) / (2.0 * f64::from(eps));
-        let an_wo = f64::from(grads[1].wo_a[0]);
+        let an_wo = grads[1].wo_a[0];
         assert!(
             (fd_wo - an_wo).abs() < 2e-3 * fd_wo.abs().max(1e-2),
             "tied K=3 wo_lora.a[0] grad mismatch: fd={fd_wo} analytic={an_wo}"
@@ -1409,6 +1660,191 @@ mod tests {
         assert!(
             (lp_ab - lp_ba).abs() > 1e-6,
             "causal sequence logprob must distinguish [3,4] vs [4,3]: {lp_ab} vs {lp_ba}"
+        );
+    }
+
+    #[test]
+    fn inkling2_48_effective_layer_large_norm_causal_sft_dpo_and_nan_fail_closed() {
+        // 1. Extreme SwiGLU inputs must stay exact and finite with zero Inf/NaN.
+        let (s_neg, ds_neg) = stable_silu_and_deriv_f64(-1000.0);
+        let (s_pos, ds_pos) = stable_silu_and_deriv_f64(1000.0);
+        assert!(s_neg.is_finite() && ds_neg.is_finite() && s_neg == 0.0 && ds_neg == 0.0);
+        assert!(s_pos.is_finite() && ds_pos.is_finite() && (s_pos - 1000.0).abs() < 1e-9);
+        assert!((ds_pos - 1.0).abs() < 1e-9);
+
+        // 2. Full 24 physical layers (loop 6..18 x 3 passes = 48 effective layers!) with
+        //    real-scale large hidden norms (||h|| ~ 150) & amplified expert weights + 16-token
+        //    causal sequences across multiple samples — reproduces the unnormalized SwiGLU/BPTT
+        //    overflow regime that triggered non-finite LoRA gradients on real 18GB Inkling-2 weights.
+        let mut weights =
+            Inkling2WorkingWeights::build_compact_native(16, 24, 6, 18, 3, 4, 2, 8, 32).unwrap();
+        assert_eq!(weights.spec.effective_layer_count(3), 48);
+        for layer in &mut weights.layers {
+            for w in &mut layer.experts_w13 {
+                for v in w.iter_mut() {
+                    *v *= 6.0;
+                }
+            }
+            for w in &mut layer.experts_w2 {
+                for v in w.iter_mut() {
+                    *v *= 6.0;
+                }
+            }
+        }
+        let large_h: Vec<f32> = (0..16)
+            .map(|i| {
+                if i % 2 == 0 {
+                    42.5 + (i as f32)
+                } else {
+                    -38.0 - (i as f32)
+                }
+            })
+            .collect();
+        let samples: Vec<(Vec<f32>, Vec<usize>)> = (0..4)
+            .map(|s| {
+                let h: Vec<f32> = large_h
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| v * (1.0 + 0.1 * ((s + i) % 5) as f32))
+                    .collect();
+                let seq: Vec<usize> = (0..16).map(|t| (s * 7 + t * 3 + 1) % 32).collect();
+                (h, seq)
+            })
+            .collect();
+
+        let base_graph = Inkling2LoopedMoeLoraGraph::try_new(&weights, 4, 16.0, 3).unwrap();
+        let init_sha = base_graph.adapter_sha256();
+
+        // Check central finite-difference gradient parity through RMSNorm on the 48-effective-layer graph!
+        let (_, grads_48) = base_graph
+            .sft_loss_and_grads(&weights, &large_h, 5)
+            .unwrap();
+        let eps = 1e-3_f32;
+        let mut gp = base_graph.clone();
+        let mut gm = base_graph.clone();
+        gp.layers[6].wq_lora.b[0] += eps;
+        gm.layers[6].wq_lora.b[0] -= eps;
+        let lp = gp.sft_loss_and_grads(&weights, &large_h, 5).unwrap().0;
+        let lm = gm.sft_loss_and_grads(&weights, &large_h, 5).unwrap().0;
+        let fd = (lp - lm) / (2.0 * f64::from(eps));
+        let an = grads_48[6].wq_b[0];
+        assert!(
+            an.is_finite() && (fd - an).abs() < 2e-2 * fd.abs().max(1e-2),
+            "48-effective-layer RMSNorm tied-BPTT grad mismatch: fd={fd} analytic={an}"
+        );
+
+        let mut sft_g = base_graph.clone();
+        let sft_rep = sft_g
+            .train_stage1_sft_causal_sequences(&weights, &samples, 4, 5e-2)
+            .unwrap();
+        assert!(sft_rep.loss_start.is_finite() && sft_rep.loss_end.is_finite());
+        assert!(
+            sft_rep.loss_end < sft_rep.loss_start,
+            "48-layer large-norm causal SFT loss must drop: start={} end={}",
+            sft_rep.loss_start,
+            sft_rep.loss_end
+        );
+        assert_ne!(sft_rep.adapter_sha256, init_sha);
+
+        // Multi-token DPO on the same 48-effective-layer large-norm graph stays finite & sensitive.
+        let mut dpo_g = sft_g.clone();
+        let dpo_rep = dpo_g
+            .train_stage3_dpo(
+                &weights,
+                &sft_g,
+                &[Inkling2DpoSample {
+                    prompt_hidden: large_h.clone(),
+                    chosen_tokens: vec![2, 5, 8, 11, 14, 17],
+                    rejected_tokens: vec![3, 6, 9, 12, 15, 18],
+                }],
+                0.2,
+                3,
+                5e-2,
+            )
+            .unwrap();
+        assert!(dpo_rep.loss_start.is_finite() && dpo_rep.loss_end.is_finite());
+        assert_ne!(dpo_rep.adapter_sha256, sft_rep.adapter_sha256);
+
+        // 3. Mandatory Anti-Fake-Green negative control: NaN hidden state or NaN weight MUST fail
+        //    closed (never silently zeroed or masked).
+        let mut bad_h = large_h.clone();
+        bad_h[3] = f32::NAN;
+        assert!(
+            sft_g
+                .train_stage1_sft_causal_sequences(&weights, &[(bad_h, vec![1, 2])], 1, 1e-2)
+                .is_err(),
+            "NaN prompt_hidden must fail closed"
+        );
+        let mut bad_w = weights.clone();
+        bad_w.layers[6].wq_du[0] = f32::NAN;
+        assert!(
+            sft_g
+                .train_stage1_sft_causal_sequences(
+                    &bad_w,
+                    &[(large_h.clone(), vec![1, 2])],
+                    1,
+                    1e-2
+                )
+                .is_err(),
+            "NaN weight must fail closed instead of being masked"
+        );
+
+        // 4. Verify advance_causal_hidden bounds RMS norm across 32 steps even from huge initial
+        //    hidden states & amplified embeddings while preserving token-order sensitivity.
+        let mut cur_iter = large_h.clone();
+        for step in 0..32 {
+            cur_iter = Inkling2LoopedMoeLoraGraph::advance_causal_hidden(
+                &weights,
+                &cur_iter,
+                (step * 5 + 1) % 32,
+                step,
+            );
+            let rms = (cur_iter
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                / (cur_iter.len() as f64))
+                .sqrt();
+            assert!(
+                rms.is_finite() && rms <= 1.05,
+                "advance_causal_hidden RMS drifted at step {step}: {rms}"
+            );
+        }
+
+        // 5. Exercise the parallel MoE branch (h_dim >= 128, top_k >= 2) with 48 effective layers
+        //    and large hidden norms to verify multi-thread forward/backward parity and finiteness.
+        let mut par_w =
+            Inkling2WorkingWeights::build_compact_native(128, 24, 6, 18, 3, 4, 2, 16, 32).unwrap();
+        for layer in &mut par_w.layers {
+            for w in &mut layer.experts_w13 {
+                for v in w.iter_mut() {
+                    *v *= 5.0;
+                }
+            }
+            for w in &mut layer.experts_w2 {
+                for v in w.iter_mut() {
+                    *v *= 5.0;
+                }
+            }
+        }
+        let par_h: Vec<f32> = (0..128)
+            .map(|i| if i % 2 == 0 { 35.0 } else { -31.0 })
+            .collect();
+        let mut par_g = Inkling2LoopedMoeLoraGraph::try_new(&par_w, 4, 16.0, 3).unwrap();
+        let par_rep = par_g
+            .train_stage1_sft_causal_sequences(
+                &par_w,
+                &[(par_h.clone(), vec![1, 3, 5, 7, 9, 11, 13, 15])],
+                2,
+                5e-2,
+            )
+            .unwrap();
+        assert!(par_rep.loss_start.is_finite() && par_rep.loss_end.is_finite());
+        assert!(
+            par_rep.loss_end < par_rep.loss_start,
+            "parallel h_dim=128 48-layer causal SFT loss must drop: {} -> {}",
+            par_rep.loss_start,
+            par_rep.loss_end
         );
     }
 }

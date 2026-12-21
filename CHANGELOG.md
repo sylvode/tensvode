@@ -2,13 +2,22 @@
 
 All notable changes to Tensvode are documented in this file.
 
+## [0.6.3] - Unreleased
+
+### Fixed
+
+- Fixed non-finite gradient overflow (`non-finite LoRA gradient detected in apply_grads`) during real-weight 48-effective-layer multi-token causal SFT and DPO in `trainer/trainer-cli/src/inkling2_looped_moe_lora.rs`:
+  - Applied per-layer `attn_norm`, `mlp_norm`, and `final_norm` RMSNorm forward passes with exact analytical `f64` VJP backpropagation in `forward_with_tape` and `backward_from_logits`.
+  - Upgraded `LayerLoraGrad`, backward residual/router/expert accumulation, and overflow-safe max-scaled global L2 norm clipping to `f64`, with numerically stable `f64` `sigmoid`/`silu` across both sequential and parallel (`h_dim >= 128`) MoE paths, removing silent NaN masking in favor of strict fail-closed error propagation.
+  - Added RMS norm preservation to `advance_causal_hidden` so multi-token causal rollouts maintain bounded activation norms while preserving token-order sensitivity (`[A, B]` vs `[B, A]`), backed by 48-effective-layer large-norm and `NaN` fail-closed regression tests.
+
 ## [0.6.2] - Unreleased
 
 ### Added
 
 - **End-to-End `tv bench math` Verification Runner & Cross-Language Rust-vs-Oracle Gate**:
   - Replaced pre-F01 scaffolding in `cli-bench` with real `tv bench math freeze`, `tv bench math emit-vectors`, `tv bench math verify` (`V01..V12`), and tamper-evident sealed receipt archives (`identity.json`, `command.txt`, `observations.jsonl`, `stdout.log`, `stderr.log`, `verdict.json`, `math_checksums.txt`), failing closed with `InvalidReference` on any archive mutation and honestly marking absent hardware targets (`V06`/`V08`/`V09`/`V10`/`V11`) as `BLOCKED`.
-  - Added compiled Rust kernel vector emission (`engine-builder/src/math_vectors.rs`, re-exported via `engine-sdk`) paired with independent high-precision Python `Decimal(80)`/`Fraction`/analytic cross-verification (`tests/math/verify_rust_vs_oracle.py`) covering 15 kernel families (`D01..D24`) plus 10 mandatory perturbation negative controls.
+  - Added compiled Rust kernel vector emission (`engine-builder/src/math_vectors.rs`, `cli-bench/src/math_vectors_infer.rs`, and `trainer-cli/src/math_vectors_train.rs`) paired with independent high-precision Python `Decimal(80)`/`Fraction`/analytic cross-verification (`tests/math/verify_rust_vs_oracle.py`) covering all 24 canonical directions (`D01..D24`) plus 14 mandatory perturbation negative controls.
   - Added three self-contained, zero-`sorry`, zero-extra-axiom Lean `4.36.0` proofs (`formal/tv/TVStateTickCAS.lean`, `formal/tv/TVQuantBudget.lean`, `formal/tv/TVGradNorm.lean`), bringing local `leanchecker`-verified proofs to 6 while preserving honest `source_checked_only` boundaries on external Mathlib/PaperLib entries and zero Lean runtime dependency in binaries.
   - Wired permanent `math-verification` job into `.github/workflows/ci.yml`.
 

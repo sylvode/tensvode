@@ -1200,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-autodiff-check"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-autodiff-core",
  "tensvode-core-error",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-autodiff-checkpoint"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-autodiff-tape",
  "tensvode-core-error",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-autodiff-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-autodiff-checkpoint",
  "tensvode-autodiff-grad",
@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-autodiff-grad"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-autodiff-tape",
  "tensvode-core-error",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-autodiff-higher"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-autodiff-grad",
  "tensvode-autodiff-tape",
@@ -1257,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-autodiff-nn"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-autodiff-grad",
  "tensvode-autodiff-ops",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-autodiff-ops"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-autodiff-grad",
  "tensvode-autodiff-tape",
@@ -1279,7 +1279,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-autodiff-recurrent"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-autodiff-grad",
  "tensvode-autodiff-tape",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-autodiff-tape"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-config",
  "tensvode-core-dtype",
@@ -1301,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-backend-buffer"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-device",
  "tensvode-core-dtype",
@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-backend-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-buffer",
  "tensvode-backend-device",
@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-backend-device"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-backend-dispatch"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-backend-event"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-backend-intel"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-backend-memory"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-buffer",
  "tensvode-backend-event",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-backend-rocm"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-backend-vulkan"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -1403,7 +1403,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-backend-wgpu"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-bench-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1426,7 +1426,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-bench-correctness"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-bench-kernel"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-bench-core",
  "tensvode-core-dtype",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-bench-memory"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-buffer",
  "tensvode-backend-event",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-bench-model"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-bench-core",
  "tensvode-core-error",
@@ -1487,7 +1487,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-bench-report"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-bench-runtime"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1513,7 +1513,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-bench-tensor"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-bench-core",
  "tensvode-core-dtype",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cann-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-buffer",
  "tensvode-backend-core",
@@ -1541,7 +1541,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cli-bench"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cli-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cli-infer"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -1630,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cli-inspect"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1640,7 +1640,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cli-model"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1652,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-core-config"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-core-dtype"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bytemuck",
  "half",
@@ -1670,14 +1670,14 @@ dependencies = [
 
 [[package]]
 name = "tensvode-core-error"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-types",
 ]
 
 [[package]]
 name = "tensvode-core-shape"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-core-tensor"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-core-tracing"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-core-traits"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -1713,11 +1713,11 @@ dependencies = [
 
 [[package]]
 name = "tensvode-core-types"
-version = "0.6.2"
+version = "0.6.3"
 
 [[package]]
 name = "tensvode-cpu-avx2"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1726,7 +1726,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cpu-avx512"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cpu-bench"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-bench-core",
  "tensvode-core-dtype",
@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cpu-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-buffer",
  "tensvode-backend-core",
@@ -1772,7 +1772,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cpu-matmul"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "matrixmultiply",
  "tensvode-core-dtype",
@@ -1786,7 +1786,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cpu-neon"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1795,7 +1795,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cpu-quant"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cpu-scalar"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -1818,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cpu-simd"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1830,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cpu-threadpool"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1838,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-attention"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-shape",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-bench"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-event",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-buffer"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-buffer",
  "tensvode-core-error",
@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-buffer",
  "tensvode-backend-core",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-device"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cudarc",
  "libloading",
@@ -1913,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-fusion"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-shape",
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-graph"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-event",
  "tensvode-backend-memory",
@@ -1935,7 +1935,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-kernels"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -1946,7 +1946,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-matmul"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1955,7 +1955,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-memory"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-event",
  "tensvode-backend-memory",
@@ -1968,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-planner"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-shape",
@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-quant"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -1991,7 +1991,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-cuda-stream"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-event",
  "tensvode-core-error",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-dataset-cache"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2010,7 +2010,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-dataset-collate"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-shape",
@@ -2020,7 +2020,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-dataset-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2028,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-dataset-jsonl"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2037,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-dataset-manifest"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2046,7 +2046,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-dataset-parquet"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2055,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-dataset-prefetch"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2065,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-dataset-sampler"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-dataset-security"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-dataset-tokenize"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-traits",
@@ -2093,7 +2093,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-dataset-validate"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-ar"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-traits",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-commit"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2127,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2137,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-dflash"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-error",
@@ -2149,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-grammar"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-traits",
@@ -2159,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-logits"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-traits",
@@ -2169,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-mtp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -2183,7 +2183,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-prefill"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -2198,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-sampling"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "rand_chacha",
  "rand_core 0.9.5",
@@ -2212,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-speculative"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-stream"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-traits",
@@ -2234,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-decode-verify"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distillation-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2256,7 +2256,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distillation-draft"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2265,7 +2265,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distillation-feature"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distillation-kl"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distillation-offline"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distillation-online"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2302,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distillation-prune"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distributed-barrier"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2320,7 +2320,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distributed-ccl"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distributed-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2338,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distributed-cp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2347,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distributed-ddp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2357,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distributed-elastic"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2366,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distributed-hccl"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-cann-core",
  "tensvode-core-error",
@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distributed-nccl"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "cudarc",
  "libloading",
@@ -2388,7 +2388,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distributed-tp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-distributed-zero"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2406,7 +2406,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-engine-android"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "jni-sys",
  "tensvode-core-error",
@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-engine-builder"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2463,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-engine-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-error",
@@ -2481,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-engine-ffi"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-engine-ios"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -2507,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-engine-plan"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-config",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-engine-registry"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -2541,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-engine-sdk"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -2563,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-export-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2580,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-export-gguf"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -2590,7 +2590,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-export-layout"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -2602,7 +2602,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-export-manifest"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2612,7 +2612,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-export-qat"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -2622,7 +2622,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-export-quantize"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -2632,7 +2632,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-export-safetensors"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "safetensors",
  "tensvode-core-error",
@@ -2641,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-export-strip"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2650,7 +2650,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-export-verify"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2662,7 +2662,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-finetune-adapter"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2672,7 +2672,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-finetune-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-finetune-lora"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2692,7 +2692,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-finetune-merge"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-finetune-preference"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2712,7 +2712,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-finetune-qlora"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-finetune-sft"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-kv-arena"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-event",
  "tensvode-backend-memory",
@@ -2743,7 +2743,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-kv-bench"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-event",
  "tensvode-bench-core",
@@ -2760,7 +2760,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-kv-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-event",
  "tensvode-core-dtype",
@@ -2772,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-kv-eviction"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2782,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-kv-index"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2792,7 +2792,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-kv-persist"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "chacha20poly1305",
  "tensvode-backend-event",
@@ -2806,7 +2806,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-kv-radix"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-event",
  "tensvode-core-error",
@@ -2818,7 +2818,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-kv-scheduler"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-event",
  "tensvode-backend-memory",
@@ -2833,7 +2833,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-kv-simd"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -2843,7 +2843,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-loader-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-buffer",
  "tensvode-backend-memory",
@@ -2862,7 +2862,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-loader-gguf"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -2873,7 +2873,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-loader-layout"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-buffer",
  "tensvode-core-dtype",
@@ -2884,7 +2884,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-loader-manifest"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "ed25519-dalek",
  "hkdf",
@@ -2897,7 +2897,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-loader-mmap"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "memmap2",
  "tensvode-core-error",
@@ -2907,7 +2907,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-loader-quant"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-loader-safetensors"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "safetensors",
  "tensvode-core-dtype",
@@ -2927,7 +2927,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-loader-tokenizer"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -2939,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-loader-validate"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2949,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-loader-weights"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -2960,7 +2960,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-attention"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-shape",
@@ -2970,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-bench"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-bench-core",
@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-buffer"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -2999,7 +2999,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-calibration"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3008,7 +3008,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-command"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -3021,7 +3021,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-buffer",
  "tensvode-backend-core",
@@ -3045,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-device"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-fusion"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-shape",
@@ -3068,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-kernels"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-matmul"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3091,7 +3091,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-memory"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-event",
  "tensvode-backend-memory",
@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-planner"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-shape",
@@ -3115,7 +3115,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-metal-quant"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -3125,7 +3125,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-activation"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-error",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-attention"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-error",
@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-config"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3160,7 +3160,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-dtype",
@@ -3183,7 +3183,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-embedding"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -3195,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-ffn"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -3209,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-graph"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-dtype",
@@ -3220,7 +3220,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-head"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-config",
@@ -3234,7 +3234,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-ir"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-config",
@@ -3249,7 +3249,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-linear"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -3261,7 +3261,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-moe"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -3275,7 +3275,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-norm"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-error",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-recurrent"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-error",
@@ -3296,7 +3296,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-registry"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3306,7 +3306,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-rope"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-core-error",
@@ -3317,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-model-state"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3327,7 +3327,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-optimizer-adamw"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3336,7 +3336,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-optimizer-clip"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3345,7 +3345,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-optimizer-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-optimizer-lion"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3362,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-optimizer-muon"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3371,7 +3371,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-optimizer-quant"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3380,7 +3380,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-optimizer-schedule"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3388,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-optimizer-sgd"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3397,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-optimizer-state"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3406,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-bench"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "rand_chacha",
  "rand_core 0.9.5",
@@ -3427,7 +3427,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-calibration"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3440,7 +3440,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-codec"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "half",
  "tensvode-core-dtype",
@@ -3450,7 +3450,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "sha2",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-ir"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3472,7 +3472,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-lowering"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-ops"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "sha2",
  "tensvode-core-dtype",
@@ -3501,7 +3501,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-pack"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -3516,7 +3516,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-planner"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3529,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-recovery"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3546,7 +3546,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-residual"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "sha2",
  "tensvode-core-error",
@@ -3556,7 +3556,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-transform"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "rand_chacha",
  "rand_core 0.9.5",
@@ -3567,7 +3567,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-quant-vector"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "rand_chacha",
  "rand_core 0.9.5",
@@ -3580,7 +3580,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-admission"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3590,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-batch"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-shape",
@@ -3600,7 +3600,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-cancel"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3608,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-event",
@@ -3630,7 +3630,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-executor"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-core",
  "tensvode-backend-device",
@@ -3658,7 +3658,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-lifecycle"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-event",
  "tensvode-backend-memory",
@@ -3671,7 +3671,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-metrics"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3679,7 +3679,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-queue"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3689,7 +3689,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-request"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3698,7 +3698,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-resource"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-backend-memory",
  "tensvode-core-error",
@@ -3707,7 +3707,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-scheduler"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3722,7 +3722,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-sequence"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3735,7 +3735,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-session"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3744,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-runtime-worker"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3757,7 +3757,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-server-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "tensvode-core-error",
@@ -3766,7 +3766,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-server-quic"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bytes",
  "quinn",
@@ -3786,7 +3786,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-server-stream"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "hmac",
  "serde",
@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-server-ws"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3812,7 +3812,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-amp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3821,7 +3821,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-checkpoint"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3834,7 +3834,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-cli"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -3905,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-config"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
@@ -3914,7 +3914,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3925,7 +3925,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-earlystop"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3933,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-eval"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3941,7 +3941,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-loop"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-autodiff-core",
  "tensvode-core-error",
@@ -3967,7 +3967,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-loss"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3977,7 +3977,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-metrics"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3985,7 +3985,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-profiler"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3993,7 +3993,7 @@ dependencies = [
 
 [[package]]
 name = "tensvode-trainer-rng"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
