@@ -284,7 +284,7 @@ fn extract_forecast_hidden(
                     .ok_or(CoreError::Unsupported("missing fused Inkling2 runtime"))?;
                 let out = ink2.extract_loop1_hidden_with_zone_a(&[], prompt_text)?;
                 let dev = if out.used_resident_gpu {
-                    "cuda-resident"
+                    ink2.causal_decode_device()
                 } else {
                     "cpu"
                 };

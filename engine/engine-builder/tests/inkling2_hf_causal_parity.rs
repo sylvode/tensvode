@@ -850,7 +850,10 @@ fn causal_decode_session_matches_gguf_engine_logits_and_passes_3way_ablation() {
     let rt = Inkling2FusedRuntime::open_tvqpack_dir(&tvq_dir).unwrap();
     assert_eq!(rt.parent_reads(), 0);
     assert!(
-        matches!(rt.causal_decode_device(), "cpu" | "cuda-resident"),
+        matches!(
+            rt.causal_decode_device(),
+            "cpu" | "cuda-resident" | "metal-resident"
+        ),
         "unexpected causal_decode_device: {}",
         rt.causal_decode_device()
     );

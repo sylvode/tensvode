@@ -1041,13 +1041,68 @@ mod tests {
             "causal ablation failed: {ablation:?}"
         );
 
-        // 6. Loop-1 decision hidden matches real causal Loop-1 H1 (not order-colliding mean proxy),
-        //    while the explicit proxy path remains available and labeled `proxy_mean`.
-        let (l1_hidden, _) = ink2.extract_loop1_decision_hidden(prompt).unwrap();
+        // 6. Loop-1 decision hidden matches real causal Loop-1 H1 (not order-colliding mean proxy)
+        //    on the mounted execution device: bit-exact on CPU, and explicit FP32 parity tolerance
+        //    (<= 2e-3) + GPU-vs-CPU reference check + mandatory perturbation negative control when
+        //    running GPU-resident (CUDA or Apple Silicon Metal).
+        let (l1_hidden, used_gpu) = ink2.extract_loop1_decision_hidden(prompt).unwrap();
         let fwd_causal = ink2
             .forward_fused_logits_with_mode(prompt, Inkling2WritebackEvalMode::TrainedEmbedded)
             .unwrap();
-        assert_eq!(l1_hidden, fwd_causal.loop1_hidden);
+        let decode_dev = ink2.causal_decode_device();
+        let is_gpu_resident = decode_dev != "cpu";
+        assert_eq!(
+            used_gpu, is_gpu_resident,
+            "extract_loop1_decision_hidden gpu_resident_hidden must match causal_decode_device={decode_dev}"
+        );
+        let check_fp32_parity = |lhs: &[f32], rhs: &[f32], tol: f32| -> CoreResult<f32> {
+            if lhs.len() != rhs.len() || lhs.is_empty() {
+                return Err(CoreError::InvalidLayout(
+                    "FP32 parity vector length mismatch",
+                ));
+            }
+            let mut max_diff = 0.0_f32;
+            for (&a, &b) in lhs.iter().zip(rhs.iter()) {
+                if !a.is_finite() || !b.is_finite() {
+                    return Err(CoreError::NumericalFault(
+                        "non-finite value in FP32 parity check",
+                    ));
+                }
+                let d = (a - b).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+            }
+            if max_diff > tol {
+                return Err(CoreError::NumericalFault(
+                    "FP32 parity drift exceeded explicit tolerance",
+                ));
+            }
+            Ok(max_diff)
+        };
+        if is_gpu_resident {
+            let max_dev_diff = check_fp32_parity(&l1_hidden, &fwd_causal.loop1_hidden, 2e-3)
+                .expect(
+                    "GPU-resident Loop-1 hidden must match full causal loop1_hidden within 2e-3",
+                );
+            assert!(max_dev_diff <= 2e-3);
+            let cpu_ref_h = ink2.extract_loop1_decision_hidden_cpu_ref(prompt).unwrap();
+            let max_gpu_cpu_diff = check_fp32_parity(&l1_hidden, &cpu_ref_h, 2e-3)
+                .expect("GPU-resident Loop-1 hidden must match CPU FP32 reference within 2e-3");
+            assert!(max_gpu_cpu_diff <= 2e-3);
+        } else {
+            assert_eq!(
+                l1_hidden, fwd_causal.loop1_hidden,
+                "CPU-vs-CPU Loop-1 hidden must remain bit-exact"
+            );
+        }
+        // Mandatory negative control: genuine drift (> 2e-3) MUST fail parity check loudly!
+        let mut drifted = fwd_causal.loop1_hidden.clone();
+        drifted[0] += 5e-3_f32;
+        assert!(
+            check_fp32_parity(&l1_hidden, &drifted, 2e-3).is_err(),
+            "FP32 parity check must reject genuine +5e-3 drift"
+        );
         let proxy_out = ink2.extract_loop1_proxy_mean(&toks).unwrap();
         assert_eq!(proxy_out.feature_mode, "proxy_mean");
         let h0 = embed_inkling2_token_mean(ink2.weights(), &toks);

@@ -4,8 +4,8 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -434,12 +434,14 @@ pub fn is_inkling2_fused_tvqpack_dir(dir: &Path) -> bool {
 /// opened strictly from a standalone `TVQPACK` directory (`parent_reads == 0`).
 pub struct Inkling2FusedRuntime {
     package_dir: PathBuf,
-    weights: Inkling2WorkingWeights,
+    weights: Arc<Inkling2WorkingWeights>,
     tokenizer: Option<HfJsonTokenizer>,
     #[cfg(feature = "cuda")]
     cuda_loop1: Option<Mutex<tensvode_cuda_core::CudaInkling2Loop1Resident>>,
     #[cfg(feature = "cuda")]
     cuda_causal: Option<Mutex<tensvode_cuda_core::CudaInkling2CausalResident>>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    metal_causal: Option<Mutex<crate::inkling2_fused_metal::MetalInkling2CausalResident>>,
     embedded_head: Option<JevMoRDecisionHead>,
     embedded_head_sha256: Option<String>,
     embedded_writeback: Option<ZeroInitGatedWritebackModule>,
@@ -659,9 +661,17 @@ impl Inkling2FusedRuntime {
             }
         };
 
+        let weights = Arc::new(weights);
+
         #[cfg(feature = "cuda")]
         let cuda_causal =
             crate::inkling2_fused_cuda::try_build_cuda_causal_resident(&weights)?.map(Mutex::new);
+
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let metal_causal = crate::inkling2_fused_metal::MetalInkling2CausalResident::try_build(
+            Arc::clone(&weights),
+        )?
+        .map(Mutex::new);
 
         let manifest_sha256 = sha256_hex(&manifest_bytes);
         let ssd_fp = format!("inkling2_tvqpack:{actual_payload_sha}:{manifest_sha256}");
@@ -675,6 +685,8 @@ impl Inkling2FusedRuntime {
             cuda_loop1,
             #[cfg(feature = "cuda")]
             cuda_causal,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            metal_causal,
             embedded_head,
             embedded_head_sha256,
             embedded_writeback,
@@ -792,12 +804,16 @@ impl Inkling2FusedRuntime {
         "tvqpack-inkling2-fused"
     }
 
-    /// Explicit non-silent causal decode execution device (`"cuda-resident"` vs `"cpu"`).
+    /// Explicit non-silent causal decode execution device (`"cuda-resident"`, `"metal-resident"`, or `"cpu"`).
     #[must_use]
     pub fn causal_decode_device(&self) -> &'static str {
         #[cfg(feature = "cuda")]
         if self.cuda_causal.is_some() {
             return "cuda-resident";
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if self.metal_causal.is_some() {
+            return "metal-resident";
         }
         "cpu"
     }
@@ -819,16 +835,45 @@ impl Inkling2FusedRuntime {
     /// Returns the explicit capability declaration for this fused runtime (`J22`).
     #[must_use]
     pub fn backend_capabilities(&self) -> Inkling2BackendCapabilities {
-        #[cfg(feature = "cuda")]
-        let (res_l1, res_dec) = (self.cuda_loop1.is_some(), self.cuda_causal.is_some());
-        #[cfg(not(feature = "cuda"))]
-        let (res_l1, res_dec) = (false, false);
+        let cuda_l1 = {
+            #[cfg(feature = "cuda")]
+            {
+                self.cuda_causal.is_some() || self.cuda_loop1.is_some()
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                false
+            }
+        };
+        let cuda_dec = {
+            #[cfg(feature = "cuda")]
+            {
+                self.cuda_causal.is_some()
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                false
+            }
+        };
+        let metal_res = {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            {
+                self.metal_causal.is_some()
+            }
+            #[cfg(not(all(feature = "metal", target_os = "macos")))]
+            {
+                false
+            }
+        };
+        let res_l1 = cuda_l1 || metal_res;
+        let res_dec = cuda_dec || metal_res;
+        let backend_kind = match self.causal_decode_device() {
+            "cuda-resident" => "cuda-resident-tvqpack",
+            "metal-resident" => "metal-resident-tvqpack",
+            _ => "cpu-tvqpack",
+        };
         Inkling2BackendCapabilities {
-            backend_kind: if res_dec {
-                "cuda-resident-tvqpack".to_string()
-            } else {
-                "cpu-tvqpack".to_string()
-            },
+            backend_kind: backend_kind.to_string(),
             causal_loop1_h1: true,
             resident_gpu_loop1: res_l1,
             resident_gpu_causal_decode: res_dec,
@@ -867,6 +912,42 @@ impl Inkling2FusedRuntime {
         next as u64
     }
 
+    /// Steps one causal Loop-1 token through the mounted resident GPU accelerator (CUDA or Apple
+    /// Silicon Metal) fail-closed, returning `(hidden, used_resident_gpu)`. Never silently falls
+    /// back to CPU on GPU error.
+    fn step_loop1_with_resident_device(
+        &self,
+        sess: &mut Inkling2CausalDecodeSession,
+        tok: u32,
+    ) -> CoreResult<(Vec<f32>, bool)> {
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu_mtx) = self.cuda_causal {
+            let mut gpu = gpu_mtx
+                .lock()
+                .map_err(|_| CoreError::Config("CUDA causal Loop-1 mutex poisoned"))?;
+            let h = sess.step_token_loop1_only_with_accel(
+                &self.weights,
+                tok,
+                Some(&mut *gpu as &mut dyn Inkling2CausalComputeAccel),
+            )?;
+            return Ok((h, true));
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(ref gpu_mtx) = self.metal_causal {
+            let mut gpu = gpu_mtx
+                .lock()
+                .map_err(|_| CoreError::Config("Metal causal Loop-1 mutex poisoned"))?;
+            let h = sess.step_token_loop1_only_with_accel(
+                &self.weights,
+                tok,
+                Some(&mut *gpu as &mut dyn Inkling2CausalComputeAccel),
+            )?;
+            return Ok((h, true));
+        }
+        let h = sess.step_token_loop1_only(&self.weights, tok)?;
+        Ok((h, false))
+    }
+
     /// Pins Zone-A shared prefix in the epoch-bound causal Loop-1 L1 KV state cache (`J05`, `J19`).
     pub fn pin_zone_a_prefix_text(&self, prefix_text: &str) -> CoreResult<(Vec<u32>, usize)> {
         let tokens = self.tokenize_text(prefix_text)?;
@@ -875,7 +956,7 @@ impl Inkling2FusedRuntime {
         }
         let mut sess = self.start_causal_session();
         for &tok in &tokens {
-            let _ = sess.step_token_loop1_only(&self.weights, tok)?;
+            let _ = self.step_loop1_with_resident_device(&mut sess, tok)?;
         }
         let epoch = self.current_cache_epoch(1);
         if let Ok(mut cache) = self.zone_a_cache.lock() {
@@ -889,7 +970,8 @@ impl Inkling2FusedRuntime {
     }
 
     /// Extracts real order-sensitive causal Loop-1 (`prelude + pass 1 core`, zero LM-head) hidden
-    /// state `H1` with epoch-bound Zone-A causal KV snapshot reuse (`J05`, `J19`).
+    /// state `H1` with epoch-bound Zone-A causal KV snapshot reuse (`J05`, `J19`). Dispatches onto
+    /// the mounted resident GPU accelerator (CUDA or Apple Silicon Metal) fail-closed.
     pub fn extract_loop1_hidden_with_zone_a(
         &self,
         zone_a_tokens: &[u32],
@@ -920,22 +1002,41 @@ impl Inkling2FusedRuntime {
         };
 
         let mut loop1_hidden = Vec::new();
+        let mut used_resident_gpu = false;
         for &tok in &tokens_to_step {
-            loop1_hidden = sess.step_token_loop1_only(&self.weights, tok)?;
+            let (h, used_gpu) = self.step_loop1_with_resident_device(&mut sess, tok)?;
+            loop1_hidden = h;
+            used_resident_gpu = used_gpu;
         }
         if loop1_hidden.is_empty() {
-            loop1_hidden = sess.step_token_loop1_only(&self.weights, 1)?;
+            let (h, used_gpu) = self.step_loop1_with_resident_device(&mut sess, 1)?;
+            loop1_hidden = h;
+            used_resident_gpu = used_gpu;
         }
         let layers_executed = self.weights.spec.loop_end.min(self.weights.layers.len());
         Ok(Inkling2FusedLoop1Output {
             hidden: loop1_hidden,
-            used_resident_gpu: false,
+            used_resident_gpu,
             prompt_tokens: zone_a_tokens.len() + zone_c_tokens.len(),
             cached_prefix_tokens,
             loop_passes_executed: 1,
             feature_mode: "causal_h1",
             layers_executed,
         })
+    }
+
+    /// Explicit CPU-only Loop-1 causal reference extractor for GPU-vs-CPU numerical parity checks.
+    pub fn extract_loop1_decision_hidden_cpu_ref(&self, prompt: &str) -> CoreResult<Vec<f32>> {
+        let tokens = self.tokenize_text(prompt)?;
+        let mut sess = self.start_causal_session();
+        let mut loop1_hidden = Vec::new();
+        for &tok in &tokens {
+            loop1_hidden = sess.step_token_loop1_only(&self.weights, tok)?;
+        }
+        if loop1_hidden.is_empty() {
+            loop1_hidden = sess.step_token_loop1_only(&self.weights, 1)?;
+        }
+        Ok(loop1_hidden)
     }
 
     /// Explicit opt-in legacy mean-embedding proxy Loop-1 path (`feature_mode = "proxy_mean"`).
@@ -980,6 +1081,21 @@ impl Inkling2FusedRuntime {
             let mut gpu = gpu_mtx
                 .lock()
                 .map_err(|_| CoreError::Config("CUDA causal decode mutex poisoned"))?;
+            return session.step_token_with_accel(
+                &self.weights,
+                token_id,
+                mode,
+                self.embedded_head.as_ref(),
+                self.embedded_writeback.as_ref(),
+                compute_logits,
+                Some(&mut *gpu as &mut dyn Inkling2CausalComputeAccel),
+            );
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(ref gpu_mtx) = self.metal_causal {
+            let mut gpu = gpu_mtx
+                .lock()
+                .map_err(|_| CoreError::Config("Metal causal decode mutex poisoned"))?;
             return session.step_token_with_accel(
                 &self.weights,
                 token_id,

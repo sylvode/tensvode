@@ -72,6 +72,7 @@ pub(crate) mod inkling2_cuda_wire;
 pub mod inkling2_fused_cuda;
 pub mod inkling2_fused_decode;
 pub mod inkling2_fused_math;
+pub mod inkling2_fused_metal;
 #[allow(
     clippy::collapsible_if,
     clippy::manual_is_multiple_of,

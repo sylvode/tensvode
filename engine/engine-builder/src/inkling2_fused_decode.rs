@@ -430,12 +430,23 @@ impl Inkling2CausalDecodeSession {
     }
 
     /// Executes ONLY causal prelude (`0..loop_start`) + first core pass (`loop_start..loop_end`)
-    /// for one token, advancing `self.pos` by 1 with ZERO pass 2/3/postlude/LM-head calls.
-    /// Produces exact causal `H1` matching full decode's `loop1_hidden` bit-for-bit.
+    /// for one token on CPU, advancing `self.pos` by 1 with ZERO pass 2/3/postlude/LM-head calls.
     pub fn step_token_loop1_only(
         &mut self,
         weights: &Inkling2WorkingWeights,
         token_id: u32,
+    ) -> CoreResult<Vec<f32>> {
+        self.step_token_loop1_only_with_accel(weights, token_id, None)
+    }
+
+    /// Executes ONLY causal prelude (`0..loop_start`) + first core pass (`loop_start..loop_end`)
+    /// for one token, dispatching heavy projections onto `accel` when provided (fail-closed, zero
+    /// silent CPU fallback) with ZERO pass 2/3/postlude/LM-head calls.
+    pub fn step_token_loop1_only_with_accel(
+        &mut self,
+        weights: &Inkling2WorkingWeights,
+        token_id: u32,
+        mut accel: Option<&mut dyn Inkling2CausalComputeAccel>,
     ) -> CoreResult<Vec<f32>> {
         if self.pos >= self.context_limit {
             return Err(CoreError::ResourceExhausted(
@@ -474,7 +485,7 @@ impl Inkling2CausalDecodeSession {
                 &mut blocks_norm,
                 None,
                 &mut self.slots[ip],
-                &mut None,
+                &mut accel,
             )?;
         }
         for (ip, layer) in weights.layers.iter().enumerate().take(end).skip(start) {
@@ -489,7 +500,7 @@ impl Inkling2CausalDecodeSession {
                 &mut blocks_norm,
                 None,
                 &mut self.slots[ip],
-                &mut None,
+                &mut accel,
             )?;
         }
         self.pos = pos.saturating_add(1);
@@ -1276,7 +1287,7 @@ fn run_causal_layer(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_situ_moe_experts(
+pub(crate) fn run_situ_moe_experts(
     layer: &Inkling2WorkingLayer,
     x: &[f32],
     exp_ids: &[usize],

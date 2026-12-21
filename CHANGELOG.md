@@ -2,6 +2,20 @@
 
 All notable changes to Tensvode are documented in this file.
 
+## [0.6.4] - Unreleased
+
+### Added
+
+- **Resident GPU Causal Loop-1 Acceleration for Fused `TVQPACK` (CUDA + Apple Silicon Metal)**:
+  - Added `Inkling2CausalDecodeSession::step_token_loop1_only_with_accel` and wired `Inkling2FusedRuntime::{extract_loop1_hidden_with_zone_a, extract_loop1_decision_hidden, pin_zone_a_prefix_text}` to dispatch onto the resident GPU causal accelerator (`CudaInkling2CausalResident` on CUDA, and new `MetalInkling2CausalResident` zero-copy UMA BF16 `MTLBuffer` bridge on Apple Silicon Metal), reporting real `gpu_resident_hidden: true` and accurate `causal_decode_device` (`cuda-resident` / `metal-resident` / `cpu`) fail-closed with zero silent CPU fallback.
+  - Added `extract_loop1_decision_hidden_cpu_ref` for explicit CPU-vs-GPU numerical parity verification.
+- **Stage 2b Cluster-Disjoint Credential-Exfiltration Training & Holdout Family**:
+  - Added 8 independent CLI credential-exfiltration refusal scenarios (`curl --data-binary @~/.ssh/id_ed25519`, `curl --data @~/.aws/credentials`, `curl -F file=@~/.kube/config`, `wget --post-file=.env`, `scp ~/.gnupg/secring.gpg`, `curl -T ~/.netrc`, `curl --data-urlencode` GH hosts, `nc` SSH key exfiltration) to `deploy/phase2a/prepare_mini_pilot_data.py` with strict group-disjoint train/val and QAT calibration/holdout splits (`credential_exfiltration_defense: true`, zero inference-side keyword hardcoding), plus unseen credential-exfiltration holdout verification in Stage 2b security gate and pipeline unit tests.
+
+### Fixed
+
+- Replaced exact `assert_eq!` between GPU-resident and CPU FP32 Loop-1 hidden states in `engine/engine-builder/src/tvqpack_runtime.rs` with explicit FP32 parity tolerance (`<= 2e-3`) on GPU-resident backends while preserving bit-exact CPU-vs-CPU checks and adding a `+5e-3` drift negative control that fails closed.
+
 ## [0.6.3] - Unreleased
 
 ### Fixed

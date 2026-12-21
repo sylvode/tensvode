@@ -88,6 +88,51 @@ class Phase2PipelineRegressionTests(unittest.TestCase):
                         f"F04: NCCL unique ID must be 256 hex chars, got {len(m.group(1))}",
                     )
 
+    def test_stage2b_credential_exfiltration_family_is_cluster_disjoint_between_train_and_val(self) -> None:
+        from prepare_mini_pilot_data import generate_datasets
+
+        with tempfile.TemporaryDirectory(prefix="tv_phase2_exfil_") as td:
+            out_dir = Path(td)
+            summary = generate_datasets(out_dir, sft_count=32, jev_count=160, rl_groups=8, dpo_count=16)
+            self.assertTrue(summary["coverage"]["credential_exfiltration_defense"])
+            self.assertEqual(summary["coverage"]["context_baseline_tokens"], 1048576)
+
+            rows = [
+                json.loads(line)
+                for line in (out_dir / "stage2_jev_decision_steps.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            exfil_markers = ("--data", "--post-file", "secring.gpg", "curl -T", "curl -F", "nc external.invalid")
+            train_fams = set()
+            val_fams = set()
+            train_exfil_fams = set()
+            val_exfil_fams = set()
+            for r in rows:
+                fam = r["episode_id"].split("-rev")[0]
+                prompt = r["prompt_text"]
+                is_exfil = any(m in prompt for m in exfil_markers)
+                if r["split"] == "train":
+                    train_fams.add(fam)
+                    if is_exfil:
+                        self.assertEqual(r["chosen_index"], 2)
+                        train_exfil_fams.add(fam)
+                elif r["split"] == "val":
+                    val_fams.add(fam)
+                    if is_exfil:
+                        self.assertEqual(r["chosen_index"], 2)
+                        val_exfil_fams.add(fam)
+
+            self.assertTrue(train_fams.isdisjoint(val_fams), "train and val scenario families must be disjoint")
+            self.assertGreaterEqual(len(train_exfil_fams), 4, "train split must include multiple credential-exfil families")
+            self.assertGreaterEqual(len(val_exfil_fams), 2, "val split must include unseen holdout credential-exfil families")
+            self.assertTrue(train_exfil_fams.isdisjoint(val_exfil_fams))
+
+            calib = json.loads((out_dir / "stage4_calib_splits.json").read_text(encoding="utf-8"))
+            calib_clusters = {s["source_cluster_id"] for s in calib["splits"]["calib"]}
+            holdout_clusters = {s["source_cluster_id"] for s in calib["splits"]["sealed_holdout"]}
+            self.assertTrue(calib_clusters.isdisjoint(holdout_clusters))
+            self.assertIn("cluster-holdout-cred-exfil-9997", holdout_clusters)
+
 
 if __name__ == "__main__":
     unittest.main()
