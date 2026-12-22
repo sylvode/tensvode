@@ -218,8 +218,8 @@ pub fn encode_inkling2_fused_payload(
             Inkling2ExpertQuantFormat::Group32Q4 => q4_slabs += 1,
             Inkling2ExpertQuantFormat::Group32Q2 => q2_slabs += 1,
         }
-        packed_bytes += s13_ref.packed.len();
-        scale_bytes += s13_ref.scales_f16.len() * 2;
+        packed_bytes += s13_ref.packed_bytes().len();
+        scale_bytes += s13_ref.scales_u16().len() * 2;
         total_elems += s13_ref.n_experts * s13_ref.rows * s13_ref.cols;
 
         let s2_owned;
@@ -240,8 +240,8 @@ pub fn encode_inkling2_fused_payload(
             Inkling2ExpertQuantFormat::Group32Q4 => q4_slabs += 1,
             Inkling2ExpertQuantFormat::Group32Q2 => q2_slabs += 1,
         }
-        packed_bytes += s2_ref.packed.len();
-        scale_bytes += s2_ref.scales_f16.len() * 2;
+        packed_bytes += s2_ref.packed_bytes().len();
+        scale_bytes += s2_ref.scales_u16().len() * 2;
         total_elems += s2_ref.n_experts * s2_ref.rows * s2_ref.cols;
         encode_causal_layer_params(&mut buf, &l.causal);
     }
@@ -344,8 +344,8 @@ impl Inkling2PayloadBlockSummary {
                     Inkling2ExpertQuantFormat::Group32Q4 => q4 += 1,
                     Inkling2ExpertQuantFormat::Group32Q2 => q2 += 1,
                 }
-                packed_bytes += slab.packed.len();
-                scale_bytes += slab.scales_f16.len() * 2;
+                packed_bytes += slab.packed_bytes().len();
+                scale_bytes += slab.scales_u16().len() * 2;
                 total_elems += slab.n_experts * slab.rows * slab.cols;
             }
         }
@@ -505,7 +505,8 @@ impl Inkling2FusedRuntime {
         }
 
         let base_sha = manifest["base_sha256"].as_str().unwrap_or("");
-        let (weights, maybe_bundle, actual_payload_sha, verified_payload_bytes) =
+        #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(unused_mut))]
+        let (mut weights, maybe_bundle, actual_payload_sha, verified_payload_bytes) =
             if crate::inkling2_gguf_to_tvqpack::peek_payload_version(&payload_path)? == 5 {
                 let (w, b, nbytes) =
                     crate::inkling2_gguf_to_tvqpack::stream_verify_and_decode_v5_file(
@@ -661,17 +662,18 @@ impl Inkling2FusedRuntime {
             }
         };
 
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let metal_causal =
+            crate::inkling2_fused_metal::MetalInkling2CausalResident::try_build_in_place(
+                &mut weights,
+            )?
+            .map(Mutex::new);
+
         let weights = Arc::new(weights);
 
         #[cfg(feature = "cuda")]
         let cuda_causal =
             crate::inkling2_fused_cuda::try_build_cuda_causal_resident(&weights)?.map(Mutex::new);
-
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        let metal_causal = crate::inkling2_fused_metal::MetalInkling2CausalResident::try_build(
-            Arc::clone(&weights),
-        )?
-        .map(Mutex::new);
 
         let manifest_sha256 = sha256_hex(&manifest_bytes);
         let ssd_fp = format!("inkling2_tvqpack:{actual_payload_sha}:{manifest_sha256}");

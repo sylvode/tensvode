@@ -1101,7 +1101,19 @@ fn run_causal_layer(
     let d_rel = g.relative_length.max(1);
     let (mut q_vec, k_raw, v_raw, sinks, mut r_vec, gate_logits) =
         if let Some(gpu) = accel.as_deref_mut() {
-            gpu.project_attn_inputs(ip, &q_in, &k_in, &v_in)?
+            let (qv, kr, vr, sk, rv, gl) = gpu.project_attn_inputs(ip, &q_in, &k_in, &v_in)?;
+            if qv.len() != q_dim
+                || kr.len() != kv_dim
+                || vr.len() != kv_dim
+                || sk.len() != n_head
+                || rv.as_ref().map(Vec::len) != cp.attn_rel_proj.as_ref().map(|_| n_head * d_rel)
+                || gl.as_ref().map(Vec::len) != cp.attn_gate_proj.as_ref().map(|_| q_dim)
+            {
+                return Err(CoreError::InvalidLayout(
+                    "GPU project_attn_inputs returned mismatched (q,k,v,sink,rel,gate) shapes",
+                ));
+            }
+            (qv, kr, vr, sk, rv, gl)
         } else {
             let qv = parallel_matvec_f32(&layer.wq_du, &q_in, q_dim, h);
             let kr = parallel_matvec_f32(&layer.wk_dv, &k_in, kv_dim, h);

@@ -268,6 +268,10 @@ pub struct Inkling2PackedExpertSlab {
     pub expert_groups: usize,
     pub packed: Vec<u8>,
     pub scales_f16: Vec<u16>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) metal_packed: Option<std::sync::Arc<tensvode_metal_core::Ds41SharedBuffer>>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) metal_scales: Option<std::sync::Arc<tensvode_metal_core::Ds41SharedBuffer>>,
 }
 
 impl Inkling2PackedExpertSlab {
@@ -337,6 +341,10 @@ impl Inkling2PackedExpertSlab {
             expert_groups,
             packed,
             scales_f16,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            metal_packed: None,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            metal_scales: None,
         })
     }
 
@@ -370,7 +378,58 @@ impl Inkling2PackedExpertSlab {
             expert_groups,
             packed,
             scales_f16,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            metal_packed: None,
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            metal_scales: None,
         })
+    }
+
+    /// Returns the packed expert payload bytes regardless of CPU vs UMA Metal backing.
+    #[inline]
+    #[must_use]
+    pub fn packed_bytes(&self) -> &[u8] {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(ref buf) = self.metal_packed {
+            return buf.as_bytes();
+        }
+        &self.packed
+    }
+
+    /// Returns the FP16 group scale words regardless of CPU vs UMA Metal backing.
+    #[inline]
+    #[must_use]
+    pub fn scales_u16(&self) -> &[u16] {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(ref buf) = self.metal_scales {
+            return buf.as_u16_slice();
+        }
+        &self.scales_f16
+    }
+
+    /// Moves this slab's packed bytes and FP16 scales into shared Apple Silicon UMA `MTLBuffer`s
+    /// and immediately drops the duplicate CPU `Vec`s so peak steady-state RAM stays flat.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub(crate) fn promote_to_metal_shared(
+        &mut self,
+    ) -> CoreResult<(
+        std::sync::Arc<tensvode_metal_core::Ds41SharedBuffer>,
+        std::sync::Arc<tensvode_metal_core::Ds41SharedBuffer>,
+    )> {
+        if let (Some(mp), Some(ms)) = (&self.metal_packed, &self.metal_scales) {
+            return Ok((std::sync::Arc::clone(mp), std::sync::Arc::clone(ms)));
+        }
+        let mp = std::sync::Arc::new(tensvode_metal_core::Ds41SharedBuffer::from_bytes(
+            &self.packed,
+        )?);
+        self.packed = Vec::new();
+        let ms = std::sync::Arc::new(tensvode_metal_core::Ds41SharedBuffer::from_u16_slice(
+            &self.scales_f16,
+        )?);
+        self.scales_f16 = Vec::new();
+        self.metal_packed = Some(std::sync::Arc::clone(&mp));
+        self.metal_scales = Some(std::sync::Arc::clone(&ms));
+        Ok((mp, ms))
     }
 
     /// Fast zero-allocation CPU dot product of expert `e_idx` row `row` with `x[0..cols]`.
@@ -379,8 +438,10 @@ impl Inkling2PackedExpertSlab {
     pub fn dot_row(&self, e_idx: usize, row: usize, x: &[f32]) -> f32 {
         let p_base = e_idx * self.expert_packed_bytes;
         let s_base = e_idx * self.expert_groups;
-        let p = &self.packed[p_base..p_base + self.expert_packed_bytes];
-        let scs = &self.scales_f16[s_base..s_base + self.expert_groups];
+        let p_all = self.packed_bytes();
+        let s_all = self.scales_u16();
+        let p = &p_all[p_base..p_base + self.expert_packed_bytes];
+        let scs = &s_all[s_base..s_base + self.expert_groups];
         let elem_start = row * self.cols;
         let mut total = 0.0_f32;
 
@@ -464,10 +525,12 @@ impl Inkling2PackedExpertSlab {
         buf.extend_from_slice(&(self.n_experts as u32).to_le_bytes());
         buf.extend_from_slice(&(self.rows as u32).to_le_bytes());
         buf.extend_from_slice(&(self.cols as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.packed.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&self.packed);
-        buf.extend_from_slice(&(self.scales_f16.len() as u64).to_le_bytes());
-        for &s in &self.scales_f16 {
+        let packed_bytes = self.packed_bytes();
+        let scales_u16 = self.scales_u16();
+        buf.extend_from_slice(&(packed_bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(packed_bytes);
+        buf.extend_from_slice(&(scales_u16.len() as u64).to_le_bytes());
+        for &s in scales_u16 {
             buf.extend_from_slice(&s.to_le_bytes());
         }
     }

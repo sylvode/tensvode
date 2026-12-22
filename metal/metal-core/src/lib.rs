@@ -51,6 +51,7 @@ pub use tensvode_metal_kernels::{
     Ds41MetalVerifyPipe, Ds41PipeLayerAttnArgs, Ds41ResidentExpertRef, Ds41ResidentLinearRef,
     Ds41SharedBuffer, Ds41VerifyLayerAttnArgs, Ds41VerifySourcePrecompArgs,
     Ds41VerifySourcePrecompOut, KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS,
+    MSL_INKLING2_CAUSAL_SOURCE, MetalInkling2AttnOut, MetalInkling2CausalExec,
     gpu_ds41_batch_bidir_attn_wo_ab, gpu_ds41_batch_gemm, gpu_ds41_batch_gemm_group,
     gpu_ds41_batch_moe_dedup, gpu_ds41_batch_sparse_attn_wo_ab, gpu_ds41_bf16_gemv,
     gpu_ds41_fp8_32x32_gemv, gpu_ds41_indexer_score_fp4, gpu_ds41_metal4_nax_active,

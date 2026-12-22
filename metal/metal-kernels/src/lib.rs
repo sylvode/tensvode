@@ -37,6 +37,7 @@ mod metal_generic_quant_plan;
     clippy::collapsible_if
 )]
 pub mod metal_gpu_exec;
+pub mod metal_inkling2_causal;
 pub mod metal_inkling2_dspark;
 mod metal_inkling2_dspark_msl;
 mod metal_inkling2_prefill_mm_msl;
@@ -128,6 +129,9 @@ pub use metal_expert_map::{
 pub use metal_gemma4_resident::*;
 pub use metal_gpu_exec::{
     MetalGpuExecutor, benchmark_gpu_gemv_q4_0_gbps, gpu_gemv_q4_0, gpu_matmul_f32, gpu_rmsnorm_f32,
+};
+pub use metal_inkling2_causal::{
+    MSL_INKLING2_CAUSAL_SOURCE, MetalInkling2AttnOut, MetalInkling2CausalExec,
 };
 pub use metal_iq4_gpu::{
     gpu_moe_top_k_gemv_iq4_xs, gpu_moe_top_k_gemv_q4_k, gpu_moe_top_k_gemv_q6_k,

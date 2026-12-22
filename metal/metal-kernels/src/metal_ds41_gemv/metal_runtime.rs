@@ -500,16 +500,28 @@ impl Ds41SharedBuffer {
         Ok(sb)
     }
 
-    /// Allocates a UMA `MTLBuffer` from a `u16` slice (native little-endian BF16).
+    /// Allocates a UMA `MTLBuffer` from a `u16` slice (native little-endian BF16/FP16).
     pub fn from_u16_slice(data: &[u16]) -> CoreResult<Self> {
         let byte_len = data.len().saturating_mul(2);
+        #[allow(unused_mut)]
         let mut sb = Self::alloc_zeroed(byte_len)?;
         if !data.is_empty() {
-            let dst = sb.as_bytes_mut();
-            for (i, &w) in data.iter().enumerate() {
-                let le = w.to_le_bytes();
-                dst[i * 2] = le[0];
-                dst[i * 2 + 1] = le[1];
+            #[cfg(target_endian = "little")]
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr().cast::<u8>(),
+                    sb.buf.contents().as_ptr().cast::<u8>(),
+                    byte_len,
+                );
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                let dst = sb.as_bytes_mut();
+                for (i, &w) in data.iter().enumerate() {
+                    let le = w.to_le_bytes();
+                    dst[i * 2] = le[0];
+                    dst[i * 2 + 1] = le[1];
+                }
             }
         }
         Ok(sb)

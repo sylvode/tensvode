@@ -2,6 +2,20 @@
 
 All notable changes to Tensvode are documented in this file.
 
+## [0.6.5] - Unreleased
+
+### Fixed
+
+- Fixed a tuple-order swap (`(gate, rel)` instead of `(rel, gate)`) in `MetalInkling2CausalResident::project_attn_inputs` that corrupted attention relative-position bias and skipped/truncated sigmoid output gating on real 128-expert `Inkling-2-Mini` `TVQPACK` v5 models under Apple Silicon Metal (which had caused empty chat completions and collapsed `/v1/decisions` probabilities).
+- Added a fail-closed shape and presence guard in `Inkling2CausalDecodeSession` right after `Inkling2CausalComputeAccel::project_attn_inputs` plus a `MetalInkling2AttnOut` named return struct so `(rel, gate)` position swaps are caught immediately with `CoreError::InvalidLayout`.
+
+### Performance
+
+- Added batched Apple Silicon Metal causal kernels and single-command-buffer executor (`metal/metal-kernels/src/metal_inkling2_causal.{rs,metal}`):
+  - Batched all 4–6 attention input BF16 GEMVs (`wq`, `wk`, `wv`, `sink`, optional `rel`, optional `gate`) into one `MTLCommandBuffer` per layer (6x fewer command buffer submits) and batched loop controller (`down -> gain & forget`) into one `MTLCommandBuffer` without bouncing intermediate vectors to host RAM (3x fewer submits).
+  - Implemented fused 32-lane SIMD Metal GPU kernels for per-group-32 (`Group32Q4` / `Group32Q2`) SITU MoE (`tv_ink2_metal_moe_g32_situ_w13` + `tv_ink2_metal_moe_g32_w2_accum`) in a single `MTLCommandBuffer` per layer over zero-copy UMA `Ds41SharedBuffer` slabs (`Inkling2PackedExpertSlab::promote_to_metal_shared` drops duplicate CPU `Vec`s layer-by-layer to keep steady-state RAM flat on 32 GB Apple Silicon hosts), achieving 3.2x end-to-end chat speedup and 5.8x `/v1/decisions` speedup over CPU on real 18.81 GiB `Inkling-2-Mini` `TVQPACK` on Apple M2 Max.
+  - Added large-dimension (`h=2304`, `q_dim=2048`, `kv_dim=1024`, `rel_dim=256`, `inter=1152`, `top_k=8`) Metal-vs-CPU parity and 1-byte mutation negative-control tests plus full 3-pass SWA+Global Metal-vs-BF16-CPU parity verification (`bf16_max_diff <= 1e-3`).
+
 ## [0.6.4] - Unreleased
 
 ### Added

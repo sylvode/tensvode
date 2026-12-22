@@ -867,6 +867,156 @@ fn causal_decode_session_matches_gguf_engine_logits_and_passes_3way_ablation() {
     assert!(abl.l2_diff_trained_vs_alpha0 > 1e-4);
     assert!(abl.l2_diff_trained_vs_perturbed_head > 1e-4);
 
+    // 3. Full GPU-resident (Metal/CUDA) vs CPU parity over SWA (`rel` + `gate`) & Global (`gate`
+    //    only, `rel=None`) layers with distinct `rel_dim != q_dim` — catches `(rel, gate)` swaps!
+    let (gpu_l1, used_gpu) = rt
+        .extract_loop1_decision_hidden("explain tcp three way handshake")
+        .unwrap();
+    let cpu_l1 = rt
+        .extract_loop1_decision_hidden_cpu_ref("explain tcp three way handshake")
+        .unwrap();
+    let l1_diff = gpu_l1
+        .iter()
+        .zip(cpu_l1.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert_eq!(used_gpu, rt.causal_decode_device() != "cpu");
+    if used_gpu {
+        assert!(
+            l1_diff <= 5e-3,
+            "GPU-resident ({}) vs CPU Loop-1 parity failed across SWA+Global rel/gate layers: max_diff={l1_diff:.6}",
+            rt.causal_decode_device()
+        );
+    } else {
+        assert_eq!(gpu_l1, cpu_l1);
+    }
+
+    let prompt_toks = [3_u32, 7, 11, 5];
+    let gpu_fwd = rt
+        .forward_causal_tokens_with_mode(&prompt_toks, Inkling2WritebackEvalMode::AblateAlphaZero)
+        .unwrap();
+    let mut cpu_ref_sess = Inkling2CausalDecodeSession::new(rt.weights());
+    let mut cpu_last_logits = Vec::new();
+    for (idx, &tok) in prompt_toks.iter().enumerate() {
+        let step = cpu_ref_sess
+            .step_token(
+                rt.weights(),
+                tok,
+                Inkling2WritebackEvalMode::AblateAlphaZero,
+                None,
+                None,
+                idx + 1 == prompt_toks.len(),
+            )
+            .unwrap();
+        if idx + 1 == prompt_toks.len() {
+            cpu_last_logits = step.logits;
+        }
+    }
+    let logit_diff = gpu_fwd
+        .logits
+        .iter()
+        .zip(cpu_last_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    let max_abs_logit = cpu_last_logits
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f32, f32::max);
+    let gpu_argmax = gpu_fwd
+        .logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0;
+    let cpu_argmax = cpu_last_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0;
+    eprintln!(
+        "[GPU-vs-CPU parity] device={} l1_diff={l1_diff:.6} logit_max_diff={logit_diff:.6} max_abs_logit={max_abs_logit:.4} gpu_argmax={gpu_argmax} cpu_argmax={cpu_argmax}",
+        rt.causal_decode_device()
+    );
+    assert_eq!(
+        gpu_argmax,
+        cpu_argmax,
+        "GPU-resident ({}) argmax {gpu_argmax} != CPU argmax {cpu_argmax} (max_diff={logit_diff:.6})",
+        rt.causal_decode_device()
+    );
+    // Also verify exact numerical agreement against CPU with BF16-rounded dense weights (< 1e-3),
+    // proving the GPU-vs-FP32 delta is strictly BF16 weight rounding and zero kernel/layout drift.
+    let round_bf16 = |xs: &mut [f32]| {
+        for v in xs.iter_mut() {
+            let bits = v.to_bits();
+            if (bits & 0x7FFF_FFFF) <= 0x7F80_0000 {
+                let lsb = (bits >> 16) & 1;
+                let r = bits.wrapping_add(0x7FFF_u32 + lsb) & 0xFFFF_0000;
+                *v = f32::from_bits(r);
+            }
+        }
+    };
+    let mut bf16_weights = rt.weights().clone();
+    round_bf16(&mut bf16_weights.lm_head);
+    for l in &mut bf16_weights.layers {
+        round_bf16(&mut l.wq_du);
+        round_bf16(&mut l.wk_dv);
+        round_bf16(&mut l.wv_dv);
+        round_bf16(&mut l.wo_ud);
+        round_bf16(&mut l.router_weight);
+        round_bf16(&mut l.causal.attn_sink_proj);
+        if let Some(ref mut r) = l.causal.attn_rel_proj {
+            round_bf16(r);
+        }
+        if let Some(ref mut g) = l.causal.attn_gate_proj {
+            round_bf16(g);
+        }
+    }
+    for lw in &mut bf16_weights.causal_global.loop_layers {
+        for c in &mut lw.ctrls {
+            round_bf16(&mut c.ctrl_down);
+            round_bf16(&mut c.ctrl_gain);
+            round_bf16(&mut c.ctrl_forget);
+        }
+    }
+    let mut bf16_cpu_sess = Inkling2CausalDecodeSession::new(&bf16_weights);
+    let mut bf16_cpu_logits = Vec::new();
+    for (idx, &tok) in prompt_toks.iter().enumerate() {
+        let step = bf16_cpu_sess
+            .step_token(
+                &bf16_weights,
+                tok,
+                Inkling2WritebackEvalMode::AblateAlphaZero,
+                None,
+                None,
+                idx + 1 == prompt_toks.len(),
+            )
+            .unwrap();
+        if idx + 1 == prompt_toks.len() {
+            bf16_cpu_logits = step.logits;
+        }
+    }
+    let bf16_diff = gpu_fwd
+        .logits
+        .iter()
+        .zip(bf16_cpu_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    eprintln!("[GPU-vs-BF16-CPU parity] bf16_max_diff={bf16_diff:.6}");
+    if used_gpu {
+        assert!(
+            bf16_diff <= 1e-3,
+            "GPU-resident ({}) vs BF16-rounded CPU parity failed: bf16_diff={bf16_diff:.6}",
+            rt.causal_decode_device()
+        );
+    }
+    assert!(
+        logit_diff <= 0.15,
+        "GPU-resident ({}) vs FP32 CPU full 3-pass causal logit parity failed: max_diff={logit_diff:.6}",
+        rt.causal_decode_device()
+    );
+
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1138,6 +1288,90 @@ fn causal_compute_accel_trait_parity_and_fail_closed_fault_propagation() {
         )
         .expect_err("GPU fault must fail closed");
     assert!(matches!(err, CoreError::NumericalFault(_)));
+
+    // Negative control 2: a buggy accelerator that swaps `(rel, gate)` tuple positions MUST fail
+    // closed with `CoreError::InvalidLayout` instead of silently corrupting attention & output gates.
+    struct SwappedRelGateAccel<'a>(CountingRefAccel<'a>);
+    impl Inkling2CausalComputeAccel for SwappedRelGateAccel<'_> {
+        fn device_label(&self) -> &'static str {
+            "swapped-rel-gate-bug"
+        }
+        fn project_attn_inputs(
+            &mut self,
+            layer_idx: usize,
+            q_in: &[f32],
+            k_in: &[f32],
+            v_in: &[f32],
+        ) -> CoreResult<(
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<f32>,
+            Option<Vec<f32>>,
+            Option<Vec<f32>>,
+        )> {
+            let (q, k, v, sink, rel, gate) =
+                self.0.project_attn_inputs(layer_idx, q_in, k_in, v_in)?;
+            Ok((q, k, v, sink, gate, rel))
+        }
+        fn project_wo(&mut self, layer_idx: usize, attn_out: &[f32]) -> CoreResult<Vec<f32>> {
+            self.0.project_wo(layer_idx, attn_out)
+        }
+        fn project_router(&mut self, layer_idx: usize, ffn_normed: &[f32]) -> CoreResult<Vec<f32>> {
+            self.0.project_router(layer_idx, ffn_normed)
+        }
+        fn run_moe_2bit_situ(
+            &mut self,
+            layer_idx: usize,
+            x: &[f32],
+            exp_ids: &[usize],
+            exp_weights: &[f32],
+            situ_beta: f32,
+            situ_linear_beta: f32,
+        ) -> CoreResult<Vec<f32>> {
+            self.0.run_moe_2bit_situ(
+                layer_idx,
+                x,
+                exp_ids,
+                exp_weights,
+                situ_beta,
+                situ_linear_beta,
+            )
+        }
+        fn run_loop_controller(
+            &mut self,
+            core_idx: usize,
+            slot: usize,
+            gate_in_2h: &[f32],
+        ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
+            self.0.run_loop_controller(core_idx, slot, gate_in_2h)
+        }
+        fn project_lm_head(&mut self, final_hidden: &[f32]) -> CoreResult<Vec<f32>> {
+            self.0.project_lm_head(final_hidden)
+        }
+    }
+    let mut swap_sess = Inkling2CausalDecodeSession::new(&weights);
+    let mut swapped = SwappedRelGateAccel(CountingRefAccel {
+        weights: &weights,
+        calls_attn: 0,
+        calls_wo: 0,
+        calls_router: 0,
+        calls_moe: 0,
+        calls_ctrl: 0,
+        calls_lm_head: 0,
+    });
+    let swap_err = swap_sess
+        .step_token_with_accel(
+            &weights,
+            2,
+            Inkling2WritebackEvalMode::TrainedEmbedded,
+            None,
+            None,
+            true,
+            Some(&mut swapped),
+        )
+        .expect_err("swapped (rel, gate) outputs must fail closed");
+    assert!(matches!(swap_err, CoreError::InvalidLayout(_)));
 
     let _ = std::fs::remove_dir_all(&base);
 }
