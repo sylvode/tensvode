@@ -4,11 +4,11 @@
 # Repository: https://github.com/sylvode/tensvode
 #
 # Recommended usage (download, inspect, then run):
-#   curl -fsSL https://raw.githubusercontent.com/sylvode/tensvode/v0.6.0/scripts/install.sh -o install.sh
-#   TV_VERSION=v0.6.0 sh install.sh
+#   curl -fsSL https://raw.githubusercontent.com/sylvode/tensvode/v0.6.5/scripts/install.sh -o install.sh
+#   TV_VERSION=v0.6.5 sh install.sh
 #
 # Optional environment variables:
-#   TV_VERSION                Pinned release tag to install (e.g. v0.6.0; default: latest release)
+#   TV_VERSION                Pinned release tag to install (e.g. v0.6.5; default: latest release)
 #   TV_INSTALL_DIR            Destination directory for `tv` and `tv-train` (default: ~/.local/bin)
 #   TV_FROM_SOURCE            Set to 1 to build from source with cargo (clones TV_VERSION tag if pinned)
 #   TV_ALLOW_SOURCE_FALLBACK  Set to 1 to allow falling back to a source build when TV_VERSION is

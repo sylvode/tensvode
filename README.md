@@ -83,7 +83,7 @@ Official prebuilt archives containing both `tv` and `tv-train` are published on 
 Download the archive for your platform along with `SHA256SUMS.txt` and verify the checksum before extracting:
 
 ```sh
-VERSION=v0.6.0
+VERSION=v0.6.5
 TARGET=aarch64-apple-darwin   # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
 BASE="https://github.com/sylvode/tensvode/releases/download/${VERSION}"
 
@@ -103,9 +103,9 @@ install -m 755 "tensvode-${VERSION}-${TARGET}/tv-train" ~/.local/bin/tv-train
 You can also use `scripts/install.sh`, which verifies `SHA256SUMS.txt` and fails closed without falling back to a source build when `TV_VERSION` is pinned:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sylvode/tensvode/v0.6.0/scripts/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/sylvode/tensvode/v0.6.5/scripts/install.sh -o install.sh
 # Inspect install.sh, then run with pinned version:
-TV_VERSION=v0.6.0 sh install.sh
+TV_VERSION=v0.6.5 sh install.sh
 ```
 
 Verify installation and detected GPUs / CPU SIMD capabilities:

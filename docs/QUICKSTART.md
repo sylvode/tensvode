@@ -17,7 +17,7 @@ Prebuilt release tarballs containing both `tv` and `tv-train` are published for:
 Download the archive and `SHA256SUMS.txt`, verify the digest, then extract and install:
 
 ```sh
-VERSION=v0.6.0
+VERSION=v0.6.5
 TARGET=aarch64-apple-darwin   # or x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu
 BASE="https://github.com/sylvode/tensvode/releases/download/${VERSION}"
 
@@ -35,20 +35,20 @@ install -m 755 "tensvode-${VERSION}-${TARGET}/tv-train" ~/.local/bin/tv-train
 Download and inspect `install.sh` before running it, and pass environment variables directly to `sh` (not to `curl` in a pipeline):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sylvode/tensvode/v0.6.0/scripts/install.sh -o install.sh
-TV_VERSION=v0.6.0 sh install.sh
+curl -fsSL https://raw.githubusercontent.com/sylvode/tensvode/v0.6.5/scripts/install.sh -o install.sh
+TV_VERSION=v0.6.5 sh install.sh
 ```
 
 Install into a custom directory:
 
 ```sh
-TV_INSTALL_DIR=/usr/local/bin TV_VERSION=v0.6.0 sh install.sh
+TV_INSTALL_DIR=/usr/local/bin TV_VERSION=v0.6.5 sh install.sh
 ```
 
 Force compiling from source via the installer (required for targets without prebuilt archives, such as `x86_64-apple-darwin`):
 
 ```sh
-TV_FROM_SOURCE=1 TV_VERSION=v0.6.0 sh install.sh
+TV_FROM_SOURCE=1 TV_VERSION=v0.6.5 sh install.sh
 ```
 
 ### Option C: Build from Source with Cargo

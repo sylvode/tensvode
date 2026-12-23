@@ -2,7 +2,7 @@
 
 All notable changes to Tensvode are documented in this file.
 
-## [0.6.5] - Unreleased
+## [0.6.5] - 2026-12-23
 
 ### Fixed
 
@@ -16,7 +16,12 @@ All notable changes to Tensvode are documented in this file.
   - Implemented fused 32-lane SIMD Metal GPU kernels for per-group-32 (`Group32Q4` / `Group32Q2`) SITU MoE (`tv_ink2_metal_moe_g32_situ_w13` + `tv_ink2_metal_moe_g32_w2_accum`) in a single `MTLCommandBuffer` per layer over zero-copy UMA `Ds41SharedBuffer` slabs (`Inkling2PackedExpertSlab::promote_to_metal_shared` drops duplicate CPU `Vec`s layer-by-layer to keep steady-state RAM flat on 32 GB Apple Silicon hosts), achieving 3.2x end-to-end chat speedup and 5.8x `/v1/decisions` speedup over CPU on real 18.81 GiB `Inkling-2-Mini` `TVQPACK` on Apple M2 Max.
   - Added large-dimension (`h=2304`, `q_dim=2048`, `kv_dim=1024`, `rel_dim=256`, `inter=1152`, `top_k=8`) Metal-vs-CPU parity and 1-byte mutation negative-control tests plus full 3-pass SWA+Global Metal-vs-BF16-CPU parity verification (`bf16_max_diff <= 1e-3`).
 
-## [0.6.4] - Unreleased
+### Verification & Hardware Boundaries
+
+- Verified `V01`–`V05` and `V07` (`tv bench math`, Apple Silicon M2 Max Metal parity, all 24 canonical directions `D01..D24` with 14 perturbation negative controls, 6 local zero-`sorry` Lean `4.36.0` proofs, 136 Quant-68 + 57 Model-IR op-binding tests, and full multi-platform CI).
+- Preserved fail-closed `BLOCKED` (`exit 3`) provenance on unexecuted hardware-dependent gates: `V06` (CUDA target gate when no NVIDIA GPU is attached), `V08` (physical iOS/Android mobile device), `V09` (multi-GPU NCCL cluster), `V10` (unconfigured full 128E / 510 GB target weights), `V11` (target-hardware blind holdout), and `V12` (final read-only aggregate sign-off gate).
+
+## [0.6.4] - 2026-12-21
 
 ### Added
 
@@ -30,7 +35,7 @@ All notable changes to Tensvode are documented in this file.
 
 - Replaced exact `assert_eq!` between GPU-resident and CPU FP32 Loop-1 hidden states in `engine/engine-builder/src/tvqpack_runtime.rs` with explicit FP32 parity tolerance (`<= 2e-3`) on GPU-resident backends while preserving bit-exact CPU-vs-CPU checks and adding a `+5e-3` drift negative control that fails closed.
 
-## [0.6.3] - Unreleased
+## [0.6.3] - 2026-12-21
 
 ### Fixed
 
@@ -39,12 +44,12 @@ All notable changes to Tensvode are documented in this file.
   - Upgraded `LayerLoraGrad`, backward residual/router/expert accumulation, and overflow-safe max-scaled global L2 norm clipping to `f64`, with numerically stable `f64` `sigmoid`/`silu` across both sequential and parallel (`h_dim >= 128`) MoE paths, removing silent NaN masking in favor of strict fail-closed error propagation.
   - Added RMS norm preservation to `advance_causal_hidden` so multi-token causal rollouts maintain bounded activation norms while preserving token-order sensitivity (`[A, B]` vs `[B, A]`), backed by 48-effective-layer large-norm and `NaN` fail-closed regression tests.
 
-## [0.6.2] - Unreleased
+## [0.6.2] - 2026-12-20
 
 ### Added
 
 - **End-to-End `tv bench math` Verification Runner & Cross-Language Rust-vs-Oracle Gate**:
-  - Replaced pre-F01 scaffolding in `cli-bench` with real `tv bench math freeze`, `tv bench math emit-vectors`, `tv bench math verify` (`V01..V12`), and tamper-evident sealed receipt archives (`identity.json`, `command.txt`, `observations.jsonl`, `stdout.log`, `stderr.log`, `verdict.json`, `math_checksums.txt`), failing closed with `InvalidReference` on any archive mutation and honestly marking absent hardware targets (`V06`/`V08`/`V09`/`V10`/`V11`) as `BLOCKED`.
+  - Replaced pre-freeze scaffolding in `cli-bench` with real `tv bench math freeze`, `tv bench math emit-vectors`, `tv bench math verify` (`V01..V12`), and tamper-evident sealed receipt archives (`identity.json`, `command.txt`, `observations.jsonl`, `stdout.log`, `stderr.log`, `verdict.json`, `math_checksums.txt`), failing closed with `InvalidReference` on any archive mutation and honestly marking absent hardware targets (`V06`, `V08`–`V11`) and the aggregate sign-off gate (`V12`) as `BLOCKED` (`exit 3`).
   - Added compiled Rust kernel vector emission (`engine-builder/src/math_vectors.rs`, `cli-bench/src/math_vectors_infer.rs`, and `trainer-cli/src/math_vectors_train.rs`) paired with independent high-precision Python `Decimal(80)`/`Fraction`/analytic cross-verification (`tests/math/verify_rust_vs_oracle.py`) covering all 24 canonical directions (`D01..D24`) plus 14 mandatory perturbation negative controls.
   - Added three self-contained, zero-`sorry`, zero-extra-axiom Lean `4.36.0` proofs (`formal/tv/TVStateTickCAS.lean`, `formal/tv/TVQuantBudget.lean`, `formal/tv/TVGradNorm.lean`), bringing local `leanchecker`-verified proofs to 6 while preserving honest `source_checked_only` boundaries on external Mathlib/PaperLib entries and zero Lean runtime dependency in binaries.
   - Wired permanent `math-verification` job into `.github/workflows/ci.yml`.
@@ -54,7 +59,7 @@ All notable changes to Tensvode are documented in this file.
 - Fixed shifted `log_softmax` precision loss (`x - (max + ln(sum))` -> `(x - max) - ln(sum)`) in `distillation-online`, `quant-calibration`, and `trainer-loop` to prevent catastrophic cancellation at extreme logit offsets (`2^53`+).
 - Cleaned internal test and gate naming across regression suites without weakening any assertion.
 
-## [0.6.1] - Unreleased
+## [0.6.1] - 2026-12-20
 
 ### Added
 
