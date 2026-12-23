@@ -103,6 +103,8 @@ pub struct ChatCompletionRequest {
     pub tensvode_isolation_domain: Option<String>,
     pub priority: i32,
     pub queue_timeout_ms: Option<u64>,
+    pub disable_writeback: bool,
+    pub writeback_alpha_override: Option<f32>,
 }
 
 impl ChatCompletionRequest {
@@ -119,6 +121,10 @@ impl ChatCompletionRequest {
         opts.json_grammar = self.json_grammar;
         opts.json_schema = self.json_schema.clone();
         opts.stop_sequences = self.stop.clone();
+        opts.logprobs = self.logprobs;
+        opts.top_logprobs = self.top_logprobs;
+        opts.disable_writeback = self.disable_writeback;
+        opts.writeback_alpha_override = self.writeback_alpha_override;
         if let Some(ref dom) = self.tensvode_isolation_domain {
             opts.isolation_domain_id =
                 Some(compose_http::derive_isolation_domain_id("default", dom).raw());
@@ -348,6 +354,8 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         .map(ToOwned::to_owned);
     let priority = route_admission::parse_request_priority(&root);
     let queue_timeout_ms = route_admission::parse_queue_timeout_ms(&root);
+    let (disable_writeback, writeback_alpha_override) =
+        serve_decisions_window::parse_online_writeback_controls(&root)?;
 
     Ok(ChatCompletionRequest {
         model,
@@ -372,6 +380,8 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         tensvode_isolation_domain,
         priority,
         queue_timeout_ms,
+        disable_writeback,
+        writeback_alpha_override,
     })
 }
 
@@ -725,6 +735,8 @@ mod serve_anthropic_http;
 mod serve_candidate_parse;
 #[path = "serve_decisions_http.rs"]
 mod serve_decisions_http;
+#[path = "serve_decisions_window.rs"]
+mod serve_decisions_window;
 #[path = "serve_forecasts_http.rs"]
 mod serve_forecasts_http;
 #[path = "serve_realtime_bridge.rs"]
@@ -1307,6 +1319,35 @@ pub fn run_cli_serve_with_runtime(
     }
     let served = serve_on_listener_with_security(&listener, state, security, None)?;
     Ok(format!("served_requests={served}"))
+}
+
+/// Serves an exact number of HTTP requests on a pre-bound loopback `TcpListener` backed by an
+/// already-verified [`tensvode_engine_sdk::TvqPackRuntimeEngine`] (preventing duplicate multi-GiB
+/// weight allocations on 32 GB Apple Silicon hosts during live integration tests).
+pub fn serve_tvqpack_on_listener_bounded(
+    listener: &TcpListener,
+    engine: tensvode_engine_sdk::TvqPackRuntimeEngine,
+    model_id: &str,
+    jev_head_override: Option<&Path>,
+    max_requests: usize,
+) -> CoreResult<usize> {
+    let bind_port = listener.local_addr().ok().map(|a| a.port());
+    let security = Arc::new(serve_security::ServeSecurityConfig {
+        bind_port,
+        ..serve_security::ServeSecurityConfig::default()
+    });
+    let receipt = engine.identity_receipt(model_id, Some("live-tvqpack-bounded"));
+    let pd = ext::PdRuntimeTracker::from_options(&ServePdOptions::default())?;
+    let state = Arc::new(ServerState::try_new_state_with_jev(
+        model_id.to_string(),
+        None,
+        ServeBackend::TvqPack(Box::new(engine)),
+        receipt,
+        pd,
+        jev_head_override,
+        false,
+    )?);
+    serve_on_listener_with_security(listener, state, security, Some(max_requests))
 }
 
 #[cfg(test)]

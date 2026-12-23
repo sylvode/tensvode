@@ -153,6 +153,105 @@ impl ServeBackend {
         }
     }
 
+    /// Executes `ServeBackend::TvqPack` directly, returning `(metrics, token_logprobs, writeback_applied, writeback_gate_alpha)`
+    /// on the caller's stack with zero redundant prefill and zero cross-request state.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn generate_tvqpack_with_details(
+        &self,
+        prompt: &str,
+        opts: &Qwen4GenerateOptions,
+        domain: IsolationDomainId,
+        hints: &serve_voice_ext::ServeExecutionHints,
+        on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> Option<
+        CoreResult<(
+            BackendGenerateOutput,
+            Vec<tensvode_engine_sdk::TvqPackTokenLogprob>,
+            bool,
+            f32,
+        )>,
+    > {
+        let Self::TvqPack(engine) = self else {
+            return None;
+        };
+        Some((|| {
+            let cancel_flag = hints.cancel.clone().or_else(|| opts.cancel.clone());
+            let cancel_tok = hints.cancel_token.clone().unwrap_or_default();
+            if cancel_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+                || cancel_tok.is_cancelled()
+            {
+                cancel_tok.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
+                return Err(CoreError::Cancelled("SSE client disconnected"));
+            }
+            let shared_prefix_hint = hints
+                .shared_prefix_hint
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| opts.shared_prefix_hint.clone().filter(|s| !s.is_empty()));
+            let tvq_opts = tensvode_engine_sdk::TvqPackGenerateOptions {
+                max_tokens: opts.max_tokens.max(1),
+                temperature: opts.temperature,
+                top_p: opts.top_p,
+                seed: None,
+                stop_sequences: opts.stop_sequences.clone(),
+                json_schema: opts.json_schema.clone(),
+                json_grammar: opts.json_grammar,
+                shared_prefix_hint,
+                cache_context_digest: opts.cache_context_digest.clone(),
+                logprobs: opts.logprobs,
+                top_logprobs: opts.top_logprobs,
+                disable_writeback: opts.disable_writeback,
+                writeback_alpha_override: opts.writeback_alpha_override,
+            };
+            let r = match on_delta {
+                Some(cb) => {
+                    let cb_flag = cancel_flag.clone();
+                    let cb_tok = cancel_tok.clone();
+                    let mut guarded_cb = |delta: &str| -> CoreResult<()> {
+                        if cb_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+                            || cb_tok.is_cancelled()
+                        {
+                            cb_tok.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
+                            return Err(CoreError::Cancelled("SSE client disconnected"));
+                        }
+                        cb(delta)
+                    };
+                    engine.generate_tokens_streaming_with_options(
+                        domain,
+                        prompt,
+                        &tvq_opts,
+                        Some(&cancel_tok),
+                        Some(&mut guarded_cb),
+                    )?
+                }
+                None => engine.generate_tokens_streaming_with_options(
+                    domain,
+                    prompt,
+                    &tvq_opts,
+                    Some(&cancel_tok),
+                    None,
+                )?,
+            };
+            Ok((
+                BackendGenerateOutput {
+                    text: r.text,
+                    prompt_tokens: r.prompt_tokens,
+                    completion_tokens: r.generated_token_count,
+                    restored_prefix: r.restored_prefix,
+                    finish_reason: r.finish_reason,
+                    ttft_ms: r.ttft_ms,
+                    itl_ms: r.itl_ms,
+                    decode_tok_s: r.decode_tok_s,
+                },
+                r.token_logprobs,
+                r.writeback_applied,
+                r.writeback_gate_alpha,
+            ))
+        })())
+    }
+
     pub(super) fn context_length(&self) -> usize {
         match self {
             Self::Gemma4(engine) => engine.effective_max_seq_len(),
@@ -452,72 +551,20 @@ impl ServeBackend {
                     decode_tok_s: out.decode_tok_s,
                 })
             }
-            Self::TvqPack(engine) => {
-                let cancel_flag = hints.cancel.clone().or_else(|| opts.cancel.clone());
-                let cancel_tok = hints.cancel_token.clone().unwrap_or_default();
-                if cancel_flag
-                    .as_ref()
-                    .is_some_and(|f| f.load(Ordering::Acquire))
-                    || cancel_tok.is_cancelled()
+            Self::TvqPack(_) => {
+                if (opts.disable_writeback || opts.writeback_alpha_override.is_some())
+                    && self
+                        .generate_tvqpack_with_details(prompt, opts, domain, hints, None)
+                        .is_none()
                 {
-                    cancel_tok.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
-                    return Err(CoreError::Cancelled("SSE client disconnected"));
+                    return Err(CoreError::Unsupported(
+                        "online writeback ablation is only supported on fused Inkling-2 TVQPACK",
+                    ));
                 }
-                let shared_prefix_hint = hints
-                    .shared_prefix_hint
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| opts.shared_prefix_hint.clone().filter(|s| !s.is_empty()));
-                let tvq_opts = tensvode_engine_sdk::TvqPackGenerateOptions {
-                    max_tokens: opts.max_tokens.max(1),
-                    temperature: opts.temperature,
-                    top_p: opts.top_p,
-                    seed: None,
-                    stop_sequences: opts.stop_sequences.clone(),
-                    json_schema: opts.json_schema.clone(),
-                    json_grammar: opts.json_grammar,
-                    shared_prefix_hint,
-                    cache_context_digest: opts.cache_context_digest.clone(),
-                };
-                let r = match on_delta {
-                    Some(cb) => {
-                        let cb_flag = cancel_flag.clone();
-                        let cb_tok = cancel_tok.clone();
-                        let mut guarded_cb = |delta: &str| -> CoreResult<()> {
-                            if cb_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
-                                || cb_tok.is_cancelled()
-                            {
-                                cb_tok.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
-                                return Err(CoreError::Cancelled("SSE client disconnected"));
-                            }
-                            cb(delta)
-                        };
-                        engine.generate_tokens_streaming_with_options(
-                            domain,
-                            prompt,
-                            &tvq_opts,
-                            Some(&cancel_tok),
-                            Some(&mut guarded_cb),
-                        )?
-                    }
-                    None => engine.generate_tokens_streaming_with_options(
-                        domain,
-                        prompt,
-                        &tvq_opts,
-                        Some(&cancel_tok),
-                        None,
-                    )?,
-                };
-                Ok(BackendGenerateOutput {
-                    text: r.text,
-                    prompt_tokens: r.prompt_tokens,
-                    completion_tokens: r.generated_token_count,
-                    restored_prefix: r.restored_prefix,
-                    finish_reason: r.finish_reason,
-                    ttft_ms: r.ttft_ms,
-                    itl_ms: r.itl_ms,
-                    decode_tok_s: r.decode_tok_s,
-                })
+                let (out, _, _, _) = self
+                    .generate_tvqpack_with_details(prompt, opts, domain, hints, on_delta)
+                    .ok_or(CoreError::Unsupported("missing TVQPACK runtime"))??;
+                Ok(out)
             }
             Self::Tier0(engine) => {
                 let req = GenerateRequest {
@@ -849,15 +896,38 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
             admission.on_stream_delta(delta);
             emitter.push_delta_cancellable(delta, &cb_cancel)
         };
-        let gen_res = snap.backend.generate_with_callback_and_hints(
+        if (chat_req.disable_writeback || chat_req.writeback_alpha_override.is_some())
+            && !matches!(*snap.backend, ServeBackend::TvqPack(_))
+        {
+            emitter.stop_heartbeat();
+            let err_sse = "data: {\"error\":{\"message\":\"online writeback ablation is only supported on fused Inkling-2 TVQPACK\",\"type\":\"unsupported_error\"}}\n\ndata: [DONE]\n\n";
+            let _ = emitter.stream.write_all(err_sse.as_bytes());
+            let _ = emitter.stream.flush();
+            return;
+        }
+        let mut tvq_stream_lps: Option<Vec<tensvode_engine_sdk::TvqPackTokenLogprob>> = None;
+        let gen_res = if let Some(tvq_res) = snap.backend.generate_tvqpack_with_details(
             &prompt,
-            &chat_req.image_urls,
             &stream_gen_opts,
-            req_seq,
             compose_prov.isolation_domain_id,
             &stream_hints,
             Some(&mut on_delta),
-        );
+        ) {
+            tvq_res.map(|(out, lps, _, _)| {
+                tvq_stream_lps = Some(lps);
+                out
+            })
+        } else {
+            snap.backend.generate_with_callback_and_hints(
+                &prompt,
+                &chat_req.image_urls,
+                &stream_gen_opts,
+                req_seq,
+                compose_prov.isolation_domain_id,
+                &stream_hints,
+                Some(&mut on_delta),
+            )
+        };
         let metrics = match gen_res {
             Ok(out) => out,
             Err(e) => {
@@ -910,12 +980,19 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
             );
         }
         if chat_req.logprobs && !emitter.write_failed {
-            match super::serve_decisions_http::compute_first_token_logprobs_json(
-                &snap.backend,
-                &prompt,
-                &parsed.content,
-                chat_req.top_logprobs,
-            ) {
+            let lp_res = if let Some(ref lps) = tvq_stream_lps
+                && !lps.is_empty()
+            {
+                Ok(super::serve_decisions_window::format_tvqpack_chat_logprobs_json(lps))
+            } else {
+                super::serve_decisions_http::compute_first_token_logprobs_json(
+                    &snap.backend,
+                    &prompt,
+                    &parsed.content,
+                    chat_req.top_logprobs,
+                )
+            };
+            match lp_res {
                 Ok(lp_json) => {
                     let mut lp_chunk = String::with_capacity(256);
                     lp_chunk.push_str("data: {\"id\":");
@@ -953,14 +1030,44 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
         }
         drop(quant_lease);
     } else {
-        let metrics = match state.generate_batched_or_single_on_snap(
-            &snap,
-            &prompt,
-            &chat_req.image_urls,
-            &gen_opts,
-            req_seq,
-            compose_prov.isolation_domain_id,
-        ) {
+        if (chat_req.disable_writeback || chat_req.writeback_alpha_override.is_some())
+            && !matches!(*snap.backend, ServeBackend::TvqPack(_))
+        {
+            write_json_error(
+                &mut stream,
+                501,
+                "Not Implemented",
+                "online writeback ablation is only supported on fused Inkling-2 TVQPACK",
+                "unsupported_error",
+            );
+            return;
+        }
+        let mut tvq_nonstream_lps: Option<Vec<tensvode_engine_sdk::TvqPackTokenLogprob>> = None;
+        let mut tvq_wb_info: Option<(bool, f32)> = None;
+        let gen_res = if chat_req.image_urls.is_empty()
+            && let Some(tvq_res) = snap.backend.generate_tvqpack_with_details(
+                &prompt,
+                &gen_opts,
+                compose_prov.isolation_domain_id,
+                &exec_hints,
+                None,
+            ) {
+            tvq_res.map(|(out, lps, wb_app, wb_alpha)| {
+                tvq_nonstream_lps = Some(lps);
+                tvq_wb_info = Some((wb_app, wb_alpha));
+                out
+            })
+        } else {
+            state.generate_batched_or_single_on_snap(
+                &snap,
+                &prompt,
+                &chat_req.image_urls,
+                &gen_opts,
+                req_seq,
+                compose_prov.isolation_domain_id,
+            )
+        };
+        let metrics = match gen_res {
             Ok(out) => {
                 admission.settle_once(
                     out.prompt_tokens,
@@ -976,6 +1083,16 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
                     "Bad Request",
                     &e.to_string(),
                     "invalid_request_error",
+                );
+                return;
+            }
+            Err(e @ CoreError::Unsupported(_)) => {
+                write_json_error(
+                    &mut stream,
+                    501,
+                    "Not Implemented",
+                    &e.to_string(),
+                    "unsupported_error",
                 );
                 return;
             }
@@ -1010,22 +1127,28 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
             parsed.finish_reason,
         );
         let logprobs_json = if chat_req.logprobs {
-            match super::serve_decisions_http::compute_first_token_logprobs_json(
-                &snap.backend,
-                &prompt,
-                &parsed.content,
-                chat_req.top_logprobs,
-            ) {
-                Ok(lp) => Some(lp),
-                Err(e) => {
-                    write_json_error(
-                        &mut stream,
-                        501,
-                        "Not Implemented",
-                        &e.to_string(),
-                        "unsupported_error",
-                    );
-                    return;
+            if let Some(ref lps) = tvq_nonstream_lps
+                && !lps.is_empty()
+            {
+                Some(super::serve_decisions_window::format_tvqpack_chat_logprobs_json(lps))
+            } else {
+                match super::serve_decisions_http::compute_first_token_logprobs_json(
+                    &snap.backend,
+                    &prompt,
+                    &parsed.content,
+                    chat_req.top_logprobs,
+                ) {
+                    Ok(lp) => Some(lp),
+                    Err(e) => {
+                        write_json_error(
+                            &mut stream,
+                            501,
+                            "Not Implemented",
+                            &e.to_string(),
+                            "unsupported_error",
+                        );
+                        return;
+                    }
                 }
             }
         } else {
@@ -1041,6 +1164,12 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
         );
         if json.ends_with('}') {
             json.pop();
+            if let Some((wb_app, wb_alpha)) = tvq_wb_info {
+                json.push_str(&format!(
+                    ",\"tensvode_writeback\":{{\"applied\":{},\"gate_alpha\":{:.6}}}",
+                    wb_app, wb_alpha
+                ));
+            }
             compose_prov.append_json_field(&mut json);
             if let Some(ref ql) = quant_lease {
                 crate::quant_control_http::append_quant_provenance_json(&mut json, ql);

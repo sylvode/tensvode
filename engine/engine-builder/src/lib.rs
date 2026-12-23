@@ -69,15 +69,16 @@ pub mod hw_autotune;
     clippy::chunks_exact_to_as_chunks
 )]
 pub(crate) mod inkling2_cuda_wire;
-pub mod inkling2_fused_cuda;
-pub mod inkling2_fused_decode;
-pub mod inkling2_fused_math;
-pub mod inkling2_fused_metal;
 #[allow(
     clippy::collapsible_if,
     clippy::manual_is_multiple_of,
     clippy::chunks_exact_to_as_chunks
 )]
+pub mod inkling2_decisions_logprobs;
+pub mod inkling2_fused_cuda;
+pub mod inkling2_fused_decode;
+pub mod inkling2_fused_math;
+pub mod inkling2_fused_metal;
 pub mod inkling2_fused_tvqpack;
 pub mod inkling2_gguf;
 pub mod inkling2_gguf_to_tvqpack;

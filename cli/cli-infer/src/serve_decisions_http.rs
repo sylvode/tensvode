@@ -756,13 +756,44 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
         .and_then(Value::as_f64)
         .map(|v| v as f32);
 
-    let (hidden, gpu_resident_hidden) = match extract_single_pass_hidden(
+    let window_cfg = match super::serve_decisions_window::parse_decision_window_config(&root) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                &e.to_string(),
+                "invalid_request_error",
+            );
+            return;
+        }
+    };
+
+    let mut head_ref = mounted_head.clone();
+    if let Some(temp) = root.get("temperature").and_then(Value::as_f64) {
+        if !temp.is_finite() || temp <= 0.0 {
+            write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                "temperature must be finite and > 0",
+                "invalid_request_error",
+            );
+            return;
+        }
+        head_ref.calibration_temp = temp as f32;
+    }
+
+    let probe_batch = match super::serve_decisions_window::extract_decision_probes_for_backend(
         &snap.backend,
         &prompt_text,
         mounted_head.hidden_dim,
         head_source,
+        window_cfg,
+        extract_single_pass_hidden,
     ) {
-        Ok(pair) => pair,
+        Ok(b) => b,
         Err(e @ CoreError::Unsupported(_)) => {
             write_json_error(
                 stream,
@@ -794,57 +825,21 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
             return;
         }
     };
+    let gpu_resident_hidden = probe_batch.used_resident_gpu;
 
-    let mut head_ref = mounted_head.clone();
-    if let Some(temp) = root.get("temperature").and_then(Value::as_f64) {
-        if !temp.is_finite() || temp <= 0.0 {
-            write_json_error(
-                stream,
-                400,
-                "Bad Request",
-                "temperature must be finite and > 0",
-                "invalid_request_error",
-            );
-            return;
-        }
-        head_ref.calibration_temp = temp as f32;
-    }
-
-    let eval_result: CoreResult<(
-        tensvode_model_head::CalibratedDecisionOutput,
-        Option<String>,
-        Option<Vec<Value>>,
-    )> = match parsed_candidates {
-        super::serve_candidate_parse::ParsedDecisionCandidates::Bound(bindings) => head_ref
-            .prejudge_bound_candidates(&hidden, &bindings, act_min_confidence, escalate_threshold)
-            .map(|res| {
-                let best_opt = bindings
-                    .get(res.decision.best_index)
-                    .map(|b| b.action_id.clone());
-                let ranked_json = res
-                    .ranked
-                    .into_iter()
-                    .map(|s| json!({ "id": s.action_id, "raw_score": s.raw_score, "prob": s.prob }))
-                    .collect();
-                (res.decision, best_opt, Some(ranked_json))
-            }),
-        super::serve_candidate_parse::ParsedDecisionCandidates::LabelsOnly(labels) => {
-            let labels_for_resp = labels.clone();
-            let req = BoundedDecisionRequest {
-                candidate_embeddings: Vec::new(),
-                candidate_labels: labels,
-                act_min_confidence,
-                escalate_threshold,
-            };
-            head_ref.prejudge_bounded(&hidden, &req).map(|dec| {
-                let best_opt = labels_for_resp.get(dec.best_index).cloned();
-                (dec, best_opt, None)
-            })
-        }
-    };
+    let eval_result = super::serve_decisions_window::evaluate_and_aggregate_decision_probes(
+        &head_ref,
+        &parsed_candidates,
+        act_min_confidence,
+        escalate_threshold,
+        &probe_batch,
+    );
 
     match eval_result {
-        Ok((dec, best_option, ranked_candidates)) => {
+        Ok(agg) => {
+            let dec = agg.decision;
+            let best_option = agg.best_option;
+            let ranked_candidates = agg.ranked_candidates;
             let decision_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut resp_obj = json!({
                 "schema": TV_COMPOSE_JEV_SCHEMA_V2,
@@ -874,6 +869,9 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
                 }
                 if let Some(qk) = query_kind {
                     map.insert("query_kind".to_string(), Value::String(qk));
+                }
+                if let Some(wt) = agg.window_telemetry {
+                    map.insert("window_aggregation".to_string(), wt);
                 }
             }
             let resp = resp_obj.to_string();
@@ -1088,14 +1086,27 @@ fn compute_exact_first_token_distribution(
                 exact_ds41_first_token_distribution(ds41.as_ref(), prompt, generated_text, k)
             } else if let Some(ink2) = pkg.real_inkling2_engine() {
                 let raw_logits = ink2.exact_first_token_logits(prompt)?;
-                let logits: Vec<f64> = raw_logits.into_iter().map(f64::from).collect();
-                let actual_id = generated_text
-                    .strip_prefix("tok_")
-                    .and_then(|r| r.split_whitespace().next())
-                    .and_then(|s| s.parse::<usize>().ok());
+                let unpadded = ink2.spec().effective_unpadded_vocab().min(raw_logits.len());
+                let logits: Vec<f64> = raw_logits[..unpadded]
+                    .iter()
+                    .copied()
+                    .map(f64::from)
+                    .collect();
+                let actual_id = if generated_text.is_empty() {
+                    None
+                } else if !ink2.has_hf_tokenizer() {
+                    generated_text
+                        .strip_prefix("tok_")
+                        .and_then(|r| r.split_whitespace().next())
+                        .and_then(|s| s.parse::<usize>().ok())
+                } else {
+                    ink2.tokenize_text(generated_text)
+                        .ok()
+                        .and_then(|ids| ids.first().map(|&id| id as usize))
+                };
                 finalize_logprobs_distribution(&logits, actual_id, k, |id| {
-                    let label = format!("tok_{id}");
-                    let bytes = label.as_bytes().to_vec();
+                    let bytes = ink2.decode_token_bytes(id as u32);
+                    let label = String::from_utf8_lossy(&bytes).into_owned();
                     (label, bytes)
                 })
             } else {

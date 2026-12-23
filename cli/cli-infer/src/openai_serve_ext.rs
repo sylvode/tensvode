@@ -207,6 +207,9 @@ impl Qwen4ServeBatcher {
             && opts.isolation_domain_id.is_none()
             && opts.cache_context_digest.is_none()
             && opts.cancel.is_none()
+            && !opts.logprobs
+            && !opts.disable_writeback
+            && opts.writeback_alpha_override.is_none()
     }
 
     #[must_use]

@@ -25,7 +25,9 @@ use crate::ds41_prompt::{
     Ds41ByteFallbackTokenizer, Ds41Message, Ds41PromptMode, Ds41UserPart, encode_ds41_prompt,
 };
 use crate::ds41_real_forward::Ds41RealEngine;
-use crate::inkling2_fused_tvqpack::{Inkling2FusedRuntime, is_inkling2_fused_tvqpack_dir};
+use crate::inkling2_fused_tvqpack::{
+    Inkling2FusedRuntime, TvqPackTokenLogprob, is_inkling2_fused_tvqpack_dir,
+};
 use crate::lora_adapter::{ModelIdentityReceipt, ShardReceiptEntry};
 
 /// Mandatory 1M context baseline (`1,048,576` tokens).
@@ -58,6 +60,9 @@ pub struct TvqPackGenerateReport {
     pub total_ms: f64,
     pub verified_weight_bytes_read: usize,
     pub verified_engram_rows_read: usize,
+    pub token_logprobs: Vec<TvqPackTokenLogprob>,
+    pub writeback_applied: bool,
+    pub writeback_gate_alpha: f32,
 }
 
 /// Live verified runtime engine executing sealed `TVQPACK` v1.0 packages (`A5-C1`).
@@ -84,6 +89,38 @@ pub struct TvqPackRuntimeEngine {
 }
 
 impl TvqPackRuntimeEngine {
+    /// Wraps an already-verified shared [`Inkling2FusedRuntime`] handle without re-reading or
+    /// duplicating multi-GiB weights in unified memory.
+    #[must_use]
+    pub fn from_shared_inkling2(inkling2: Arc<Inkling2FusedRuntime>) -> Self {
+        let package_dir = inkling2.package_dir().to_path_buf();
+        let root_digest_hex = if inkling2.base_sha256().is_empty() {
+            inkling2.payload_sha256().to_string()
+        } else {
+            inkling2.base_sha256().to_string()
+        };
+        let binding_id_hex = inkling2.manifest_sha256().to_string();
+        let quantization_summary = inkling2.lineage().quant_codec.clone();
+        let context_length = inkling2.context_length();
+        let verified_weight_bytes = inkling2.verified_payload_bytes();
+        Self {
+            package_dir,
+            bound: None,
+            handle: None,
+            model_family: inkling2.spec().model_type.clone(),
+            root_digest_hex,
+            binding_id_hex,
+            quantization_summary,
+            is_ds41: false,
+            context_length,
+            tokenizer: Ds41ByteFallbackTokenizer::default(),
+            real_ds41: None,
+            real_inkling2: Some(inkling2),
+            weight_signature: [0.0_f32; 64],
+            verified_weight_bytes,
+        }
+    }
+
     /// Opens and strictly verifies a `TVQPACK` v1.0 directory on disk.
     pub fn open(path: &Path) -> CoreResult<Self> {
         if !is_tvqpack_dir(path) {
@@ -99,31 +136,7 @@ impl TvqPackRuntimeEngine {
 
         if is_inkling2_fused_tvqpack_dir(path) {
             let inkling2 = Arc::new(Inkling2FusedRuntime::open_tvqpack_dir(path)?);
-            let root_digest_hex = if inkling2.base_sha256().is_empty() {
-                inkling2.payload_sha256().to_string()
-            } else {
-                inkling2.base_sha256().to_string()
-            };
-            let binding_id_hex = inkling2.manifest_sha256().to_string();
-            let quantization_summary = inkling2.lineage().quant_codec.clone();
-            let context_length = inkling2.context_length();
-            let verified_weight_bytes = inkling2.verified_payload_bytes();
-            return Ok(Self {
-                package_dir: path.to_path_buf(),
-                bound: None,
-                handle: None,
-                model_family: inkling2.spec().model_type.clone(),
-                root_digest_hex,
-                binding_id_hex,
-                quantization_summary,
-                is_ds41: false,
-                context_length,
-                tokenizer: Ds41ByteFallbackTokenizer::default(),
-                real_ds41: None,
-                real_inkling2: Some(inkling2),
-                weight_signature: [0.0_f32; 64],
-                verified_weight_bytes,
-            });
+            return Ok(Self::from_shared_inkling2(inkling2));
         }
 
         let binder = StrictArtifactBinder::new();
@@ -506,6 +519,16 @@ impl TvqPackRuntimeEngine {
                 "json_schema/json_grammar constrained decoding is not supported on this TVQPACK backend",
             ));
         }
+        if opts.disable_writeback || opts.writeback_alpha_override.is_some() {
+            return Err(CoreError::Unsupported(
+                "online writeback ablation requires a fused Inkling-2 TVQPACK runtime",
+            ));
+        }
+        if opts.logprobs && self.real_ds41.is_none() {
+            return Err(CoreError::Unsupported(
+                "exact vocabulary logprobs unavailable on non-neural TVQPACK stub",
+            ));
+        }
         self.generate_tokens_streaming_with_domain(
             domain,
             prompt,
@@ -551,6 +574,9 @@ impl TvqPackRuntimeEngine {
                     .verified_weight_bytes_read
                     .max(self.verified_weight_bytes),
                 verified_engram_rows_read: out.verified_engram_rows_read,
+                token_logprobs: Vec::new(),
+                writeback_applied: false,
+                writeback_gate_alpha: 0.0,
             });
         }
         if let Some(ref ink2) = self.real_inkling2 {
@@ -691,6 +717,9 @@ impl TvqPackRuntimeEngine {
             total_ms,
             verified_weight_bytes_read: self.verified_weight_bytes,
             verified_engram_rows_read,
+            token_logprobs: Vec::new(),
+            writeback_applied: false,
+            writeback_gate_alpha: 0.0,
         })
     }
 }

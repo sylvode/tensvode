@@ -62,6 +62,14 @@ pub struct Qwen4GenerateOptions {
     pub shared_prefix_hint: Option<String>,
     /// Cooperative cancellation flag polled before prefill chunks and decode steps.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Requests exact per-token vocabulary `log_softmax` distributions during decode (`TVQPACK`).
+    pub logprobs: bool,
+    /// Number of top vocabulary entries (`1..=20`) captured per token when `logprobs == true`.
+    pub top_logprobs: usize,
+    /// Online ablation flag forcing `writeback_gate` (`alpha = 0.0`) on fused `TVQPACK` models.
+    pub disable_writeback: bool,
+    /// Optional explicit online `writeback_gate` (`gate_alpha`) override on fused `TVQPACK` models.
+    pub writeback_alpha_override: Option<f32>,
 }
 
 impl Default for Qwen4GenerateOptions {
@@ -90,6 +98,10 @@ impl Qwen4GenerateOptions {
             cache_context_digest: None,
             shared_prefix_hint: None,
             cancel: None,
+            logprobs: false,
+            top_logprobs: 0,
+            disable_writeback: false,
+            writeback_alpha_override: None,
         }
     }
 

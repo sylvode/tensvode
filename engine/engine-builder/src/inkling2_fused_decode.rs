@@ -711,10 +711,13 @@ impl Inkling2CausalDecodeSession {
                         site_name: "loop.pass_end".to_string(),
                     };
                     if actual_site == wb.site_id {
-                        let alpha_override =
-                            matches!(mode, Inkling2WritebackEvalMode::AblateAlphaZero)
-                                .then_some(0.0_f32);
+                        let alpha_override = mode.alpha_override();
                         effective_alpha = alpha_override.unwrap_or(wb.gate_alpha);
+                        if !effective_alpha.is_finite() {
+                            return Err(CoreError::NumericalFault(
+                                "non-finite writeback gate_alpha in continue_from_loop1_probe",
+                            ));
+                        }
                         if wb.apply_in_loop_with_gate_override(
                             &mut cur,
                             &probe.decision_16d,
@@ -932,10 +935,13 @@ impl Inkling2CausalDecodeSession {
                         site_name: "loop.pass_end".to_string(),
                     };
                     if actual_site == wb.site_id {
-                        let alpha_override =
-                            matches!(mode, Inkling2WritebackEvalMode::AblateAlphaZero)
-                                .then_some(0.0_f32);
+                        let alpha_override = mode.alpha_override();
                         effective_alpha = alpha_override.unwrap_or(wb.gate_alpha);
+                        if !effective_alpha.is_finite() {
+                            return Err(CoreError::NumericalFault(
+                                "non-finite writeback gate_alpha in step_token_with_accel",
+                            ));
+                        }
                         if wb.apply_in_loop_with_gate_override(
                             &mut cur,
                             &decision_16d,
@@ -993,9 +999,10 @@ impl Inkling2CausalDecodeSession {
                             }
                             build_jev_16d_signal(&h_clone, &loop1_hidden)?
                         }
-                        // Normal inference & alpha=0 ablation borrow frozen head weights directly (zero clone).
+                        // Normal inference & alpha override borrow frozen head weights directly (zero clone).
                         Inkling2WritebackEvalMode::TrainedEmbedded
-                        | Inkling2WritebackEvalMode::AblateAlphaZero => {
+                        | Inkling2WritebackEvalMode::AblateAlphaZero
+                        | Inkling2WritebackEvalMode::OverrideGateAlpha { .. } => {
                             build_jev_16d_signal(base_head, &loop1_hidden)?
                         }
                     };
@@ -1564,8 +1571,7 @@ pub(crate) fn compute_batch_jev_and_writeback(
         ));
     };
 
-    let alpha_override =
-        matches!(mode, Inkling2WritebackEvalMode::AblateAlphaZero).then_some(0.0_f32);
+    let alpha_override = mode.alpha_override();
     let effective_alpha = alpha_override.unwrap_or(wb.gate_alpha);
     if !effective_alpha.is_finite() {
         return Err(CoreError::NumericalFault(

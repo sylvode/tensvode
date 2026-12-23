@@ -17,6 +17,11 @@ use tensvode_loader_tokenizer::HfJsonTokenizer;
 use tensvode_model_head::{JevMoRDecisionHead, WritebackSiteId, ZeroInitGatedWritebackModule};
 use tensvode_model_ir::{HeadBundle, HeadTensorEntry, sha256_hex};
 
+pub use crate::inkling2_decisions_logprobs::{
+    DEFAULT_DECISION_WINDOW_STRIDE, DEFAULT_DECISION_WINDOW_TOKENS, Inkling2Loop1WindowBatch,
+    Inkling2Loop1WindowProbe, TvqPackGenerateOptions, TvqPackTokenLogprob, TvqPackTopLogprobEntry,
+    build_sliding_window_spans, compute_exact_vocab_token_logprob, select_window_frontier_offsets,
+};
 pub use crate::inkling2_fused_decode::{
     Inkling2CausalComputeAccel, Inkling2CausalDecodeSession, Inkling2CausalStepOutput,
 };
@@ -88,6 +93,8 @@ pub enum Inkling2WritebackEvalMode {
     TrainedEmbedded,
     /// Ablation control 1: force `gate_alpha = 0.0` (bit-exact identity writeback).
     AblateAlphaZero,
+    /// Online `gate_alpha` override for causal writeback sensitivity / A-B evaluation.
+    OverrideGateAlpha { alpha: f32 },
     /// Ablation control 2: perturb embedded `JevMoRDecisionHead` weights by `+delta`.
     PerturbedJevHead { delta: f32 },
 }
@@ -115,6 +122,7 @@ pub struct FusedCacheEpochKey {
     pub payload_sha256: String,
     pub adapter_sha256: String,
     pub head_sha256: String,
+    pub writeback_tag: String,
     pub depth: usize,
     pub generation: u64,
 }
@@ -440,14 +448,15 @@ pub fn is_inkling2_fused_tvqpack_dir(dir: &Path) -> bool {
 /// opened strictly from a standalone `TVQPACK` directory (`parent_reads == 0`).
 pub struct Inkling2FusedRuntime {
     package_dir: PathBuf,
-    weights: Arc<Inkling2WorkingWeights>,
-    tokenizer: Option<HfJsonTokenizer>,
+    pub(crate) weights: Arc<Inkling2WorkingWeights>,
+    pub(crate) tokenizer: Option<HfJsonTokenizer>,
     #[cfg(feature = "cuda")]
     cuda_loop1: Option<Mutex<tensvode_cuda_core::CudaInkling2Loop1Resident>>,
     #[cfg(feature = "cuda")]
-    cuda_causal: Option<Mutex<tensvode_cuda_core::CudaInkling2CausalResident>>,
+    pub(crate) cuda_causal: Option<Mutex<tensvode_cuda_core::CudaInkling2CausalResident>>,
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    metal_causal: Option<Mutex<crate::inkling2_fused_metal::MetalInkling2CausalResident>>,
+    pub(crate) metal_causal:
+        Option<Mutex<crate::inkling2_fused_metal::MetalInkling2CausalResident>>,
     embedded_head: Option<JevMoRDecisionHead>,
     embedded_head_sha256: Option<String>,
     embedded_writeback: Option<ZeroInitGatedWritebackModule>,
@@ -912,6 +921,14 @@ impl Inkling2FusedRuntime {
     }
 
     fn current_cache_epoch(&self, depth: usize) -> FusedCacheEpochKey {
+        self.current_cache_epoch_for_mode(depth, Inkling2WritebackEvalMode::TrainedEmbedded)
+    }
+
+    fn current_cache_epoch_for_mode(
+        &self,
+        depth: usize,
+        mode: Inkling2WritebackEvalMode,
+    ) -> FusedCacheEpochKey {
         FusedCacheEpochKey {
             payload_sha256: self.payload_sha256.clone(),
             adapter_sha256: self
@@ -923,6 +940,7 @@ impl Inkling2FusedRuntime {
                 .embedded_head_sha256
                 .clone()
                 .unwrap_or_else(|| "none".to_string()),
+            writeback_tag: mode.cache_tag(),
             depth,
             generation: self.cache_generation.load(Ordering::Acquire) as u64,
         }
@@ -942,7 +960,7 @@ impl Inkling2FusedRuntime {
 
     /// Steps a batch of causal Loop-1 tokens through the mounted resident GPU accelerator (CUDA or
     /// Apple Silicon Metal) fail-closed, returning `(last_hidden, used_resident_gpu)`.
-    fn step_loop1_batch_with_resident_device(
+    pub(crate) fn step_loop1_batch_with_resident_device(
         &self,
         sess: &mut Inkling2CausalDecodeSession,
         tokens: &[u32],
@@ -1346,44 +1364,6 @@ impl Inkling2FusedRuntime {
             ablation_passed,
         })
     }
-
-    /// Returns exact first-token logits from the fused Loop-1 -> Loop-2/3 graph for `logprobs`.
-    pub fn exact_first_token_logits(&self, prompt: &str) -> CoreResult<Vec<f32>> {
-        Ok(self
-            .forward_fused_logits_with_mode(prompt, Inkling2WritebackEvalMode::TrainedEmbedded)?
-            .logits)
-    }
-}
-
-/// Options for fused `Inkling-2` TVQPACK causal streaming generation (`temperature`, `top_p`,
-/// deterministic `seed`, `stop_sequences`, static `shared_prefix_hint`, and schema checks).
-#[derive(Clone, Debug)]
-pub struct TvqPackGenerateOptions {
-    pub max_tokens: usize,
-    pub temperature: f32,
-    pub top_p: f32,
-    pub seed: Option<u64>,
-    pub stop_sequences: Vec<String>,
-    pub json_schema: Option<String>,
-    pub json_grammar: bool,
-    pub shared_prefix_hint: Option<String>,
-    pub cache_context_digest: Option<String>,
-}
-
-impl Default for TvqPackGenerateOptions {
-    fn default() -> Self {
-        Self {
-            max_tokens: 64,
-            temperature: 0.0,
-            top_p: 1.0,
-            seed: None,
-            stop_sequences: Vec::new(),
-            json_schema: None,
-            json_grammar: false,
-            shared_prefix_hint: None,
-            cache_context_digest: None,
-        }
-    }
 }
 
 /// Domain-isolated causal autoregressive generation with optional SSD KV paging & eviction.
@@ -1455,6 +1435,14 @@ impl Inkling2FusedRuntime {
                 "json_schema/json_grammar constrained decoding is not supported on fused Inkling2 TVQPACK",
             ));
         }
+        let wb_mode = opts.effective_writeback_mode()?;
+        if opts.writeback_alpha_override.is_some_and(|a| a != 0.0_f32)
+            && self.embedded_writeback.is_none()
+        {
+            return Err(CoreError::Unsupported(
+                "fused Inkling2 TVQPACK has no embedded writeback module to apply non-zero writeback_alpha",
+            ));
+        }
         let max_new = opts.max_tokens.max(1);
         let t_start = Instant::now();
         let formatted_prompt;
@@ -1473,20 +1461,30 @@ impl Inkling2FusedRuntime {
             ));
         }
 
-        // 1. Batched causal prefill with L1 in-memory + L2 SSD static-prefix KV reuse.
+        // 1. Batched causal prefill with writeback-isolated L1 in-memory + L2 SSD static-prefix KV reuse.
         let static_prefix_len = resolve_inkling2_static_prefix_len(
             effective_prompt,
             &prompt_ids,
             opts.shared_prefix_hint.as_deref(),
             |s| self.tokenize_text(s),
         )?;
-        let epoch = self.current_cache_epoch(self.weights.spec.num_passes.max(1));
+        let epoch = self.current_cache_epoch_for_mode(self.weights.spec.num_passes.max(1), wb_mode);
         let ctx_digest = opts.cache_context_digest.as_deref().unwrap_or("");
+        let active_ssd_kv = wb_mode
+            .is_trained_default()
+            .then_some(self.ssd_kv.as_ref())
+            .flatten();
+        let mut obs_wb_applied = false;
+        let mut obs_wb_alpha = wb_mode.alpha_override().unwrap_or_else(|| {
+            self.embedded_writeback
+                .as_ref()
+                .map_or(0.0_f32, |w| w.gate_alpha)
+        });
         let (mut session, mut cur_logits, restored_prefix, _ssd_lease) =
             prefill_with_l1_and_ssd_kv(
                 &self.prefix_cache,
                 &epoch,
-                self.ssd_kv.as_ref(),
+                active_ssd_kv,
                 domain,
                 ctx_digest,
                 &prompt_ids,
@@ -1495,13 +1493,11 @@ impl Inkling2FusedRuntime {
                 ctx_limit,
                 cancel,
                 |sess, slice, compute_logits| {
-                    self.prefill_causal_slice(
-                        sess,
-                        slice,
-                        Inkling2WritebackEvalMode::TrainedEmbedded,
-                        compute_logits,
-                        cancel,
-                    )
+                    let out =
+                        self.prefill_causal_slice(sess, slice, wb_mode, compute_logits, cancel)?;
+                    obs_wb_applied |= out.writeback_applied;
+                    obs_wb_alpha = out.writeback_gate_alpha;
+                    Ok(out)
                 },
             )?;
 
@@ -1509,6 +1505,9 @@ impl Inkling2FusedRuntime {
         let eos_id = self.tokenizer.as_ref().map(|t| t.eos_token().0 as usize);
         let has_hf_tok = self.tokenizer.is_some();
         let unpadded_vocab = self.weights.spec.effective_unpadded_vocab();
+        let top_lp_k = opts.top_logprobs.max(1);
+        let mut token_logprobs: Vec<TvqPackTokenLogprob> = Vec::new();
+        let mut fallback_step0_lp: Option<TvqPackTokenLogprob> = None;
         let mut rng_state = opts.seed.unwrap_or_else(|| {
             let mut h = 0x517C_C1B7_2722_0A95_u64;
             for &id in &prompt_ids {
@@ -1544,6 +1543,20 @@ impl Inkling2FusedRuntime {
                 opts.top_p,
                 &mut rng_state,
             );
+            let step_lp = if opts.logprobs {
+                Some(compute_exact_vocab_token_logprob(
+                    &cur_logits,
+                    unpadded_vocab,
+                    best_tok,
+                    top_lp_k,
+                    |tid| self.decode_token_bytes(tid),
+                )?)
+            } else {
+                None
+            };
+            if step == 0 && fallback_step0_lp.is_none() {
+                fallback_step0_lp.clone_from(&step_lp);
+            }
             let raw_bytes_opt = self
                 .tokenizer
                 .as_ref()
@@ -1563,12 +1576,10 @@ impl Inkling2FusedRuntime {
                     .is_some_and(|s| s.starts_with("<|") && s.ends_with("|>"))
             {
                 if step + 1 < max_new {
-                    let next = self.step_causal_session(
-                        &mut session,
-                        best_tok as u32,
-                        Inkling2WritebackEvalMode::TrainedEmbedded,
-                        true,
-                    )?;
+                    let next =
+                        self.step_causal_session(&mut session, best_tok as u32, wb_mode, true)?;
+                    obs_wb_applied |= next.writeback_applied;
+                    obs_wb_alpha = next.writeback_gate_alpha;
                     cur_logits = next.logits;
                 }
                 continue;
@@ -1586,6 +1597,7 @@ impl Inkling2FusedRuntime {
                 format!("tok_{best_tok}")
             };
 
+            let prev_emitted_len = emitted_text.len();
             generated_count += 1;
             if !first_visible_recorded && (!chunk.is_empty() || generated_count == 1) {
                 ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
@@ -1604,6 +1616,11 @@ impl Inkling2FusedRuntime {
                 }
             }
             if let Some(cut) = hit_stop {
+                if cut > prev_emitted_len
+                    && let Some(lp) = step_lp
+                {
+                    token_logprobs.push(lp);
+                }
                 emitted_text.truncate(cut);
                 if let Some(cb) = on_delta.as_deref_mut()
                     && emitted_text.len() > emitted_byte_len
@@ -1613,6 +1630,9 @@ impl Inkling2FusedRuntime {
                 }
                 finish_reason = "stop";
                 break;
+            }
+            if let Some(lp) = step_lp {
+                token_logprobs.push(lp);
             }
 
             if let Some(cb) = on_delta.as_deref_mut() {
@@ -1633,14 +1653,18 @@ impl Inkling2FusedRuntime {
             }
 
             if step + 1 < max_new {
-                let next = self.step_causal_session(
-                    &mut session,
-                    best_tok as u32,
-                    Inkling2WritebackEvalMode::TrainedEmbedded,
-                    true,
-                )?;
+                let next =
+                    self.step_causal_session(&mut session, best_tok as u32, wb_mode, true)?;
+                obs_wb_applied |= next.writeback_applied;
+                obs_wb_alpha = next.writeback_gate_alpha;
                 cur_logits = next.logits;
             }
+        }
+        if opts.logprobs
+            && token_logprobs.is_empty()
+            && let Some(lp0) = fallback_step0_lp
+        {
+            token_logprobs.push(lp0);
         }
 
         let tail = utf8_buf.flush_remaining();
@@ -1682,6 +1706,9 @@ impl Inkling2FusedRuntime {
             total_ms,
             verified_weight_bytes_read: self.verified_payload_bytes,
             verified_engram_rows_read: 0,
+            token_logprobs,
+            writeback_applied: obs_wb_applied && obs_wb_alpha != 0.0_f32,
+            writeback_gate_alpha: obs_wb_alpha,
         })
     }
 

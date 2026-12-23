@@ -107,6 +107,14 @@ pub(in super::super) fn handle_completions(
         .unwrap_or(false);
     let priority = route_admission::parse_request_priority(&root);
     let queue_timeout_ms = route_admission::parse_queue_timeout_ms(&root);
+    let (disable_writeback, writeback_alpha_override) =
+        match super::super::serve_decisions_window::parse_online_writeback_controls(&root) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                write_json_error(stream, 400, "Bad Request", &msg, "invalid_request_error");
+                return;
+            }
+        };
     let mut stop = Vec::new();
     if let Some(sv) = root.get("stop") {
         if let Some(s) = sv.as_str() {
@@ -172,6 +180,10 @@ pub(in super::super) fn handle_completions(
     let mut opts = Qwen4GenerateOptions::new(max_tokens, temperature)
         .with_cache_isolation(compose_prov.isolation_domain_id.raw(), cache_ctx_digest);
     opts.stop_sequences = stop;
+    opts.logprobs = req_logprobs_k.is_some();
+    opts.top_logprobs = req_logprobs_k.unwrap_or(0);
+    opts.disable_writeback = disable_writeback;
+    opts.writeback_alpha_override = writeback_alpha_override;
 
     if stream_mode {
         route_admission::stream_completions_sse(
@@ -192,40 +204,33 @@ pub(in super::super) fn handle_completions(
     let mut prompt_tokens_total = 0_usize;
     let mut comp_tokens_total = 0_usize;
     let mut restored_prefix_total = 0_usize;
+    let mut last_tvq_wb: Option<(bool, f32)> = None;
     let mut choices_json = String::from("[");
     for (idx, prompt) in prompts.iter().enumerate() {
-        let out = match state.generate_batched_or_single_on_snap(
-            &snap,
+        let exec_hints = super::super::serve_voice_ext::ServeExecutionHints::default();
+        let (out, tvq_lp) = if let Some(tvq_res) = snap.backend.generate_tvqpack_with_details(
             prompt,
-            &[],
             &opts,
-            req_seq,
             compose_prov.isolation_domain_id,
+            &exec_hints,
+            None,
         ) {
-            Ok(v) => v,
-            Err(e) => {
-                write_json_error(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    &e.to_string(),
-                    "server_error",
-                );
-                return;
-            }
-        };
-        prompt_tokens_total = prompt_tokens_total.saturating_add(out.prompt_tokens);
-        comp_tokens_total = comp_tokens_total.saturating_add(out.completion_tokens);
-        restored_prefix_total = restored_prefix_total.saturating_add(out.restored_prefix);
-        let logprobs_json = match req_logprobs_k {
-            Some(k) => match super::super::serve_decisions_http::compute_completions_first_token_logprobs_json(
-                &snap.backend,
-                prompt,
-                &out.text,
-                k,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
+            match tvq_res {
+                Ok((m, lps, wb_app, wb_alpha)) => {
+                    last_tvq_wb = Some((wb_app, wb_alpha));
+                    (m, Some(lps))
+                }
+                Err(e @ CoreError::Config(_)) => {
+                    write_json_error(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &e.to_string(),
+                        "invalid_request_error",
+                    );
+                    return;
+                }
+                Err(e @ CoreError::Unsupported(_)) => {
                     write_json_error(
                         stream,
                         501,
@@ -235,7 +240,71 @@ pub(in super::super) fn handle_completions(
                     );
                     return;
                 }
-            },
+                Err(e) => {
+                    write_json_error(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &e.to_string(),
+                        "server_error",
+                    );
+                    return;
+                }
+            }
+        } else {
+            match state.generate_batched_or_single_on_snap(
+                &snap,
+                prompt,
+                &[],
+                &opts,
+                req_seq,
+                compose_prov.isolation_domain_id,
+            ) {
+                Ok(v) => (v, None),
+                Err(e) => {
+                    write_json_error(
+                        stream,
+                        500,
+                        "Internal Server Error",
+                        &e.to_string(),
+                        "server_error",
+                    );
+                    return;
+                }
+            }
+        };
+        prompt_tokens_total = prompt_tokens_total.saturating_add(out.prompt_tokens);
+        comp_tokens_total = comp_tokens_total.saturating_add(out.completion_tokens);
+        restored_prefix_total = restored_prefix_total.saturating_add(out.restored_prefix);
+        let logprobs_json = match req_logprobs_k {
+            Some(k) => {
+                if let Some(ref lps) = tvq_lp
+                    && !lps.is_empty()
+                {
+                    super::super::serve_decisions_window::format_tvqpack_completions_logprobs_json(
+                        lps,
+                    )
+                } else {
+                    match super::super::serve_decisions_http::compute_completions_first_token_logprobs_json(
+                        &snap.backend,
+                        prompt,
+                        &out.text,
+                        k,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            write_json_error(
+                                stream,
+                                501,
+                                "Not Implemented",
+                                &e.to_string(),
+                                "unsupported_error",
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
             None => "null".to_string(),
         };
         let full_text = if echo {
@@ -273,9 +342,15 @@ pub(in super::super) fn handle_completions(
     body.push_str(",\"choices\":");
     body.push_str(&choices_json);
     body.push_str(&format!(
-        ",\"usage\":{{\"prompt_tokens\":{prompt_tokens_total},\"completion_tokens\":{comp_tokens_total},\"total_tokens\":{}}}}}",
+        ",\"usage\":{{\"prompt_tokens\":{prompt_tokens_total},\"completion_tokens\":{comp_tokens_total},\"total_tokens\":{}}}",
         prompt_tokens_total.saturating_add(comp_tokens_total)
     ));
+    if let Some((wb_app, wb_alpha)) = last_tvq_wb {
+        body.push_str(&format!(
+            ",\"tensvode_writeback\":{{\"applied\":{wb_app},\"gate_alpha\":{wb_alpha:.6}}}"
+        ));
+    }
+    body.push('}');
     write_http_response(stream, 200, "OK", "application/json", body.as_bytes());
 }
 
@@ -562,6 +637,14 @@ pub(in super::super) fn handle_responses(
     let enable_thinking = route_admission::parse_enable_thinking(&root);
     let priority = route_admission::parse_request_priority(&root);
     let queue_timeout_ms = route_admission::parse_queue_timeout_ms(&root);
+    let (disable_writeback, writeback_alpha_override) =
+        match super::super::serve_decisions_window::parse_online_writeback_controls(&root) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                write_json_error(stream, 400, "Bad Request", &msg, "invalid_request_error");
+                return;
+            }
+        };
 
     let iso_domain_req = root
         .get("tensvode_isolation_domain")
@@ -625,6 +708,8 @@ pub(in super::super) fn handle_responses(
         .with_cache_isolation(compose_prov.isolation_domain_id.raw(), cache_ctx_digest);
     opts.json_grammar = json_grammar;
     opts.json_schema = json_schema;
+    opts.disable_writeback = disable_writeback;
+    opts.writeback_alpha_override = writeback_alpha_override;
     super::super::serve_voice_ext::ensure_backend_stop_sequences(
         &snap_resp.backend,
         &state.model_id,

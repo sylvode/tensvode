@@ -14,7 +14,7 @@ pub use hotswap_manager::{
 };
 pub use openai_serve::{
     PdServeRole, ServePdOptions, ServeRuntimeOptions, run_cli_serve_with_options,
-    run_cli_serve_with_pd, run_cli_serve_with_runtime,
+    run_cli_serve_with_pd, run_cli_serve_with_runtime, serve_tvqpack_on_listener_bounded,
 };
 pub use quant_control_http::{
     DEFAULT_QUANT_PLAN_CONTEXT_TOKENS, QUANT_TICKET_ALGORITHM_ED25519,

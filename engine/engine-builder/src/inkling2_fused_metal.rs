@@ -484,6 +484,49 @@ mod imp {
             Ok(last_loop1)
         }
 
+        /// Executes scratch causal Loop-1 (`Prelude + Pass 1`, zero Pass 2/3/Postlude/LM-Head and
+        /// zero host KV copyback) from `pos = 0` across `tokens`, returning `[tokens.len(), h]`
+        /// per-position Loop-1 hidden vectors for sliding-window `/v1/decisions` risk probing.
+        pub(crate) fn prefill_loop1_window_sequence(
+            &mut self,
+            weights: &Inkling2WorkingWeights,
+            tokens: &[u32],
+        ) -> CoreResult<Vec<f32>> {
+            if tokens.is_empty() {
+                return Err(CoreError::InvalidLayout(
+                    "empty token slice in MetalInkling2CausalResident::prefill_loop1_window_sequence",
+                ));
+            }
+            self.loaded_session_uid = 0;
+            self.loaded_pos = 0;
+            self.loaded_full_causal = false;
+            self.graph.reset_slots();
+
+            let tile_m = self.graph.tile_size().max(1);
+            let h = weights.spec.hidden_size;
+            let mut all_loop1 = Vec::with_capacity(tokens.len() * h);
+            let mut start_pos = 0_usize;
+
+            for chunk in tokens.chunks(tile_m) {
+                let batch_m = chunk.len();
+                let norm_emb = Self::build_norm_embeddings(weights, chunk);
+                let loop1_batch = match self
+                    .graph
+                    .run_chunk_pass0(start_pos, &norm_emb, batch_m, true)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.loaded_session_uid = 0;
+                        return Err(e);
+                    }
+                };
+                all_loop1.extend_from_slice(&loop1_batch);
+                start_pos += batch_m;
+            }
+            self.loaded_session_uid = 0;
+            Ok(all_loop1)
+        }
+
         /// Executes full 3-pass causal prefill or single-step decode across `tokens` in `128`-token
         /// batched Metal chunks (`2` `MTLCommandBuffer`s per tile, including embedded Loop-1
         /// `JevMoRDecisionHead` + `layer=17, pass=2` gated writeback), syncing updated KV/ShortConv

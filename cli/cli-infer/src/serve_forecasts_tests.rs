@@ -411,11 +411,7 @@ fn fused_tvqpack_utf8_streaming_sampling_seed_and_unsupported_schema() {
         temperature: 1.4,
         top_p: 1.0,
         seed: Some(42),
-        stop_sequences: Vec::new(),
-        json_schema: None,
-        json_grammar: false,
-        shared_prefix_hint: None,
-        cache_context_digest: None,
+        ..TvqPackGenerateOptions::default()
     };
     let mut deltas = String::new();
     let r1 = eng
