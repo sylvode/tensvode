@@ -38,6 +38,9 @@ mod metal_generic_quant_plan;
 )]
 pub mod metal_gpu_exec;
 pub mod metal_inkling2_causal;
+pub mod metal_inkling2_causal_prefill;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+mod metal_inkling2_causal_prefill_exec;
 pub mod metal_inkling2_dspark;
 mod metal_inkling2_dspark_msl;
 mod metal_inkling2_prefill_mm_msl;
@@ -132,6 +135,11 @@ pub use metal_gpu_exec::{
 };
 pub use metal_inkling2_causal::{
     MSL_INKLING2_CAUSAL_SOURCE, MetalInkling2AttnOut, MetalInkling2CausalExec,
+};
+pub use metal_inkling2_causal_prefill::{
+    DEFAULT_INK2_CAUSAL_PREFILL_TILE, MAX_INK2_CAUSAL_PREFILL_TILE,
+    MSL_INKLING2_CAUSAL_PREFILL_SOURCE, MetalInk2BatchedCausalGraph, MetalInk2CausalGraphConfig,
+    MetalInk2HostSlotRef, MetalInk2LayerInit, MetalInk2LoopLayerInit,
 };
 pub use metal_iq4_gpu::{
     gpu_moe_top_k_gemv_iq4_xs, gpu_moe_top_k_gemv_q4_k, gpu_moe_top_k_gemv_q6_k,

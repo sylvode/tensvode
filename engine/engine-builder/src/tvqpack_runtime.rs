@@ -348,6 +348,24 @@ impl TvqPackRuntimeEngine {
             .and_then(Inkling2FusedRuntime::ssd_kv_stats)
     }
 
+    /// Returns live L1 in-memory + L2 SSD causal prefix cache telemetry when backed by a fused
+    /// `Inkling-2` runtime.
+    #[must_use]
+    pub fn prefix_cache_stats(
+        &self,
+    ) -> Option<crate::inkling2_fused_tvqpack::Inkling2PrefixCacheStats> {
+        self.real_inkling2
+            .as_deref()
+            .map(Inkling2FusedRuntime::prefix_cache_stats)
+    }
+
+    /// Clears all entries currently resident in the L1 in-memory causal prefix cache.
+    pub fn clear_prefix_cache(&self) {
+        if let Some(ref ink2) = self.real_inkling2 {
+            ink2.clear_prefix_cache();
+        }
+    }
+
     /// Returns the count of parent-model reads performed by this standalone `TVQPACK` (always `0`).
     #[must_use]
     pub fn parent_reads(&self) -> usize {

@@ -21,11 +21,13 @@ pub use crate::inkling2_fused_decode::{
     Inkling2CausalComputeAccel, Inkling2CausalDecodeSession, Inkling2CausalStepOutput,
 };
 use crate::inkling2_fused_decode::{Inkling2CausalGlobalParams, Inkling2CausalLayerParams};
+pub use crate::inkling2_fused_math::{
+    Utf8StreamByteBuffer, embed_inkling2_token_mean, run_inkling2_loop1_fast_pass,
+    tokenize_inkling2_text,
+};
 use crate::inkling2_fused_math::{
     dequantize_experts_parallel, read_bytes, read_f32, read_f32_vec, read_str, read_u8, read_u32,
-};
-pub use crate::inkling2_fused_math::{
-    embed_inkling2_token_mean, run_inkling2_loop1_fast_pass, tokenize_inkling2_text,
+    sample_token_from_logits,
 };
 use crate::inkling2_gguf::format_inkling2_turn_prompt;
 use crate::inkling2_group_quant::{Inkling2ExpertQuantFormat, Inkling2PackedExpertSlab};
@@ -37,7 +39,11 @@ use crate::inkling2_native_bridge::{
     INKLING2_CONTEXT_BASELINE_1M, Inkling2SourceFormat, Inkling2TopologySpec, Inkling2WorkingLayer,
     Inkling2WorkingWeights,
 };
-use crate::inkling2_ssd_kv::{Inkling2SsdKvCache, prefill_with_optional_ssd_kv};
+pub use crate::inkling2_ssd_kv::Inkling2PrefixCacheStats;
+use crate::inkling2_ssd_kv::{
+    Inkling2L1PrefixCache, Inkling2SsdKvCache, prefill_with_l1_and_ssd_kv,
+    resolve_inkling2_static_prefix_len,
+};
 use crate::qwen4_ssd_kv_bridge::SsdKvBridgeStats;
 use crate::tvqpack_runtime::{TVQPACK_BASELINE_CONTEXT_TOKENS, TvqPackGenerateReport};
 
@@ -452,6 +458,7 @@ pub struct Inkling2FusedRuntime {
     block_summary: Inkling2PayloadBlockSummary,
     parent_reads: AtomicUsize,
     zone_a_cache: Mutex<HashMap<(FusedCacheEpochKey, Vec<u32>), Inkling2CausalDecodeSession>>,
+    prefix_cache: Mutex<Inkling2L1PrefixCache>,
     cache_generation: AtomicUsize,
     ssd_kv: Option<Inkling2SsdKvCache>,
 }
@@ -699,6 +706,7 @@ impl Inkling2FusedRuntime {
             block_summary,
             parent_reads: AtomicUsize::new(0),
             zone_a_cache: Mutex::new(HashMap::new()),
+            prefix_cache: Mutex::new(Inkling2L1PrefixCache::from_env()),
             cache_generation: AtomicUsize::new(1),
             ssd_kv,
         })
@@ -825,6 +833,21 @@ impl Inkling2FusedRuntime {
         self.ssd_kv.as_ref().map(Inkling2SsdKvCache::stats)
     }
 
+    /// Returns live telemetry for the L1 in-memory + L2 SSD causal prefix cache.
+    #[must_use]
+    pub fn prefix_cache_stats(&self) -> Inkling2PrefixCacheStats {
+        self.prefix_cache
+            .lock()
+            .map_or_else(|_| Inkling2PrefixCacheStats::default(), |c| c.stats())
+    }
+
+    /// Clears all entries currently resident in the L1 in-memory causal prefix cache.
+    pub fn clear_prefix_cache(&self) {
+        if let Ok(mut c) = self.prefix_cache.lock() {
+            c.clear();
+        }
+    }
+
     /// Deterministic token IDs using bundled `HfJsonTokenizer` (failing closed on `Some(hf)`
     /// errors; using FNV-1a fixture tokenization only when `tokenizer` is `None`).
     pub fn tokenize_text(&self, text: &str) -> CoreResult<Vec<u32>> {
@@ -883,7 +906,7 @@ impl Inkling2FusedRuntime {
             dspark_speculative: false,
             kv_ssd_paging: self.ssd_kv.is_some(),
             writeback_single_step: self.embedded_writeback.is_some(),
-            writeback_batch_prefill: false,
+            writeback_batch_prefill: self.embedded_writeback.is_some() && metal_res,
             writeback_spec_verify: false,
         }
     }
@@ -905,49 +928,58 @@ impl Inkling2FusedRuntime {
         }
     }
 
-    /// Invalidates cached Zone-A causal snapshots by advancing the generation epoch (`J19`).
+    /// Invalidates cached Zone-A and full-causal L1 snapshots by advancing the generation epoch (`J19`).
     pub fn bump_cache_generation(&self) -> u64 {
         let next = self.cache_generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut cache) = self.zone_a_cache.lock() {
             cache.clear();
         }
+        if let Ok(mut pcache) = self.prefix_cache.lock() {
+            pcache.clear();
+        }
         next as u64
     }
 
-    /// Steps one causal Loop-1 token through the mounted resident GPU accelerator (CUDA or Apple
-    /// Silicon Metal) fail-closed, returning `(hidden, used_resident_gpu)`. Never silently falls
-    /// back to CPU on GPU error.
-    fn step_loop1_with_resident_device(
+    /// Steps a batch of causal Loop-1 tokens through the mounted resident GPU accelerator (CUDA or
+    /// Apple Silicon Metal) fail-closed, returning `(last_hidden, used_resident_gpu)`.
+    fn step_loop1_batch_with_resident_device(
         &self,
         sess: &mut Inkling2CausalDecodeSession,
-        tok: u32,
+        tokens: &[u32],
     ) -> CoreResult<(Vec<f32>, bool)> {
+        let seq = if tokens.is_empty() {
+            &[1_u32][..]
+        } else {
+            tokens
+        };
         #[cfg(feature = "cuda")]
         if let Some(ref gpu_mtx) = self.cuda_causal {
             let mut gpu = gpu_mtx
                 .lock()
                 .map_err(|_| CoreError::Config("CUDA causal Loop-1 mutex poisoned"))?;
-            let h = sess.step_token_loop1_only_with_accel(
-                &self.weights,
-                tok,
-                Some(&mut *gpu as &mut dyn Inkling2CausalComputeAccel),
-            )?;
-            return Ok((h, true));
+            let mut last = Vec::new();
+            for &tok in seq {
+                last = sess.step_token_loop1_only_with_accel(
+                    &self.weights,
+                    tok,
+                    Some(&mut *gpu as &mut dyn Inkling2CausalComputeAccel),
+                )?;
+            }
+            return Ok((last, true));
         }
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if let Some(ref gpu_mtx) = self.metal_causal {
             let mut gpu = gpu_mtx
                 .lock()
                 .map_err(|_| CoreError::Config("Metal causal Loop-1 mutex poisoned"))?;
-            let h = sess.step_token_loop1_only_with_accel(
-                &self.weights,
-                tok,
-                Some(&mut *gpu as &mut dyn Inkling2CausalComputeAccel),
-            )?;
+            let h = gpu.prefill_loop1_batch(sess, &self.weights, seq)?;
             return Ok((h, true));
         }
-        let h = sess.step_token_loop1_only(&self.weights, tok)?;
-        Ok((h, false))
+        let mut last = Vec::new();
+        for &tok in seq {
+            last = sess.step_token_loop1_only(&self.weights, tok)?;
+        }
+        Ok((last, false))
     }
 
     /// Pins Zone-A shared prefix in the epoch-bound causal Loop-1 L1 KV state cache (`J05`, `J19`).
@@ -957,9 +989,7 @@ impl Inkling2FusedRuntime {
             return Ok((Vec::new(), 0));
         }
         let mut sess = self.start_causal_session();
-        for &tok in &tokens {
-            let _ = self.step_loop1_with_resident_device(&mut sess, tok)?;
-        }
+        let _ = self.step_loop1_batch_with_resident_device(&mut sess, &tokens)?;
         let epoch = self.current_cache_epoch(1);
         if let Ok(mut cache) = self.zone_a_cache.lock() {
             if cache.len() >= 16 {
@@ -1003,18 +1033,8 @@ impl Inkling2FusedRuntime {
             (self.start_causal_session(), 0, all)
         };
 
-        let mut loop1_hidden = Vec::new();
-        let mut used_resident_gpu = false;
-        for &tok in &tokens_to_step {
-            let (h, used_gpu) = self.step_loop1_with_resident_device(&mut sess, tok)?;
-            loop1_hidden = h;
-            used_resident_gpu = used_gpu;
-        }
-        if loop1_hidden.is_empty() {
-            let (h, used_gpu) = self.step_loop1_with_resident_device(&mut sess, 1)?;
-            loop1_hidden = h;
-            used_resident_gpu = used_gpu;
-        }
+        let (loop1_hidden, used_resident_gpu) =
+            self.step_loop1_batch_with_resident_device(&mut sess, &tokens_to_step)?;
         let layers_executed = self.weights.spec.loop_end.min(self.weights.layers.len());
         Ok(Inkling2FusedLoop1Output {
             hidden: loop1_hidden,
@@ -1070,6 +1090,92 @@ impl Inkling2FusedRuntime {
         Inkling2CausalDecodeSession::new_with_limit(&self.weights, self.context_length())
     }
 
+    /// Executes a contiguous slice of causal autoregressive tokens on `session`, using full-graph
+    /// batched Metal prefill/decode when `metal-resident` is active (fail-closed, zero silent CPU fallback).
+    pub fn prefill_causal_slice(
+        &self,
+        session: &mut Inkling2CausalDecodeSession,
+        tokens: &[u32],
+        mode: Inkling2WritebackEvalMode,
+        compute_last_logits: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> CoreResult<Inkling2CausalStepOutput> {
+        if tokens.is_empty() {
+            return Err(CoreError::InvalidLayout(
+                "empty token slice in Inkling2FusedRuntime::prefill_causal_slice",
+            ));
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu_mtx) = self.cuda_causal {
+            let mut gpu = gpu_mtx
+                .lock()
+                .map_err(|_| CoreError::Config("CUDA causal decode mutex poisoned"))?;
+            let last_idx = tokens.len() - 1;
+            let mut last_out = None;
+            for (idx, &tok) in tokens.iter().enumerate() {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(CoreError::Cancelled(
+                        "fused Inkling2 TVQPACK prefill cancelled",
+                    ));
+                }
+                let out = session.step_token_with_accel(
+                    &self.weights,
+                    tok,
+                    mode,
+                    self.embedded_head.as_ref(),
+                    self.embedded_writeback.as_ref(),
+                    compute_last_logits && idx == last_idx,
+                    Some(&mut *gpu as &mut dyn Inkling2CausalComputeAccel),
+                )?;
+                if idx == last_idx {
+                    last_out = Some(out);
+                }
+            }
+            return last_out.ok_or(CoreError::InvalidLayout(
+                "CUDA causal prefill produced no terminal step",
+            ));
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        if let Some(ref gpu_mtx) = self.metal_causal {
+            let mut gpu = gpu_mtx
+                .lock()
+                .map_err(|_| CoreError::Config("Metal causal decode mutex poisoned"))?;
+            return gpu.prefill_or_step_causal_batch(
+                session,
+                &self.weights,
+                tokens,
+                mode,
+                self.embedded_head.as_ref(),
+                self.embedded_writeback.as_ref(),
+                compute_last_logits,
+                cancel,
+            );
+        }
+        let last_idx = tokens.len() - 1;
+        let mut last_out = None;
+        for (idx, &tok) in tokens.iter().enumerate() {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(CoreError::Cancelled(
+                    "fused Inkling2 TVQPACK prefill cancelled",
+                ));
+            }
+            let out = session.step_token(
+                &self.weights,
+                tok,
+                mode,
+                self.embedded_head.as_ref(),
+                self.embedded_writeback.as_ref(),
+                compute_last_logits && idx == last_idx,
+            )?;
+            if idx == last_idx {
+                last_out = Some(out);
+            }
+        }
+        last_out.ok_or(CoreError::InvalidLayout(
+            "CPU causal prefill produced no terminal step",
+        ))
+    }
+
     /// Executes one stateful causal autoregressive token step on `session`.
     pub fn step_causal_session(
         &self,
@@ -1078,44 +1184,7 @@ impl Inkling2FusedRuntime {
         mode: Inkling2WritebackEvalMode,
         compute_logits: bool,
     ) -> CoreResult<Inkling2CausalStepOutput> {
-        #[cfg(feature = "cuda")]
-        if let Some(ref gpu_mtx) = self.cuda_causal {
-            let mut gpu = gpu_mtx
-                .lock()
-                .map_err(|_| CoreError::Config("CUDA causal decode mutex poisoned"))?;
-            return session.step_token_with_accel(
-                &self.weights,
-                token_id,
-                mode,
-                self.embedded_head.as_ref(),
-                self.embedded_writeback.as_ref(),
-                compute_logits,
-                Some(&mut *gpu as &mut dyn Inkling2CausalComputeAccel),
-            );
-        }
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        if let Some(ref gpu_mtx) = self.metal_causal {
-            let mut gpu = gpu_mtx
-                .lock()
-                .map_err(|_| CoreError::Config("Metal causal decode mutex poisoned"))?;
-            return session.step_token_with_accel(
-                &self.weights,
-                token_id,
-                mode,
-                self.embedded_head.as_ref(),
-                self.embedded_writeback.as_ref(),
-                compute_logits,
-                Some(&mut *gpu as &mut dyn Inkling2CausalComputeAccel),
-            );
-        }
-        session.step_token(
-            &self.weights,
-            token_id,
-            mode,
-            self.embedded_head.as_ref(),
-            self.embedded_writeback.as_ref(),
-            compute_logits,
-        )
+        self.prefill_causal_slice(session, &[token_id], mode, compute_logits, None)
     }
 
     /// Runs full causal autoregressive prefill over explicit token IDs with embedded JEV decision
@@ -1138,16 +1207,80 @@ impl Inkling2FusedRuntime {
         } else {
             tokens
         };
+        let step = self.prefill_causal_slice(&mut session, seq, mode, true, None)?;
+        Ok(Inkling2FusedForwardOutput {
+            loop1_hidden: step.loop1_hidden,
+            final_hidden: step.final_hidden,
+            logits: step.logits,
+            decision_16d: step.decision_16d,
+            writeback_applied: step.writeback_applied,
+            writeback_site: step.writeback_site,
+            writeback_gate_alpha: step.writeback_gate_alpha,
+        })
+    }
+
+    /// Executes legacy sequential per-token `Inkling2CausalComputeAccel` prefill (`0.6.5` baseline)
+    /// for side-by-side parity and hardware throughput comparison against batched prefill.
+    #[doc(hidden)]
+    pub fn forward_causal_tokens_sequential_ref(
+        &self,
+        tokens: &[u32],
+        mode: Inkling2WritebackEvalMode,
+    ) -> CoreResult<Inkling2FusedForwardOutput> {
+        let mut session = self.start_causal_session();
+        let fallback = [0_u32];
+        let seq = if tokens.is_empty() {
+            &fallback[..]
+        } else {
+            tokens
+        };
         let last_idx = seq.len() - 1;
         let mut last_out = None;
         for (idx, &tok) in seq.iter().enumerate() {
-            let out = self.step_causal_session(&mut session, tok, mode, idx == last_idx)?;
-            if idx == last_idx {
-                last_out = Some(out);
+            let want = idx == last_idx;
+            let step = {
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                if let Some(ref gpu_mtx) = self.metal_causal {
+                    let mut gpu = gpu_mtx
+                        .lock()
+                        .map_err(|_| CoreError::Config("Metal causal decode mutex poisoned"))?;
+                    session.step_token_with_accel(
+                        &self.weights,
+                        tok,
+                        mode,
+                        self.embedded_head.as_ref(),
+                        self.embedded_writeback.as_ref(),
+                        want,
+                        Some(&mut *gpu as &mut dyn Inkling2CausalComputeAccel),
+                    )?
+                } else {
+                    session.step_token(
+                        &self.weights,
+                        tok,
+                        mode,
+                        self.embedded_head.as_ref(),
+                        self.embedded_writeback.as_ref(),
+                        want,
+                    )?
+                }
+                #[cfg(not(all(feature = "metal", target_os = "macos")))]
+                {
+                    session.step_token(
+                        &self.weights,
+                        tok,
+                        mode,
+                        self.embedded_head.as_ref(),
+                        self.embedded_writeback.as_ref(),
+                        want,
+                    )?
+                }
+            };
+            if want {
+                last_out = Some(step);
             }
         }
         let step = last_out.ok_or(CoreError::InvalidLayout(
-            "causal prefill produced no terminal step",
+            "sequential reference prefill produced no terminal step",
         ))?;
         Ok(Inkling2FusedForwardOutput {
             loop1_hidden: step.loop1_hidden,
@@ -1223,7 +1356,7 @@ impl Inkling2FusedRuntime {
 }
 
 /// Options for fused `Inkling-2` TVQPACK causal streaming generation (`temperature`, `top_p`,
-/// deterministic `seed`, `stop_sequences`, and explicit fail-closed schema checks).
+/// deterministic `seed`, `stop_sequences`, static `shared_prefix_hint`, and schema checks).
 #[derive(Clone, Debug)]
 pub struct TvqPackGenerateOptions {
     pub max_tokens: usize,
@@ -1233,6 +1366,8 @@ pub struct TvqPackGenerateOptions {
     pub stop_sequences: Vec<String>,
     pub json_schema: Option<String>,
     pub json_grammar: bool,
+    pub shared_prefix_hint: Option<String>,
+    pub cache_context_digest: Option<String>,
 }
 
 impl Default for TvqPackGenerateOptions {
@@ -1245,152 +1380,10 @@ impl Default for TvqPackGenerateOptions {
             stop_sequences: Vec::new(),
             json_schema: None,
             json_grammar: false,
+            shared_prefix_hint: None,
+            cache_context_digest: None,
         }
     }
-}
-
-/// Incremental UTF-8 byte buffer that retains incomplete trailing multibyte code points across
-/// token boundaries so CJK, Georgian, and emoji sequences decode losslessly in streaming mode.
-#[derive(Default, Debug)]
-pub struct Utf8StreamByteBuffer {
-    pending: Vec<u8>,
-}
-
-impl Utf8StreamByteBuffer {
-    pub fn push_and_drain(&mut self, bytes: &[u8]) -> String {
-        self.pending.extend_from_slice(bytes);
-        let mut out = String::new();
-        loop {
-            match std::str::from_utf8(&self.pending) {
-                Ok(valid) => {
-                    out.push_str(valid);
-                    self.pending.clear();
-                    break;
-                }
-                Err(e) => {
-                    let valid_len = e.valid_up_to();
-                    if valid_len > 0 {
-                        if let Ok(prefix) = std::str::from_utf8(&self.pending[..valid_len]) {
-                            out.push_str(prefix);
-                        }
-                        self.pending.drain(..valid_len);
-                    }
-                    match e.error_len() {
-                        None => break,
-                        Some(invalid_len) => {
-                            out.push('\u{FFFD}');
-                            let drop_n = invalid_len.min(self.pending.len());
-                            self.pending.drain(..drop_n);
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    pub fn flush_remaining(&mut self) -> String {
-        if self.pending.is_empty() {
-            return String::new();
-        }
-        let tail = String::from_utf8_lossy(&self.pending).into_owned();
-        self.pending.clear();
-        tail
-    }
-}
-
-fn next_xorshift64(state: &mut u64) -> f64 {
-    let mut x = *state;
-    if x == 0 {
-        x = 0x9E37_79B9_7F4A_7C15;
-    }
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    *state = x;
-    ((x >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
-}
-
-fn sample_token_from_logits(
-    logits: &[f32],
-    unpadded_vocab: usize,
-    temperature: f32,
-    top_p: f32,
-    rng_state: &mut u64,
-) -> usize {
-    let limit = unpadded_vocab.min(logits.len()).max(1);
-    let slice = &logits[..limit];
-    if temperature <= 0.0 {
-        return slice
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.is_finite())
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map_or(0, |(idx, _)| idx);
-    }
-    let inv_t = 1.0_f64 / f64::from(temperature);
-    let max_logit = slice
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .fold(f32::NEG_INFINITY, f32::max);
-    if !max_logit.is_finite() {
-        return 0;
-    }
-    let mut probs: Vec<(usize, f64)> = slice
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &v)| {
-            if !v.is_finite() {
-                return None;
-            }
-            let p = ((f64::from(v) - f64::from(max_logit)) * inv_t).exp();
-            (p > 0.0 && p.is_finite()).then_some((idx, p))
-        })
-        .collect();
-    if probs.is_empty() {
-        return 0;
-    }
-    let sum: f64 = probs.iter().map(|(_, p)| *p).sum();
-    if sum <= 0.0 || !sum.is_finite() {
-        return probs[0].0;
-    }
-    for (_, p) in &mut probs {
-        *p /= sum;
-    }
-    let effective_top_p = if top_p.is_finite() && top_p > 0.0 && top_p < 1.0 {
-        f64::from(top_p)
-    } else {
-        1.0
-    };
-    if effective_top_p < 1.0 {
-        probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut cum = 0.0_f64;
-        let mut keep = 0_usize;
-        for (_, p) in &probs {
-            cum += *p;
-            keep += 1;
-            if cum >= effective_top_p {
-                break;
-            }
-        }
-        probs.truncate(keep.max(1));
-        let renorm: f64 = probs.iter().map(|(_, p)| *p).sum();
-        if renorm > 0.0 {
-            for (_, p) in &mut probs {
-                *p /= renorm;
-            }
-        }
-    }
-    let u = next_xorshift64(rng_state);
-    let mut acc = 0.0_f64;
-    for &(idx, p) in &probs {
-        acc += p;
-        if u <= acc {
-            return idx;
-        }
-    }
-    probs.last().map_or(0, |&(idx, _)| idx)
 }
 
 /// Domain-isolated causal autoregressive generation with optional SSD KV paging & eviction.
@@ -1480,21 +1473,34 @@ impl Inkling2FusedRuntime {
             ));
         }
 
-        // 1. Causal prefill (with SSD KV restore/lease/persist when configured).
+        // 1. Batched causal prefill with L1 in-memory + L2 SSD static-prefix KV reuse.
+        let static_prefix_len = resolve_inkling2_static_prefix_len(
+            effective_prompt,
+            &prompt_ids,
+            opts.shared_prefix_hint.as_deref(),
+            |s| self.tokenize_text(s),
+        )?;
+        let epoch = self.current_cache_epoch(self.weights.spec.num_passes.max(1));
+        let ctx_digest = opts.cache_context_digest.as_deref().unwrap_or("");
         let (mut session, mut cur_logits, restored_prefix, _ssd_lease) =
-            prefill_with_optional_ssd_kv(
+            prefill_with_l1_and_ssd_kv(
+                &self.prefix_cache,
+                &epoch,
                 self.ssd_kv.as_ref(),
                 domain,
+                ctx_digest,
                 &prompt_ids,
+                static_prefix_len,
                 &self.weights,
                 ctx_limit,
                 cancel,
-                |sess, tid, compute_logits| {
-                    self.step_causal_session(
+                |sess, slice, compute_logits| {
+                    self.prefill_causal_slice(
                         sess,
-                        tid,
+                        slice,
                         Inkling2WritebackEvalMode::TrainedEmbedded,
                         compute_logits,
+                        cancel,
                     )
                 },
             )?;

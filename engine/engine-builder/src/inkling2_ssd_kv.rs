@@ -9,14 +9,16 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use serde::{Deserialize, Serialize};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::{IsolationDomainId, TokenId};
 use tensvode_engine_core::realtime::CancellationToken;
 
 use crate::inkling2_fused_decode::{
     CausalShortConvBuf, Inkling2CausalDecodeSession, Inkling2CausalKvConvSlot,
-    Inkling2CausalStepOutput,
+    Inkling2CausalStepOutput, next_causal_session_uid,
 };
+use crate::inkling2_fused_tvqpack::FusedCacheEpochKey;
 use crate::inkling2_native_bridge::Inkling2WorkingWeights;
 use crate::qwen4_ssd_kv_bridge::{Qwen4SsdKvBridge, SsdKvBridgeConfig, SsdKvBridgeStats};
 
@@ -107,6 +109,25 @@ impl<'a> SnapshotCursor<'a> {
         Ok(out)
     }
 
+    fn read_f32_into(&mut self, dst: &mut Vec<f32>, expected_len: usize) -> CoreResult<()> {
+        let len = self.read_u32()? as usize;
+        if len != expected_len {
+            return Err(CoreError::ArtifactVerify(
+                "Inkling2 SSD KV snapshot vector length mismatch",
+            ));
+        }
+        let byte_len = len
+            .checked_mul(4)
+            .ok_or(CoreError::ArtifactVerify("Inkling2 SSD KV size overflow"))?;
+        let raw = self.read_bytes(byte_len)?;
+        for chunk in raw.chunks_exact(4) {
+            dst.push(f32::from_bits(u32::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3],
+            ])));
+        }
+        Ok(())
+    }
+
     fn read_conv(
         &mut self,
         expected_channels: usize,
@@ -139,18 +160,21 @@ pub fn encode_causal_session_snapshot(
     write_u32(&mut out, session.slots.len() as u32);
 
     for slot in &session.slots {
-        if slot.k_cache.len() != slot.v_cache.len() || slot.k_cache.len() != slot.pos_cache.len() {
+        let n_tok = slot.pos_cache.len();
+        let expected_elems = n_tok * slot.kv_dim;
+        if slot.k_flat.len() != expected_elems || slot.v_flat.len() != expected_elems {
             return Err(CoreError::InvalidLayout(
-                "Inkling2 causal KV slot vectors have mismatched lengths",
+                "Inkling2 causal KV slot flat buffers have mismatched lengths",
             ));
         }
         out.push(u8::from(slot.is_swa));
         write_u64(&mut out, slot.window_size as u64);
-        write_u32(&mut out, slot.k_cache.len() as u32);
-        for i in 0..slot.k_cache.len() {
+        write_u32(&mut out, n_tok as u32);
+        for i in 0..n_tok {
+            let off = i * slot.kv_dim;
             write_u64(&mut out, slot.pos_cache[i] as u64);
-            write_f32_slice(&mut out, &slot.k_cache[i]);
-            write_f32_slice(&mut out, &slot.v_cache[i]);
+            write_f32_slice(&mut out, &slot.k_flat[off..off + slot.kv_dim]);
+            write_f32_slice(&mut out, &slot.v_flat[off..off + slot.kv_dim]);
         }
         write_conv(&mut out, &slot.k_conv);
         write_conv(&mut out, &slot.v_conv);
@@ -205,17 +229,15 @@ pub fn decode_causal_session_snapshot(
                 "Inkling2 SSD KV slot cached_len exceeds window or pos",
             ));
         }
-        let mut k_cache = Vec::with_capacity(cached_len);
-        let mut v_cache = Vec::with_capacity(cached_len);
+        let mut k_flat = Vec::with_capacity(cached_len * kv_dim);
+        let mut v_flat = Vec::with_capacity(cached_len * kv_dim);
         let mut pos_cache = Vec::with_capacity(cached_len);
         for _ in 0..cached_len {
             let p = usize::try_from(c.read_u64()?)
                 .map_err(|_| CoreError::ArtifactVerify("Inkling2 SSD KV pos_cache overflow"))?;
-            let k = c.read_f32_vec(Some(kv_dim))?;
-            let v = c.read_f32_vec(Some(kv_dim))?;
             pos_cache.push(p);
-            k_cache.push(k);
-            v_cache.push(v);
+            c.read_f32_into(&mut k_flat, kv_dim)?;
+            c.read_f32_into(&mut v_flat, kv_dim)?;
         }
         let k_conv = c.read_conv(kv_dim, hist_len)?;
         let v_conv = c.read_conv(kv_dim, hist_len)?;
@@ -224,8 +246,9 @@ pub fn decode_causal_session_snapshot(
         slots.push(Inkling2CausalKvConvSlot {
             is_swa,
             window_size: expected.window_size,
-            k_cache,
-            v_cache,
+            kv_dim,
+            k_flat,
+            v_flat,
             pos_cache,
             k_conv,
             v_conv,
@@ -239,6 +262,7 @@ pub fn decode_causal_session_snapshot(
         ));
     }
     Ok(Inkling2CausalDecodeSession {
+        uid: next_causal_session_uid(),
         slots,
         pos,
         context_limit: context_limit.max(1),
@@ -266,11 +290,15 @@ pub struct Inkling2SsdKvCache {
 
 impl Inkling2SsdKvCache {
     /// Opens an SSD KV cache when `--kv-cache-dir` (`SsdKvRuntimeOverride`) or
-    /// `TV_QWEN4_SSD_CACHE_DIR` is configured.
+    /// `TV_QWEN4_SSD_CACHE_DIR` is configured (defaulting to a 4096 MiB sparse slab budget
+    /// when no explicit `--kv-cache-max-mib` cap is specified so full 9K-32K 48-slot causal
+    /// prefix snapshots fit out of the box).
     #[must_use]
     pub fn open_from_env(model_fingerprint: &str) -> Option<Self> {
-        Qwen4SsdKvBridge::open_from_env(model_fingerprint).map(|bridge| Self {
-            bridge: Arc::new(Mutex::new(bridge)),
+        Qwen4SsdKvBridge::open_from_env_with_default_mib(model_fingerprint, 4096).map(|bridge| {
+            Self {
+                bridge: Arc::new(Mutex::new(bridge)),
+            }
         })
     }
 
@@ -373,19 +401,265 @@ impl Inkling2SsdKvCache {
     }
 }
 
-/// Executes causal prefill over `prompt_ids`, restoring any longest strictly-shorter prefix from
-/// `ssd_kv` under an active RAII lease and persisting `prompt_ids[..last]` before the terminal
-/// token so both identical repeats and shared-prefix extensions achieve bit-exact warm hits.
-pub(crate) fn prefill_with_optional_ssd_kv(
+/// Live telemetry for the bounded L1 in-memory + L2 SSD causal prefix cache on
+/// [`crate::inkling2_fused_tvqpack::Inkling2FusedRuntime`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inkling2PrefixCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub inserts: u64,
+    pub evictions: u64,
+    pub ssd_promotions: u64,
+    pub cached_entries: usize,
+    pub cached_bytes: usize,
+    pub max_bytes: usize,
+    pub last_restored_tokens: usize,
+}
+
+struct L1CausalPrefixEntry {
+    epoch: FusedCacheEpochKey,
+    domain_raw: u64,
+    context_digest: String,
+    prefix_tokens: Vec<u32>,
+    session: Inkling2CausalDecodeSession,
+    approx_bytes: usize,
+    is_static_prefix: bool,
+    last_tick: u64,
+}
+
+/// Domain- and epoch-isolated bounded LRU in-memory prefix cache storing flat
+/// [`Inkling2CausalDecodeSession`] checkpoints (`TV_INKLING2_PREFIX_CACHE_MAX_MIB`, default 2048 MiB).
+pub(crate) struct Inkling2L1PrefixCache {
+    entries: Vec<L1CausalPrefixEntry>,
+    max_entries: usize,
+    max_bytes: usize,
+    cached_bytes: usize,
+    tick: u64,
+    stats: Inkling2PrefixCacheStats,
+}
+
+impl Inkling2L1PrefixCache {
+    pub(crate) fn from_env() -> Self {
+        let max_mib = std::env::var("TV_INKLING2_PREFIX_CACHE_MAX_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2048);
+        let max_slots = std::env::var("TV_INKLING2_PREFIX_CACHE_MAX_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(8)
+            .min(64);
+        let max_bytes = max_mib.saturating_mul(1024 * 1024);
+        Self {
+            entries: Vec::new(),
+            max_entries: if max_bytes == 0 { 0 } else { max_slots },
+            max_bytes,
+            cached_bytes: 0,
+            tick: 0,
+            stats: Inkling2PrefixCacheStats {
+                max_bytes,
+                ..Inkling2PrefixCacheStats::default()
+            },
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.cached_bytes = 0;
+        self.stats.cached_entries = 0;
+        self.stats.cached_bytes = 0;
+    }
+
+    pub(crate) fn stats(&self) -> Inkling2PrefixCacheStats {
+        let mut s = self.stats;
+        s.cached_entries = self.entries.len();
+        s.cached_bytes = self.cached_bytes;
+        s.max_bytes = self.max_bytes;
+        s
+    }
+
+    pub(crate) fn record_miss(&mut self) {
+        self.stats.misses = self.stats.misses.saturating_add(1);
+        self.stats.last_restored_tokens = 0;
+    }
+
+    pub(crate) fn record_ssd_promotion(&mut self, matched_len: usize) {
+        self.stats.hits = self.stats.hits.saturating_add(1);
+        self.stats.ssd_promotions = self.stats.ssd_promotions.saturating_add(1);
+        self.stats.last_restored_tokens = matched_len;
+    }
+
+    pub(crate) fn lookup_longest(
+        &mut self,
+        epoch: &FusedCacheEpochKey,
+        domain: IsolationDomainId,
+        context_digest: &str,
+        prompt_ids: &[u32],
+    ) -> Option<(usize, Inkling2CausalDecodeSession)> {
+        if self.max_entries == 0 || self.max_bytes == 0 || prompt_ids.len() < 2 {
+            return None;
+        }
+        let dom = domain.raw();
+        let mut best_idx = None;
+        let mut best_len = 0_usize;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let len = entry.prefix_tokens.len();
+            if len > best_len
+                && len < prompt_ids.len()
+                && entry.domain_raw == dom
+                && entry.context_digest == context_digest
+                && &entry.epoch == epoch
+                && prompt_ids.starts_with(&entry.prefix_tokens)
+            {
+                best_len = len;
+                best_idx = Some(idx);
+            }
+        }
+        let idx = best_idx?;
+        self.tick = self.tick.wrapping_add(1);
+        self.entries[idx].last_tick = self.tick;
+        self.stats.hits = self.stats.hits.saturating_add(1);
+        self.stats.last_restored_tokens = best_len;
+        Some((best_len, self.entries[idx].session.clone()))
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        epoch: FusedCacheEpochKey,
+        domain: IsolationDomainId,
+        context_digest: &str,
+        prefix_tokens: &[u32],
+        session: &Inkling2CausalDecodeSession,
+        is_static_prefix: bool,
+    ) {
+        if self.max_entries == 0 || self.max_bytes == 0 || prefix_tokens.is_empty() {
+            return;
+        }
+        let approx_bytes = session.estimated_heap_bytes().max(64);
+        if approx_bytes > self.max_bytes {
+            return;
+        }
+        let dom = domain.raw();
+        if let Some(existing_idx) = self.entries.iter().position(|e| {
+            e.domain_raw == dom
+                && e.context_digest == context_digest
+                && e.epoch == epoch
+                && e.prefix_tokens == prefix_tokens
+        }) {
+            self.tick = self.tick.wrapping_add(1);
+            self.entries[existing_idx].last_tick = self.tick;
+            if is_static_prefix {
+                self.entries[existing_idx].is_static_prefix = true;
+            }
+            return;
+        }
+
+        while (!self.entries.is_empty())
+            && (self.entries.len() >= self.max_entries
+                || self.cached_bytes.saturating_add(approx_bytes) > self.max_bytes)
+        {
+            // Evict least-recently-used non-static entries before pinned static system+tool prefixes.
+            let victim_idx = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| (u8::from(e.is_static_prefix), e.last_tick))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let removed = self.entries.swap_remove(victim_idx);
+            self.cached_bytes = self.cached_bytes.saturating_sub(removed.approx_bytes);
+            self.stats.evictions = self.stats.evictions.saturating_add(1);
+        }
+
+        self.tick = self.tick.wrapping_add(1);
+        self.cached_bytes = self.cached_bytes.saturating_add(approx_bytes);
+        self.entries.push(L1CausalPrefixEntry {
+            epoch,
+            domain_raw: dom,
+            context_digest: context_digest.to_string(),
+            prefix_tokens: prefix_tokens.to_vec(),
+            session: session.clone(),
+            approx_bytes,
+            is_static_prefix,
+            last_tick: self.tick,
+        });
+        self.stats.inserts = self.stats.inserts.saturating_add(1);
+        self.stats.cached_entries = self.entries.len();
+        self.stats.cached_bytes = self.cached_bytes;
+    }
+}
+
+/// Resolves the exact static-prefix token boundary (`1..prompt_ids.len()`) from an explicit
+/// `shared_prefix_hint` or leading `<|message_system|>...<|end_message|>` system/tool blocks.
+pub(crate) fn resolve_inkling2_static_prefix_len(
+    effective_prompt: &str,
+    prompt_ids: &[u32],
+    shared_prefix_hint: Option<&str>,
+    mut tokenize_fn: impl FnMut(&str) -> CoreResult<Vec<u32>>,
+) -> CoreResult<Option<usize>> {
+    if prompt_ids.len() < 2 {
+        return Ok(None);
+    }
+    let candidate_str = if let Some(h) = shared_prefix_hint.filter(|s| !s.is_empty()) {
+        Some(h)
+    } else {
+        detect_leading_inkling2_system_span(effective_prompt)
+    };
+    let Some(prefix_text) = candidate_str else {
+        return Ok(None);
+    };
+    let hint_ids = tokenize_fn(prefix_text)?;
+    let matched = prompt_ids
+        .iter()
+        .zip(hint_ids.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let clamped = matched.min(prompt_ids.len() - 1);
+    Ok((clamped > 0).then_some(clamped))
+}
+
+fn detect_leading_inkling2_system_span(prompt: &str) -> Option<&str> {
+    const SYS_OPEN: &str = "<|message_system|>";
+    const MSG_END: &str = "<|end_message|>";
+    const DEFAULT_EFFORT_HEAD: &str = "<|message_system|><|content_text|>Thinking effort level:";
+
+    let mut cursor = 0_usize;
+    let mut sys_blocks = 0_usize;
+    while prompt[cursor..].starts_with(SYS_OPEN) {
+        let rel_end = prompt[cursor..].find(MSG_END)?;
+        cursor += rel_end + MSG_END.len();
+        sys_blocks += 1;
+    }
+    if sys_blocks == 0 || cursor >= prompt.len() {
+        return None;
+    }
+    let span = &prompt[..cursor];
+    // Skip caching the trivial auto-wrapped 1-line `Thinking effort level:` header when the user
+    // provided neither a system/developer message nor tool declarations.
+    if sys_blocks == 1 && span.starts_with(DEFAULT_EFFORT_HEAD) && !span.contains("\n\n# Tools\n") {
+        return None;
+    }
+    Some(span)
+}
+
+/// Executes batched causal prefill over `prompt_ids`, consulting the bounded L1 RAM prefix cache
+/// first and L2 `Inkling2SsdKvCache` second, checkpointing static system+tool prefixes (`sp_len`)
+/// and long multi-turn prefixes across both tiers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_with_l1_and_ssd_kv(
+    l1_cache: &Mutex<Inkling2L1PrefixCache>,
+    epoch: &FusedCacheEpochKey,
     ssd_kv: Option<&Inkling2SsdKvCache>,
     domain: IsolationDomainId,
+    context_digest: &str,
     prompt_ids: &[u32],
+    static_prefix_len: Option<usize>,
     weights: &Inkling2WorkingWeights,
     ctx_limit: usize,
     cancel: Option<&CancellationToken>,
-    mut step_fn: impl FnMut(
+    mut batch_step_fn: impl FnMut(
         &mut Inkling2CausalDecodeSession,
-        u32,
+        &[u32],
         bool,
     ) -> CoreResult<Inkling2CausalStepOutput>,
 ) -> CoreResult<(
@@ -394,52 +668,127 @@ pub(crate) fn prefill_with_optional_ssd_kv(
     usize,
     Option<Inkling2SsdKvLeaseGuard>,
 )> {
-    let (mut session, restored_prefix, mut lease) = if let Some(cache) = ssd_kv
-        && prompt_ids.len() >= 2
-    {
-        match cache.restore_and_lease(domain, prompt_ids, weights, ctx_limit)? {
-            Some((matched, restored, guard)) => (restored, matched, Some(guard)),
-            None => (
-                Inkling2CausalDecodeSession::new_with_limit(weights, ctx_limit),
-                0,
-                None,
-            ),
-        }
+    let mut lease = None;
+    let mut restored_prefix = 0_usize;
+    let mut session_opt = if prompt_ids.len() >= 2 {
+        l1_cache
+            .lock()
+            .ok()
+            .and_then(|mut c| c.lookup_longest(epoch, domain, context_digest, prompt_ids))
+            .map(|(len, sess)| {
+                restored_prefix = len;
+                sess
+            })
     } else {
-        (
-            Inkling2CausalDecodeSession::new_with_limit(weights, ctx_limit),
-            0,
-            None,
-        )
+        None
     };
 
-    let last_prompt_idx = prompt_ids.len().saturating_sub(1);
-    let mut cur_logits = Vec::new();
-    for (idx, &tid) in prompt_ids.iter().enumerate().skip(restored_prefix) {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(CoreError::Cancelled(
-                "fused Inkling2 TVQPACK prefill cancelled",
-            ));
-        }
-        if idx == last_prompt_idx
-            && last_prompt_idx > restored_prefix
-            && let Some(cache) = ssd_kv
-        {
-            let prefix_slice = &prompt_ids[..last_prompt_idx];
-            if cache
-                .persist_session(domain, prefix_slice, &session)
-                .is_ok()
-                && lease.is_none()
-            {
-                lease = cache.acquire_lease(domain, prefix_slice).ok();
+    if session_opt.is_none()
+        && let Some(cache) = ssd_kv
+        && prompt_ids.len() >= 2
+        && let Some((matched, restored, guard)) =
+            cache.restore_and_lease(domain, prompt_ids, weights, ctx_limit)?
+    {
+        restored_prefix = matched;
+        lease = Some(guard);
+        let is_static = static_prefix_len == Some(matched);
+        if let Ok(mut l1) = l1_cache.lock() {
+            l1.record_ssd_promotion(matched);
+            if is_static {
+                l1.insert(
+                    epoch.clone(),
+                    domain,
+                    context_digest,
+                    &prompt_ids[..matched],
+                    &restored,
+                    true,
+                );
             }
         }
-        let out = step_fn(&mut session, tid, idx == last_prompt_idx)?;
-        if idx == last_prompt_idx {
-            cur_logits = out.logits;
+        session_opt = Some(restored);
+    }
+
+    let mut session = match session_opt {
+        Some(s) => s,
+        None => {
+            if let Ok(mut l1) = l1_cache.lock() {
+                l1.record_miss();
+            }
+            Inkling2CausalDecodeSession::new_with_limit(weights, ctx_limit)
+        }
+    };
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Cancelled(
+            "fused Inkling2 TVQPACK prefill cancelled",
+        ));
+    }
+
+    let total_len = prompt_ids.len();
+    let last_prompt_idx = total_len.saturating_sub(1);
+    let mut cur_pos = restored_prefix;
+
+    // 1. If a static prefix (`system + tools`) ends strictly after `cur_pos`, prefill up to
+    //    `sp_len` in one batched call and checkpoint it into L1 RAM + L2 SSD.
+    if let Some(sp_len) = static_prefix_len.filter(|&n| n > cur_pos && n < total_len) {
+        let _ = batch_step_fn(&mut session, &prompt_ids[cur_pos..sp_len], false)?;
+        cur_pos = sp_len;
+        let sp_slice = &prompt_ids[..sp_len];
+        if let Ok(mut l1) = l1_cache.lock() {
+            l1.insert(
+                epoch.clone(),
+                domain,
+                context_digest,
+                sp_slice,
+                &session,
+                true,
+            );
+        }
+        if let Some(cache) = ssd_kv
+            && cache.persist_session(domain, sp_slice, &session).is_ok()
+            && lease.is_none()
+        {
+            lease = cache.acquire_lease(domain, sp_slice).ok();
         }
     }
-    Ok((session, cur_logits, restored_prefix, lease))
+
+    // 2. Checkpoint `prompt_ids[..last_prompt_idx]` when no static prefix is active (preserving
+    //    exact prefix-extension hits on raw prompts) OR when multi-turn dialogue grew >= 512 tokens
+    //    past the static prefix.
+    let should_checkpoint_tail = last_prompt_idx > cur_pos
+        && match static_prefix_len {
+            None => ssd_kv.is_some() || last_prompt_idx >= 8,
+            Some(sp_len) => last_prompt_idx.saturating_sub(sp_len) >= 512,
+        };
+
+    if should_checkpoint_tail {
+        let _ = batch_step_fn(&mut session, &prompt_ids[cur_pos..last_prompt_idx], false)?;
+        cur_pos = last_prompt_idx;
+        let tail_slice = &prompt_ids[..last_prompt_idx];
+        if (ssd_kv.is_none() || static_prefix_len.is_some())
+            && let Ok(mut l1) = l1_cache.lock()
+        {
+            l1.insert(
+                epoch.clone(),
+                domain,
+                context_digest,
+                tail_slice,
+                &session,
+                false,
+            );
+        }
+        if let Some(cache) = ssd_kv
+            && cache.persist_session(domain, tail_slice, &session).is_ok()
+            && lease.is_none()
+        {
+            lease = cache.acquire_lease(domain, tail_slice).ok();
+        }
+    }
+
+    // 3. Prefill all remaining tokens `cur_pos..total_len` in one batched call computing final logits.
+    let rem = &prompt_ids[cur_pos..total_len];
+    let out = batch_step_fn(&mut session, rem, true)?;
+    Ok((session, out.logits, restored_prefix, lease))
 }
 
 #[cfg(test)]

@@ -463,6 +463,11 @@ impl ServeBackend {
                     cancel_tok.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
                     return Err(CoreError::Cancelled("SSE client disconnected"));
                 }
+                let shared_prefix_hint = hints
+                    .shared_prefix_hint
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| opts.shared_prefix_hint.clone().filter(|s| !s.is_empty()));
                 let tvq_opts = tensvode_engine_sdk::TvqPackGenerateOptions {
                     max_tokens: opts.max_tokens.max(1),
                     temperature: opts.temperature,
@@ -471,6 +476,8 @@ impl ServeBackend {
                     stop_sequences: opts.stop_sequences.clone(),
                     json_schema: opts.json_schema.clone(),
                     json_grammar: opts.json_grammar,
+                    shared_prefix_hint,
+                    cache_context_digest: opts.cache_context_digest.clone(),
                 };
                 let r = match on_delta {
                     Some(cb) => {

@@ -316,6 +316,150 @@ pub(crate) fn read_f32_vec(raw: &[u8], cur: &mut usize) -> CoreResult<Vec<f32>> 
     Ok(out)
 }
 
+/// Incremental UTF-8 byte buffer that retains incomplete trailing multibyte code points across
+/// token boundaries so CJK, Georgian, and emoji sequences decode losslessly in streaming mode.
+#[derive(Default, Debug)]
+pub struct Utf8StreamByteBuffer {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamByteBuffer {
+    pub fn push_and_drain(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        if let Ok(prefix) = std::str::from_utf8(&self.pending[..valid_len]) {
+                            out.push_str(prefix);
+                        }
+                        self.pending.drain(..valid_len);
+                    }
+                    match e.error_len() {
+                        None => break,
+                        Some(invalid_len) => {
+                            out.push('\u{FFFD}');
+                            let drop_n = invalid_len.min(self.pending.len());
+                            self.pending.drain(..drop_n);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn flush_remaining(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        tail
+    }
+}
+
+fn next_xorshift64(state: &mut u64) -> f64 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15;
+    }
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    ((x >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+}
+
+pub(crate) fn sample_token_from_logits(
+    logits: &[f32],
+    unpadded_vocab: usize,
+    temperature: f32,
+    top_p: f32,
+    rng_state: &mut u64,
+) -> usize {
+    let limit = unpadded_vocab.min(logits.len()).max(1);
+    let slice = &logits[..limit];
+    if temperature <= 0.0 {
+        return slice
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(idx, _)| idx);
+    }
+    let inv_t = 1.0_f64 / f64::from(temperature);
+    let max_logit = slice
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_logit.is_finite() {
+        return 0;
+    }
+    let mut probs: Vec<(usize, f64)> = slice
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &v)| {
+            if !v.is_finite() {
+                return None;
+            }
+            let p = ((f64::from(v) - f64::from(max_logit)) * inv_t).exp();
+            (p > 0.0 && p.is_finite()).then_some((idx, p))
+        })
+        .collect();
+    if probs.is_empty() {
+        return 0;
+    }
+    let sum: f64 = probs.iter().map(|(_, p)| *p).sum();
+    if sum <= 0.0 || !sum.is_finite() {
+        return probs[0].0;
+    }
+    for (_, p) in &mut probs {
+        *p /= sum;
+    }
+    let effective_top_p = if top_p.is_finite() && top_p > 0.0 && top_p < 1.0 {
+        f64::from(top_p)
+    } else {
+        1.0
+    };
+    if effective_top_p < 1.0 {
+        probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut cum = 0.0_f64;
+        let mut keep = 0_usize;
+        for (_, p) in &probs {
+            cum += *p;
+            keep += 1;
+            if cum >= effective_top_p {
+                break;
+            }
+        }
+        probs.truncate(keep.max(1));
+        let renorm: f64 = probs.iter().map(|(_, p)| *p).sum();
+        if renorm > 0.0 {
+            for (_, p) in &mut probs {
+                *p /= renorm;
+            }
+        }
+    }
+    let u = next_xorshift64(rng_state);
+    let mut acc = 0.0_f64;
+    for &(idx, p) in &probs {
+        acc += p;
+        if u <= acc {
+            return idx;
+        }
+    }
+    probs.last().map_or(0, |&(idx, _)| idx)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

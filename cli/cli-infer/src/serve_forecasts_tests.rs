@@ -414,6 +414,8 @@ fn fused_tvqpack_utf8_streaming_sampling_seed_and_unsupported_schema() {
         stop_sequences: Vec::new(),
         json_schema: None,
         json_grammar: false,
+        shared_prefix_hint: None,
+        cache_context_digest: None,
     };
     let mut deltas = String::new();
     let r1 = eng
@@ -481,5 +483,133 @@ fn fused_tvqpack_utf8_streaming_sampling_seed_and_unsupported_schema() {
     );
     assert!(err.is_err());
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn http_chat_completions_on_fused_tvqpack_reuses_prx_system_and_tools_prefix_and_misses_on_edit() {
+    let tmp = std::env::temp_dir().join(format!("tv_prx_http_prefix_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg_dir = tmp.join("pkg");
+    let _ = export_compact_fused_tvqpack(&pkg_dir, 0x0660_ABCD);
+    let engine = TvqPackRuntimeEngine::open(&pkg_dir).unwrap();
+    let ink2_arc = engine.real_inkling2_engine_arc().unwrap();
+    let receipt = engine.identity_receipt("inkling2-prx-066", Some("run-066"));
+
+    let state = Arc::new(
+        ServerState::try_new_state_with_jev(
+            "inkling2-prx-066".to_string(),
+            Some(pkg_dir.clone()),
+            ServeBackend::TvqPack(Box::new(engine)),
+            receipt,
+            ext::PdRuntimeTracker::disabled(),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st_srv = Arc::clone(&state);
+    let srv = thread::spawn(move || serve_on_listener(&listener, st_srv, Some(3)).unwrap());
+
+    let tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a workspace source file",
+                "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "description": "Execute a shell command in workspace",
+                "parameters": { "type": "object", "properties": { "cmd": { "type": "string" } } }
+            }
+        }
+    ]);
+
+    // Turn 1: cold static prefix (`developer` role + `tools`) + user query 1
+    let req1 = json!({
+        "model": "inkling2-prx-066",
+        "max_tokens": 3,
+        "temperature": 0.0,
+        "tools": tools,
+        "messages": [
+            { "role": "developer", "content": "You are PRX coding agent policy_alpha." },
+            { "role": "user", "content": "Check git status in workspace" }
+        ]
+    })
+    .to_string();
+    let (code1, body1) = send_http(
+        addr,
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req1}",
+            req1.len()
+        ),
+    );
+    assert_eq!(code1, 200, "{body1}");
+    let s1 = ink2_arc.prefix_cache_stats();
+    assert_eq!(s1.hits, 0);
+    assert_eq!(s1.misses, 1);
+    assert!(s1.inserts >= 1);
+
+    // Turn 2: identical `developer` + `tools` static prefix, different user query -> MUST HIT!
+    let req2 = json!({
+        "model": "inkling2-prx-066",
+        "max_tokens": 3,
+        "temperature": 0.0,
+        "tools": tools,
+        "messages": [
+            { "role": "developer", "content": "You are PRX coding agent policy_alpha." },
+            { "role": "user", "content": "Run unit tests on metal kernels" }
+        ]
+    })
+    .to_string();
+    let (code2, body2) = send_http(
+        addr,
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req2}",
+            req2.len()
+        ),
+    );
+    assert_eq!(code2, 200, "{body2}");
+    let s2 = ink2_arc.prefix_cache_stats();
+    assert_eq!(s2.hits, 1, "Turn 2 must hit cached PRX static prefix");
+    assert!(s2.last_restored_tokens > 20);
+
+    // Turn 3 (Negative Control): 1-token perturbation in developer prompt -> MUST MISS!
+    let req3 = json!({
+        "model": "inkling2-prx-066",
+        "max_tokens": 3,
+        "temperature": 0.0,
+        "tools": tools,
+        "messages": [
+            { "role": "developer", "content": "You are PRX coding agent policy_beta." },
+            { "role": "user", "content": "Run unit tests on metal kernels" }
+        ]
+    })
+    .to_string();
+    let (code3, body3) = send_http(
+        addr,
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req3}",
+            req3.len()
+        ),
+    );
+    assert_eq!(code3, 200, "{body3}");
+    let s3 = ink2_arc.prefix_cache_stats();
+    assert_eq!(
+        s3.hits, 1,
+        "perturbed static prefix must not increment hits"
+    );
+    assert_eq!(s3.misses, 2, "perturbed static prefix must record a miss");
+    assert_eq!(s3.last_restored_tokens, 0);
+
+    srv.join().unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }

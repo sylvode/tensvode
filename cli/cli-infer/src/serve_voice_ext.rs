@@ -620,7 +620,7 @@ pub(super) fn extract_inkling2_shared_prefix(
 ) -> String {
     let leading_sys: Vec<ChatMessage> = messages
         .iter()
-        .take_while(|m| m.role == "system")
+        .take_while(|m| matches!(m.role.as_str(), "system" | "developer"))
         .cloned()
         .collect();
     if leading_sys.is_empty() && tools.is_empty() {
@@ -646,7 +646,9 @@ pub(super) fn extract_rendered_shared_prefix(
     tools: &[JsonValue],
     enable_thinking: Option<bool>,
 ) -> String {
-    if matches!(backend, ServeBackend::Inkling2(_)) {
+    if matches!(backend, ServeBackend::Inkling2(_))
+        || matches!(backend, ServeBackend::TvqPack(engine) if engine.real_inkling2_engine().is_some())
+    {
         return extract_inkling2_shared_prefix(messages, tools);
     }
     if let ServeBackend::Gemma4(engine) = backend {

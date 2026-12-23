@@ -3,6 +3,8 @@
 //! block Attention Residuals (`AttnRes`) + multi-pass `VarLoop` cross-pass controllers +
 //! Top-K SITU 2-bit MoE + embedded `JevMoRDecisionHead` & `layer=17 pass=2` gated writeback.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_model_head::{
     JevMoRDecisionHead, WritebackPassTracker, WritebackSiteId, ZeroInitGatedWritebackModule,
@@ -14,6 +16,11 @@ use crate::inkling2_native_bridge::{
     INKLING2_CONTEXT_BASELINE_1M, Inkling2TopologySpec, Inkling2WorkingLayer,
     Inkling2WorkingWeights,
 };
+
+pub(crate) fn next_causal_session_uid() -> u64 {
+    static NEXT_UID: AtomicU64 = AtomicU64::new(1);
+    NEXT_UID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Low-rank `VarLoop` cross-pass forget/gain controller (`[rank, 2*h]`, `[h, rank]`, `[h, rank]`).
 #[derive(Clone, Debug)]
@@ -231,8 +238,9 @@ impl CausalShortConvBuf {
 pub struct Inkling2CausalKvConvSlot {
     pub(crate) is_swa: bool,
     pub(crate) window_size: usize,
-    pub(crate) k_cache: Vec<Vec<f32>>,
-    pub(crate) v_cache: Vec<Vec<f32>>,
+    pub(crate) kv_dim: usize,
+    pub(crate) k_flat: Vec<f32>,
+    pub(crate) v_flat: Vec<f32>,
     pub(crate) pos_cache: Vec<usize>,
     pub(crate) k_conv: CausalShortConvBuf,
     pub(crate) v_conv: CausalShortConvBuf,
@@ -251,8 +259,9 @@ impl Inkling2CausalKvConvSlot {
         Self {
             is_swa,
             window_size: window_size.max(1),
-            k_cache: Vec::new(),
-            v_cache: Vec::new(),
+            kv_dim,
+            k_flat: Vec::new(),
+            v_flat: Vec::new(),
             pos_cache: Vec::new(),
             k_conv: CausalShortConvBuf::new(kv_dim, n_conv),
             v_conv: CausalShortConvBuf::new(kv_dim, n_conv),
@@ -261,21 +270,34 @@ impl Inkling2CausalKvConvSlot {
         }
     }
 
-    fn append_kv(&mut self, pos: usize, k: Vec<f32>, v: Vec<f32>) {
-        self.k_cache.push(k);
-        self.v_cache.push(v);
+    fn append_kv(&mut self, pos: usize, k: &[f32], v: &[f32]) {
+        self.k_flat.extend_from_slice(k);
+        self.v_flat.extend_from_slice(v);
         self.pos_cache.push(pos);
-        if self.is_swa && self.k_cache.len() > self.window_size {
-            let excess = self.k_cache.len() - self.window_size;
-            self.k_cache.drain(0..excess);
-            self.v_cache.drain(0..excess);
+        if self.is_swa && self.pos_cache.len() > self.window_size {
+            let excess = self.pos_cache.len() - self.window_size;
+            let elem_excess = excess * self.kv_dim;
+            self.k_flat.drain(0..elem_excess);
+            self.v_flat.drain(0..elem_excess);
             self.pos_cache.drain(0..excess);
         }
     }
 
     #[must_use]
     pub fn cached_len(&self) -> usize {
-        self.k_cache.len()
+        self.pos_cache.len()
+    }
+
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let f32_elems = self.k_flat.len()
+            + self.v_flat.len()
+            + self.k_conv.buf.len()
+            + self.v_conv.buf.len()
+            + self.attn_post_conv.buf.len()
+            + self.ffn_post_conv.buf.len();
+        f32_elems * core::mem::size_of::<f32>()
+            + self.pos_cache.len() * core::mem::size_of::<usize>()
     }
 }
 
@@ -356,11 +378,23 @@ pub struct Inkling2Loop1Probe {
 
 /// Stateful causal autoregressive decode session maintaining per-effective-layer SWA/1M KV caches
 /// and causal short-convolution histories across prompt prefill and generated tokens.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Inkling2CausalDecodeSession {
+    pub(crate) uid: u64,
     pub(crate) slots: Vec<Inkling2CausalKvConvSlot>,
     pub(crate) pos: usize,
     pub(crate) context_limit: usize,
+}
+
+impl Clone for Inkling2CausalDecodeSession {
+    fn clone(&self) -> Self {
+        Self {
+            uid: next_causal_session_uid(),
+            slots: self.slots.clone(),
+            pos: self.pos,
+            context_limit: self.context_limit,
+        }
+    }
 }
 
 impl Inkling2CausalDecodeSession {
@@ -408,10 +442,24 @@ impl Inkling2CausalDecodeSession {
             ));
         }
         Self {
+            uid: next_causal_session_uid(),
             slots,
             pos: 0,
             context_limit,
         }
+    }
+
+    #[must_use]
+    pub const fn uid(&self) -> u64 {
+        self.uid
+    }
+
+    #[must_use]
+    pub fn estimated_heap_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .map(Inkling2CausalKvConvSlot::estimated_heap_bytes)
+            .sum()
     }
 
     #[must_use]
@@ -1173,11 +1221,11 @@ fn run_causal_layer(
     }
 
     // 6. Append to KV cache (SWA windowed or 1M global) and compute causal GQA + zero sink.
-    state.append_kv(pos, k_vec, v_vec);
+    state.append_kv(pos, &k_vec, &v_vec);
     let mut attn_out = vec![0.0_f32; q_dim];
     let qk_scale = 1.0_f32 / (hd as f32).sqrt();
     let group_size = (n_head / n_head_kv).max(1);
-    let cache_len = state.k_cache.len();
+    let cache_len = state.pos_cache.len();
     let mut scores = vec![0.0_f32; cache_len];
 
     for head in 0..n_head {
@@ -1187,7 +1235,8 @@ fn run_causal_layer(
         let mut max_score = 0.0_f32; // Virtual zero-logit attention sink.
         for (idx, score_slot) in scores.iter_mut().enumerate().take(cache_len) {
             let dist = pos.saturating_sub(state.pos_cache[idx]);
-            let kh_vec = &state.k_cache[idx][kh * hd..(kh + 1) * hd];
+            let kv_off = idx * kv_dim + kh * hd;
+            let kh_vec = &state.k_flat[kv_off..kv_off + hd];
             let dot = dot_f32_unrolled(qh, kh_vec);
             let rel_b = if let Some(ref rv) = r_vec
                 && dist < cp.rel_extent
@@ -1213,7 +1262,8 @@ fn run_causal_layer(
         let out_h = &mut attn_out[head * hd..(head + 1) * hd];
         for (idx, &w_raw) in scores.iter().enumerate() {
             let w = w_raw * inv_denom;
-            let vh_vec = &state.v_cache[idx][kh * hd..(kh + 1) * hd];
+            let kv_off = idx * kv_dim + kh * hd;
+            let vh_vec = &state.v_flat[kv_off..kv_off + hd];
             for (dst, &vv) in out_h.iter_mut().zip(vh_vec.iter()) {
                 *dst += w * vv;
             }
@@ -1408,7 +1458,7 @@ fn rms_norm_no_gamma_in_place(x: &mut [f32], eps: f32) {
     }
 }
 
-fn rms_norm_with_weight(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+pub(crate) fn rms_norm_with_weight(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let mut sum_sq = 0.0_f32;
     for &v in x {
         sum_sq += v * v;
@@ -1418,6 +1468,136 @@ fn rms_norm_with_weight(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
         .zip(w.iter())
         .map(|(&v, &wv)| v * inv * wv)
         .collect()
+}
+
+/// Evaluates embedded `JevMoRDecisionHead` and additive `ZeroInitGatedWritebackModule` residual
+/// deltas `[batch_m, hidden_size]` across a batched Loop-1 hidden chunk.
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+#[allow(clippy::type_complexity)]
+pub(crate) fn compute_batch_jev_and_writeback(
+    loop1_batch: &[f32],
+    batch_m: usize,
+    hidden_size: usize,
+    mode: Inkling2WritebackEvalMode,
+    embedded_head: Option<&JevMoRDecisionHead>,
+    embedded_writeback: Option<&ZeroInitGatedWritebackModule>,
+) -> CoreResult<(
+    Option<(usize, usize)>,
+    Option<Vec<f32>>,
+    [f32; 16],
+    bool,
+    f32,
+    usize,
+    usize,
+)> {
+    let mut last_decision = [0.0_f32; 16];
+    let mut head_eval_calls = 0_usize;
+    let mut head_weight_clones = 0_usize;
+
+    let perturbed_head = match (embedded_head, mode) {
+        (Some(base_head), Inkling2WritebackEvalMode::PerturbedJevHead { delta }) => {
+            let mut h_clone = base_head.clone();
+            let bias_shift = delta * 3.0;
+            for (idx, w) in h_clone.domain_weight.iter_mut().enumerate() {
+                *w += if (idx * 3 + 1) % 5 < 3 { delta } else { -delta };
+            }
+            for (idx, b) in h_clone.domain_bias.iter_mut().enumerate() {
+                *b += if idx % 3 == 0 {
+                    bias_shift
+                } else {
+                    -bias_shift * 0.5
+                };
+            }
+            for (idx, w) in h_clone.query_weight.iter_mut().enumerate() {
+                *w += if (idx * 3 + 2) % 5 < 3 { delta } else { -delta };
+            }
+            for (idx, b) in h_clone.query_bias.iter_mut().enumerate() {
+                *b += if idx % 2 == 0 {
+                    bias_shift
+                } else {
+                    -bias_shift * 0.5
+                };
+            }
+            for (idx, w) in h_clone.router_weight.iter_mut().enumerate() {
+                *w += if idx % 2 == 0 { delta } else { -delta };
+            }
+            for (idx, b) in h_clone.router_bias.iter_mut().enumerate() {
+                *b += if idx == 0 {
+                    bias_shift
+                } else {
+                    -bias_shift * 0.25
+                };
+            }
+            for (idx, w) in h_clone.expert_proj.iter_mut().enumerate() {
+                *w += if idx % 2 == 0 { delta } else { -delta };
+            }
+            Some(h_clone)
+        }
+        _ => None,
+    };
+
+    let active_head = perturbed_head.as_ref().or(embedded_head);
+    let mut decisions = vec![[0.0_f32; 16]; batch_m];
+    if let Some(head_ref) = active_head {
+        for (m, slot) in decisions.iter_mut().enumerate() {
+            head_eval_calls += 1;
+            if perturbed_head.is_some() {
+                head_weight_clones += 1;
+            }
+            let h_slice = &loop1_batch[m * hidden_size..(m + 1) * hidden_size];
+            *slot = build_jev_16d_signal(head_ref, h_slice)?;
+        }
+        if let Some(last) = decisions.last() {
+            last_decision = *last;
+        }
+    }
+
+    let Some(wb) = embedded_writeback else {
+        return Ok((
+            None,
+            None,
+            last_decision,
+            false,
+            0.0_f32,
+            head_eval_calls,
+            head_weight_clones,
+        ));
+    };
+
+    let alpha_override =
+        matches!(mode, Inkling2WritebackEvalMode::AblateAlphaZero).then_some(0.0_f32);
+    let effective_alpha = alpha_override.unwrap_or(wb.gate_alpha);
+    if !effective_alpha.is_finite() {
+        return Err(CoreError::NumericalFault(
+            "non-finite writeback gate_alpha in compute_batch_jev_and_writeback",
+        ));
+    }
+    let site_pair = (wb.site_id.layer, wb.site_id.pass);
+    let mut deltas = vec![0.0_f32; batch_m * hidden_size];
+    let mut applied = false;
+    for (m, dec) in decisions.iter().enumerate() {
+        let mut tracker = WritebackPassTracker::new();
+        let dst = &mut deltas[m * hidden_size..(m + 1) * hidden_size];
+        if wb.apply_in_loop_with_gate_override(
+            dst,
+            dec,
+            &wb.site_id,
+            &mut tracker,
+            alpha_override,
+        )? {
+            applied = true;
+        }
+    }
+    let deltas_opt = (applied && effective_alpha != 0.0_f32).then_some(deltas);
+    Ok((
+        Some(site_pair),
+        deltas_opt,
+        last_decision,
+        applied,
+        effective_alpha,
+        head_eval_calls,
+        head_weight_clones,
+    ))
 }
 
 fn l2_clip_scaled_in_place(v: &mut [f32], scale: Option<&[f32]>, threshold: f32) {

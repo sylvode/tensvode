@@ -291,6 +291,16 @@ impl Qwen4SsdKvBridge {
     /// and quantizations never collide.
     #[must_use]
     pub fn open_from_env(model_fingerprint: &str) -> Option<Self> {
+        Self::open_from_env_with_default_mib(model_fingerprint, 0)
+    }
+
+    /// Variant of [`Self::open_from_env`] supplying a model-specific fallback slab budget in MiB
+    /// whenever neither `--kv-cache-max-mib` nor `TV_QWEN4_SSD_CACHE_MAX_MIB`/`MAX_PAGES` is set.
+    #[must_use]
+    pub fn open_from_env_with_default_mib(
+        model_fingerprint: &str,
+        default_mib_when_unset: u64,
+    ) -> Option<Self> {
         let rt_override = current_ssd_kv_runtime_override();
         let base_dir = rt_override
             .as_ref()
@@ -306,8 +316,12 @@ impl Qwen4SsdKvBridge {
                 }
             })?;
         let mut cfg = SsdKvBridgeConfig::from_env();
+        let has_env_cap = std::env::var_os(ENV_SSD_CACHE_MAX_MIB).is_some()
+            || std::env::var_os(ENV_SSD_CACHE_MAX_PAGES).is_some();
         if let Some(max_mib) = rt_override.and_then(|o| o.max_mib) {
             cfg = cfg.with_max_mib(max_mib.max(1) as u64);
+        } else if !has_env_cap && default_mib_when_unset > 0 {
+            cfg = cfg.with_max_mib(default_mib_when_unset);
         }
         let fp = sha256(model_fingerprint.as_bytes());
         Self::open_with_config(

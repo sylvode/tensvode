@@ -2,6 +2,26 @@
 
 All notable changes to Tensvode are documented in this file.
 
+## [0.6.6] - 2026-12-23
+
+### Performance
+
+- **Batched Apple Silicon Metal Causal Prefill & Decode for Fused `Inkling-2` `TVQPACK` v5** (`metal/metal-kernels/src/metal_inkling2_causal_prefill.{metal,rs}`, `metal_inkling2_causal_prefill_exec.rs`, `engine/engine-builder/src/inkling2_fused_metal.rs`):
+  - Replaced per-token/per-op Metal host-GPU synchronization (`288` `MTLCommandBuffer` round-trips per token plus single-threaded CPU GQA attention) with `MetalInk2BatchedCausalGraph`, encoding `Prelude + Loop Pass 1` in 1 `MTLCommandBuffer` and `Loop Pass 2..3 + Gated Writeback + Postlude + LM Head` in 1 `MTLCommandBuffer` per 128-token tile (`2` `MTLCommandBuffer`s per 128 tokens for full causal prefill, `1` `MTLCommandBuffer` per 128 tokens for Loop-1 `/v1/decisions` and `/v1/forecasts` extraction).
+  - Implemented full-FP32 `simdgroup_float8x8` tiled BF16 GEMMs (`tv_ink2_bf16_gemm32`), parallel causal short-convolutions (`tv_ink2_shortconv_batch` + `tv_ink2_shortconv_commit_hist`), `head_dim=128` `float4` online-softmax causal GQA with virtual zero-logit sink, relative bias, sigmoid output gating, SWA sliding-window compaction, and `1,048,576`-token (`1M`) global `tau` log-scaling (`tv_ink2_causal_gqa_attn`), and expert-grouped `simdgroup_float8x8` `Group32Q4`/`Group32Q2` SITU MoE with deterministic canonical-order slot reduction (`tv_ink2_moe_g32_w13_grouped`, `tv_ink2_moe_g32_w2_grouped`, `tv_ink2_moe_reduce_slots`).
+  - Flattened `Inkling2CausalKvConvSlot` (`Vec<Vec<f32>>` -> contiguous `k_flat` / `v_flat`) with collision-free monotonic session UIDs and zero-allocation `TVI2KV01` snapshot deserialization.
+  - Hardware-measured on Apple M2 Max (`32 GB` UMA, `TV_MAX_SEQ_LEN=1048576` `1M` context baseline) against the real `18.81 GiB` 24-physical / 48-effective-layer 128-expert `Inkling-2-Mini` `TVQPACK` v5 (`writeback_layer=17, pass=2, alpha=-0.64`):
+    - `199 B` (`32` tokens): `5,970.3 ms` (`5.36 tok/s`) -> `568.6 ms` (`56.28 tok/s`, `10.5x`), end-to-end TTFT `382.8 ms`, with `max_logit_diff = 0.000079` (`<= 2e-3`) across all `200,058` unpadded vocabulary logits.
+    - `4,096` tokens (`21,114 B`): `5.36 tok/s` (`~764.2 s`) -> `24.61 s` (`166.45 tok/s`, `31.1x`).
+    - `10,121` tokens (`35,857 B` agent prompt): `5.36 tok/s` (`~1,888.3 s`) -> `69.56 s` (`145.50 tok/s`, `27.1x`).
+
+### Added & Fixed
+
+- **Static-Prefix L1 In-Memory & L2 SSD KV Reuse for Fused `Inkling-2` `TVQPACK` (`tv serve` / OpenAI `/v1/chat/completions`)**:
+  - Fixed `extract_rendered_shared_prefix` (`cli/cli-infer/src/serve_voice_ext.rs`) to extract canonical Inkling-2 `<|message_system|>` + `# Tools` prefixes on `ServeBackend::TvqPack` when backed by `Inkling2FusedRuntime` (supporting both `"system"` and `"developer"` roles), and plumbed `shared_prefix_hint` and `cache_context_digest` through `ServeBackend::TvqPack` into `TvqPackGenerateOptions`.
+  - Added domain- and epoch-isolated bounded LRU L1 prefix caching (`Inkling2L1PrefixCache`, `TV_INKLING2_PREFIX_CACHE_MAX_MIB` default `2048 MiB`) coordinated with L2 `--kv-cache-dir` `Inkling2SsdKvCache` (`4096 MiB` default sparse slab budget) and exposed `prefix_cache_stats()`.
+  - Hardware-measured on Apple M2 Max (`10,123`-token agent prompt with `10,095`-token static `system + 32 tools` prefix): Turn 1 cold TTFT `74,661.5 ms` -> Turn 2 L1 static-prefix hit TTFT **`900.8 ms`** (`10,095` tokens restored, `82.9x` faster than Turn 1 cold and `>2,000x` faster than `0.6.5`), Turn 2b SSD warm restore verified after clearing L1 RAM, and Turn 3 1-token prefix perturbation verified as a clean cache miss (`restored_prefix = 0`).
+
 ## [0.6.5] - 2026-12-23
 
 ### Fixed

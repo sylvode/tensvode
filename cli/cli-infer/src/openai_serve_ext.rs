@@ -1085,7 +1085,7 @@ pub(super) fn render_inkling2_chat_prompt_with_tools(
 
     for msg in messages {
         let role_tok = match msg.role.as_str() {
-            "system" => "<|message_system|>",
+            "system" | "developer" => "<|message_system|>",
             "assistant" => "<|message_model|>",
             "tool" => "<|message_tool|>",
             _ => "<|message_user|>",

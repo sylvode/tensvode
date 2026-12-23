@@ -48,10 +48,10 @@ pub use tensvode_engine_builder::inkling2_fused_decode::{
 pub use tensvode_engine_builder::inkling2_fused_tvqpack::{
     INKLING2_FUSED_QUANT_CODEC, INKLING2_FUSED_TVQPACK_SCHEMA, Inkling2BackendCapabilities,
     Inkling2FusedForwardOutput, Inkling2FusedLoop1Output, Inkling2FusedRuntime,
-    Inkling2FusionLineage, Inkling2PayloadBlockSummary, Inkling2WritebackAblationReport,
-    Inkling2WritebackEvalMode, TvqPackGenerateOptions, Utf8StreamByteBuffer,
-    embed_inkling2_token_mean, is_inkling2_fused_tvqpack_dir, run_inkling2_loop1_fast_pass,
-    tokenize_inkling2_text,
+    Inkling2FusionLineage, Inkling2PayloadBlockSummary, Inkling2PrefixCacheStats,
+    Inkling2WritebackAblationReport, Inkling2WritebackEvalMode, TvqPackGenerateOptions,
+    Utf8StreamByteBuffer, embed_inkling2_token_mean, is_inkling2_fused_tvqpack_dir,
+    run_inkling2_loop1_fast_pass, tokenize_inkling2_text,
 };
 pub use tensvode_engine_builder::inkling2_native_bridge::{
     INKLING2_CONTEXT_BASELINE_1M, Inkling2SourceFormat, Inkling2SteQatReport, Inkling2TopologySpec,
