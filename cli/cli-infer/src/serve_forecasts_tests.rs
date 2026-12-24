@@ -2,7 +2,7 @@
 //! frame-0 idempotency / mutually-exclusive escalation, atomic generation lease A->B->A swap,
 //! strict hidden-dim validation (zero implicit folding), and fused TVQPACK UTF-8 / sampling.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -182,6 +182,160 @@ fn forecasts_http_modes_17_candidates_needs_candidates_and_bad_input_fail_closed
     assert_eq!(st4, 400);
 
     srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn state_tick_atomic_pre_validation_never_pollutes_frame_rev_or_zone_c_rewrites_and_same_rev_retry_succeeds()
+ {
+    let tmp = std::env::temp_dir().join(format!("tv_statetick_atomic_opts_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg_dir = tmp.join("pkg");
+    let _ = export_compact_fused_tvqpack(&pkg_dir, 0x7777_4444);
+
+    let engine = TvqPackRuntimeEngine::open(&pkg_dir).unwrap();
+    let receipt = engine.identity_receipt("inkling2-aura-tick", Some("run-aura-0"));
+    let state = Arc::new(
+        ServerState::try_new_state_with_jev(
+            "inkling2-aura-tick".to_string(),
+            Some(pkg_dir.clone()),
+            ServeBackend::TvqPack(Box::new(engine)),
+            receipt,
+            ext::PdRuntimeTracker::disabled(),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+    let snap = state.active_payload();
+
+    // 1. Fresh session (`sess-fresh`): invalid options at `frame_rev = 1` MUST NOT create/mutate
+    //    session state, and immediate retry with the SAME `frame_rev = 1` MUST succeed with rewrites=1.
+    let fresh_sid = "sess-fresh-atomic";
+    for bad in [
+        r#"{"frame_rev":1,"partial_text":"hello","options":[]}"#,
+        r#"{"frame_rev":1,"partial_text":"hello","options":[123]}"#,
+        r#"{"frame_rev":1,"partial_text":"hello","options":["act",null]}"#,
+        r#"{"frame_rev":1,"partial_text":"hello","options":["act","   "]}"#,
+        r#"{"frame_rev":1,"partial_text":"hello","candidates":null,"options":[123]}"#,
+        r#"{"frame_rev":1,"partial_text":"hello","candidates":["act"],"options":["wait"]}"#,
+        r#"{"frame_rev":1,"partial_text":[42],"options":["act","wait"]}"#,
+        r#"{"frame_rev":1,"partial_text":"hello","act_min_confidence":"bad","options":["act","wait"]}"#,
+        r#"{"frame_rev":1,"partial_text":"hello","escalate_threshold":1.5,"options":["act","wait"]}"#,
+    ] {
+        let err = state
+            .decisions
+            .evaluate_state_tick_with_lease(
+                fresh_sid,
+                &snap.backend,
+                &snap.decision_lease,
+                bad.as_bytes(),
+            )
+            .expect_err(&format!("invalid StateTick must fail closed: {bad}"));
+        assert!(
+            err.realtime_code().is_some(),
+            "StateTick validation failure must emit RealtimeErrorCode, got: {err}"
+        );
+        assert_eq!(
+            state.decisions.inspect_tick_session(fresh_sid),
+            None,
+            "failed validation on fresh session must not insert EphemeralTickState: {bad}"
+        );
+    }
+
+    let ok1 = state
+        .decisions
+        .evaluate_state_tick_with_lease(
+            fresh_sid,
+            &snap.backend,
+            &snap.decision_lease,
+            br#"{"frame_rev":1,"partial_text":"hello","candidates":null,"options":["act","wait"]}"#,
+        )
+        .expect("same frame_rev=1 retry after invalid options must succeed");
+    let pj1: Value = serde_json::from_str(&ok1.prejudge_json).unwrap();
+    assert_eq!(pj1["frame_rev"], 1);
+    assert_eq!(pj1["zone_c_rewrites"], 1);
+    assert_eq!(
+        state.decisions.inspect_tick_session(fresh_sid),
+        Some((Some(1), 1))
+    );
+
+    // 2. Active session with Zone-A pinned and committed `frame_rev = 14` (`zone_c_rewrites = 1`):
+    //    invalid options at `frame_rev = 15` MUST keep `(Some(14), 1)` intact, and same-`frame_rev = 15`
+    //    valid retry MUST observe `rewrites_delta == 1` (`zone_c_rewrites: 1 -> 2`).
+    let active_sid = "sess-aura-active";
+    state.decisions.pin_session_zone_a(
+        active_sid,
+        &snap.backend,
+        Some("System: Aura perception reflex."),
+        None,
+    );
+    let out14 = state
+        .decisions
+        .evaluate_state_tick_with_lease(
+            active_sid,
+            &snap.backend,
+            &snap.decision_lease,
+            br#"{"frame_rev":14,"partial_text":"open compose","options":["act","wait"]}"#,
+        )
+        .unwrap();
+    let pj14: Value = serde_json::from_str(&out14.prejudge_json).unwrap();
+    let rewrites_before = pj14["zone_c_rewrites"].as_u64().unwrap();
+    assert_eq!(pj14["frame_rev"], 14);
+    assert_eq!(rewrites_before, 1);
+    assert_eq!(
+        state.decisions.inspect_tick_session(active_sid),
+        Some((Some(14), 1))
+    );
+
+    for bad15 in [
+        r#"{"frame_rev":15,"partial_text":"send draft","options":[]}"#,
+        r#"{"frame_rev":15,"partial_text":"send draft","options":[999]}"#,
+        r#"{"frame_rev":15,"partial_text":"send draft","candidates":null,"options":[null]}"#,
+        r#"{"frame_rev":15,"partial_text":"send draft","candidates":["act"],"options":["abort"]}"#,
+        r#"{"frame_rev":15,"partial_text":"send draft","act_min_confidence":-0.1,"options":["act","wait"]}"#,
+    ] {
+        assert!(
+            state
+                .decisions
+                .evaluate_state_tick_with_lease(
+                    active_sid,
+                    &snap.backend,
+                    &snap.decision_lease,
+                    bad15.as_bytes(),
+                )
+                .is_err(),
+            "bad frame_rev=15 payload must fail closed: {bad15}"
+        );
+        assert_eq!(
+            state.decisions.inspect_tick_session(active_sid),
+            Some((Some(14), 1)),
+            "rejected frame_rev=15 must preserve committed rev=14 and zone_c_rewrites=1: {bad15}"
+        );
+    }
+
+    let out15 = state
+        .decisions
+        .evaluate_state_tick_with_lease(
+            active_sid,
+            &snap.backend,
+            &snap.decision_lease,
+            br#"{"frame_rev":15,"partial_text":"send draft","options":["act","wait"]}"#,
+        )
+        .expect("legal retry with same frame_rev=15 must succeed");
+    let pj15: Value = serde_json::from_str(&out15.prejudge_json).unwrap();
+    let rewrites_after = pj15["zone_c_rewrites"].as_u64().unwrap();
+    assert_eq!(pj15["frame_rev"], 15);
+    assert_eq!(
+        rewrites_after - rewrites_before,
+        1,
+        "rewrites_delta after rejected attempt + valid retry must equal 1"
+    );
+    assert_eq!(
+        state.decisions.inspect_tick_session(active_sid),
+        Some((Some(15), 2))
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -606,6 +760,109 @@ fn http_chat_completions_on_fused_tvqpack_reuses_prx_system_and_tools_prefix_and
     assert_eq!(s3.misses, 2, "perturbed static prefix must record a miss");
     assert_eq!(s3.last_restored_tokens, 0);
 
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn state_tick_live_tcp_wire_invalid_options_never_pollutes_frame_rev_and_same_rev_retry_has_rewrites_delta_1()
+ {
+    use tensvode_server_stream::{FrameKind, TRACK_CONTROL, WireFrame};
+    use tensvode_server_ws::{read_wire_frame, write_wire_frame};
+
+    let tmp = std::env::temp_dir().join(format!("tv_statetick_wire_atomic_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg_dir = tmp.join("pkg");
+    let _ = export_compact_fused_tvqpack(&pkg_dir, 0x8888_5555);
+
+    let engine = TvqPackRuntimeEngine::open(&pkg_dir).unwrap();
+    let receipt = engine.identity_receipt("inkling2-aura-wire", Some("run-aura-wire"));
+    let state = Arc::new(
+        ServerState::try_new_state_with_jev(
+            "inkling2-aura-wire".to_string(),
+            Some(pkg_dir.clone()),
+            ServeBackend::TvqPack(Box::new(engine)),
+            receipt,
+            ext::PdRuntimeTracker::disabled(),
+            None,
+            false,
+        )
+        .unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st_cl = Arc::clone(&state);
+    let srv = thread::spawn(move || {
+        let _ = serve_on_listener(&listener, st_cl, Some(1));
+    });
+
+    let mut tcp = TcpStream::connect(addr).unwrap();
+    let init = WireFrame::text(
+        FrameKind::SessionInit,
+        0,
+        TRACK_CONTROL,
+        1,
+        100,
+        r#"{"max_tokens":4}"#,
+    )
+    .unwrap();
+    write_wire_frame(&mut tcp, &init).unwrap();
+    let ready = read_wire_frame(&mut tcp).unwrap();
+    assert_eq!(ready.header.kind, FrameKind::SessionReady);
+
+    // 1. Valid `frame_rev = 7` commits `zone_c_rewrites = 1`.
+    let tick7 = WireFrame::text(
+        FrameKind::StateTick,
+        0,
+        TRACK_CONTROL,
+        2,
+        200,
+        r#"{"frame_rev":7,"partial_text":"open compose","options":["act","wait"],"act_min_confidence":0.99,"escalate_threshold":0.99}"#,
+    )
+    .unwrap();
+    write_wire_frame(&mut tcp, &tick7).unwrap();
+    let pj7 = read_wire_frame(&mut tcp).unwrap();
+    assert_eq!(pj7.header.kind, FrameKind::JevPreJudge);
+    let v7: Value = serde_json::from_slice(&pj7.payload).unwrap();
+    assert_eq!(v7["frame_rev"], 7);
+    assert_eq!(v7["zone_c_rewrites"], 1);
+
+    // 2. Invalid `options` (`[123]`) at `frame_rev = 8` MUST emit `ErrorFrame` without mutating state.
+    let tick8_bad = WireFrame::text(
+        FrameKind::StateTick,
+        0,
+        TRACK_CONTROL,
+        3,
+        300,
+        r#"{"frame_rev":8,"partial_text":"send draft","candidates":null,"options":[123]}"#,
+    )
+    .unwrap();
+    write_wire_frame(&mut tcp, &tick8_bad).unwrap();
+    let err_frame = read_wire_frame(&mut tcp).unwrap();
+    assert_eq!(err_frame.header.kind, FrameKind::ErrorFrame);
+
+    // 3. Valid retry at the EXACT SAME `frame_rev = 8` MUST succeed with `rewrites_delta == 1`.
+    let tick8_ok = WireFrame::text(
+        FrameKind::StateTick,
+        0,
+        TRACK_CONTROL,
+        4,
+        400,
+        r#"{"frame_rev":8,"partial_text":"send draft","options":["act","wait"],"act_min_confidence":0.99,"escalate_threshold":0.99}"#,
+    )
+    .unwrap();
+    write_wire_frame(&mut tcp, &tick8_ok).unwrap();
+    let pj8 = read_wire_frame(&mut tcp).unwrap();
+    assert_eq!(pj8.header.kind, FrameKind::JevPreJudge);
+    let v8: Value = serde_json::from_slice(&pj8.payload).unwrap();
+    assert_eq!(v8["frame_rev"], 8);
+    assert_eq!(v8["zone_c_rewrites"], 2);
+
+    let close = WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 5, 500, "").unwrap();
+    write_wire_frame(&mut tcp, &close).unwrap();
+    let _ = read_wire_frame(&mut tcp);
+    drop(tcp);
     srv.join().unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }

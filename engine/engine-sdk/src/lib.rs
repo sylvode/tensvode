@@ -82,6 +82,13 @@ pub use tensvode_engine_builder::realtime_scheduler::{
 pub use tensvode_engine_builder::realtime_session::{
     Ds41RealtimeSession, HybridRealtimeModelSession,
 };
+pub use tensvode_engine_builder::sd_load_plan::{
+    SD_MODEL_LOAD_COMPARE_SCHEMA, SD_MODEL_LOAD_PLAN_SCHEMA, SdLoadPlanComparison,
+    SdLoadPlanLifecycle, SdLoadPlanObject, SdModelLoadPlan, build_sd_model_load_plan,
+    compare_sd_report_json_with_load_plan, detect_initial_load_plan_lifecycle,
+    extract_safetensors_header_tensors, maybe_emit_sd_load_plan_sink, normalize_sd_plan_path,
+    verify_regenerated_against_approved_plan,
+};
 pub use tensvode_engine_builder::tvqpack_runtime::{
     TVQPACK_BASELINE_CONTEXT_TOKENS, TvqPackGenerateReport, TvqPackRuntimeEngine, is_tvqpack_dir,
     verify_qidx_full_tree,

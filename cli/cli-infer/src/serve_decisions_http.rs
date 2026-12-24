@@ -212,6 +212,13 @@ impl LiveDecisionRuntime {
                 format!("invalid StateTick JSON payload: {e}"),
             )
         })?;
+        if !val.is_object() {
+            return Err(CoreError::realtime(
+                RealtimeErrorCode::FrameProtocolViolation,
+                "StateTick",
+                "StateTick payload must be a JSON object",
+            ));
+        }
         let frame_rev = val
             .get("frame_rev")
             .and_then(Value::as_u64)
@@ -219,20 +226,33 @@ impl LiveDecisionRuntime {
                 CoreError::realtime(
                     RealtimeErrorCode::FrameProtocolViolation,
                     "StateTick",
-                    "StateTick missing numeric `frame_rev`",
+                    "StateTick missing non-negative integer `frame_rev`",
                 )
             })?;
-        let partial_text = val
-            .get("partial_text")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let partial_text = match val.get("partial_text") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(Value::Null) | None => "",
+            Some(_) => {
+                return Err(CoreError::realtime(
+                    RealtimeErrorCode::FrameProtocolViolation,
+                    "StateTick",
+                    "StateTick `partial_text` must be a string or null",
+                ));
+            }
+        };
         let ax_delta = match val.get("ax_delta") {
             Some(Value::String(s)) => s.clone(),
             Some(Value::Null) | None => String::new(),
             Some(other) => other.to_string(),
         };
 
-        let candidates: Vec<String> = match parse_strict_string_options(&val)? {
+        let candidates: Vec<String> = match parse_strict_string_options(&val).map_err(|e| {
+            CoreError::realtime(
+                RealtimeErrorCode::FrameProtocolViolation,
+                "StateTick",
+                e.to_string(),
+            )
+        })? {
             Some(v) => v,
             None => vec![
                 "respond_concise".to_string(),
@@ -240,14 +260,8 @@ impl LiveDecisionRuntime {
                 "escalate_deep".to_string(),
             ],
         };
-        let act_min_conf = val
-            .get("act_min_confidence")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32);
-        let escalate_thresh = val
-            .get("escalate_threshold")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32);
+        let act_min_conf = parse_optional_unit_threshold(&val, "act_min_confidence")?;
+        let escalate_thresh = parse_optional_unit_threshold(&val, "escalate_threshold")?;
         let (mounted_head, mounted_sha, head_source) = lease.require_mounted_head()?;
         let input_digest = sha256_hex(
             format!(
@@ -471,6 +485,14 @@ impl LiveDecisionRuntime {
             map.remove(rt_session_id);
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn inspect_tick_session(&self, rt_session_id: &str) -> Option<(Option<u64>, u64)> {
+        self.tick_sessions.lock().ok().and_then(|map| {
+            map.get(rt_session_id)
+                .map(|e| (e.last_committed_rev, e.zone_c_rewrites))
+        })
+    }
 }
 
 pub(super) fn build_default_calibrated_jev_head_pub() -> (JevMoRDecisionHead, String) {
@@ -531,13 +553,7 @@ fn build_default_calibrated_jev_head() -> (JevMoRDecisionHead, String) {
     (head, sha)
 }
 
-/// Validates `candidates` / `options` strictly so every element is a non-empty string,
-/// preventing silent index shifting when `null`, numbers, or empty strings are sent (`P05`).
-fn parse_strict_string_options(root: &Value) -> CoreResult<Option<Vec<String>>> {
-    let raw = root.get("candidates").or_else(|| root.get("options"));
-    let Some(val) = raw else {
-        return Ok(None);
-    };
+fn parse_strict_option_array_field(val: &Value, field: &str) -> CoreResult<Option<Vec<String>>> {
     if val.is_null() {
         return Ok(None);
     }
@@ -552,6 +568,7 @@ fn parse_strict_string_options(root: &Value) -> CoreResult<Option<Vec<String>>> 
     let mut out = Vec::with_capacity(arr.len());
     for elem in arr {
         let Some(s) = elem.as_str() else {
+            let _ = field;
             return Err(CoreError::Config(
                 "all `candidates`/`options` entries must be strings (null or non-string rejected)",
             ));
@@ -564,6 +581,55 @@ fn parse_strict_string_options(root: &Value) -> CoreResult<Option<Vec<String>>> 
         out.push(s.to_owned());
     }
     Ok(Some(out))
+}
+
+/// Validates `candidates` / `options` strictly so every element is a non-empty string,
+/// preventing silent index shifting or `candidates: null` shadow-bypassing `options` (`P05`).
+fn parse_strict_string_options(root: &Value) -> CoreResult<Option<Vec<String>>> {
+    let parsed_candidates = match root.get("candidates") {
+        Some(v) => parse_strict_option_array_field(v, "candidates")?,
+        None => None,
+    };
+    let parsed_options = match root.get("options") {
+        Some(v) => parse_strict_option_array_field(v, "options")?,
+        None => None,
+    };
+    match (parsed_candidates, parsed_options) {
+        (Some(c), Some(o)) => {
+            if c != o {
+                return Err(CoreError::Config(
+                    "conflicting `candidates` and `options` arrays in StateTick payload",
+                ));
+            }
+            Ok(Some(c))
+        }
+        (Some(c), None) => Ok(Some(c)),
+        (None, Some(o)) => Ok(Some(o)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_optional_unit_threshold(root: &Value, key: &'static str) -> CoreResult<Option<f32>> {
+    match root.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let Some(num) = v.as_f64() else {
+                return Err(CoreError::realtime(
+                    RealtimeErrorCode::FrameProtocolViolation,
+                    "StateTick",
+                    format!("StateTick `{key}` must be a finite number in [0.0, 1.0]"),
+                ));
+            };
+            if !num.is_finite() || !(0.0..=1.0).contains(&num) {
+                return Err(CoreError::realtime(
+                    RealtimeErrorCode::FrameProtocolViolation,
+                    "StateTick",
+                    format!("StateTick `{key}`={num} out of range [0.0, 1.0]"),
+                ));
+            }
+            Ok(Some(num as f32))
+        }
+    }
 }
 
 /// Extracts a REAL single-forward-pass hidden vector (`skip_lm_head`, zero deterministic-prompt

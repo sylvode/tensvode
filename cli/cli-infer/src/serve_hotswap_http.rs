@@ -12,14 +12,18 @@
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tensvode_core_error::CoreResult;
+use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
     LoadedLoraAdapter, ModelIdentityReceipt, Qwen4GenerateOptions, ReleaseApprovalManifest,
-    compute_model_identity_receipt, compute_model_identity_receipt_with_any_lora,
-    compute_receipt_from_base_with_any_lora, load_hf_engine_from_base_with_any_lora,
+    SdLoadPlanLifecycle, SdModelLoadPlan, build_sd_model_load_plan,
+    compare_sd_report_json_with_load_plan, compute_model_identity_receipt,
+    compute_model_identity_receipt_with_any_lora, compute_receipt_from_base_with_any_lora,
+    detect_initial_load_plan_lifecycle, load_hf_engine_from_base_with_any_lora,
     load_hf_engine_with_any_lora, load_local_model_engine,
+    verify_regenerated_against_approved_plan,
 };
 
 use crate::hotswap_manager::{HotSwapSnapshotManager, SnapshotExecutionIdentity};
@@ -35,6 +39,8 @@ pub(super) struct LiveSnapshotPayload {
     pub(super) schema_version: String,
     pub(super) target_count: usize,
     pub(super) decision_lease: Arc<super::serve_forecasts_http::GenerationDecisionLease>,
+    pub(super) adapter_dir: Option<PathBuf>,
+    pub(super) load_plan: Option<SdModelLoadPlan>,
 }
 
 pub(super) struct LiveHotSwapRuntime {
@@ -44,6 +50,7 @@ pub(super) struct LiveHotSwapRuntime {
     pub(super) cli_head_path: Option<PathBuf>,
     pub(super) allow_builtin_jev: bool,
     pub(super) compose_semantic_digest: String,
+    pub(super) last_emitted_load_plan: RwLock<Option<SdModelLoadPlan>>,
     key_seq: AtomicU64,
 }
 
@@ -150,12 +157,62 @@ impl ServerState {
                 init_cache_ns,
             )?,
         );
+        let env_approved_plan = std::env::var("TV_SD_APPROVED_LOAD_PLAN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let env_sd_report = std::env::var("TV_SD_REPORT_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let init_load_plan = if let Some(ref mp) = model_path
+            && mp.exists()
+        {
+            let stage = detect_initial_load_plan_lifecycle(mp);
+            if env_approved_plan.is_some() || env_sd_report.is_some() {
+                let plan = build_sd_model_load_plan(mp, None, stage, None)?;
+                if let Some(ref app_p) = env_approved_plan {
+                    let raw = std::fs::read_to_string(app_p)
+                        .map_err(|e| CoreError::IoError(e.to_string()))?;
+                    let approved: SdModelLoadPlan = serde_json::from_str(&raw).map_err(|_| {
+                        CoreError::Config(
+                            "invalid sd.model-load-plan/1 in TV_SD_APPROVED_LOAD_PLAN",
+                        )
+                    })?;
+                    let cmp = verify_regenerated_against_approved_plan(&approved, &plan);
+                    if !cmp.is_eligible() {
+                        return Err(CoreError::ArtifactVerify(
+                            "startup model load plan rejected against TV_SD_APPROVED_LOAD_PLAN",
+                        ));
+                    }
+                }
+                if let Some(ref rep_p) = env_sd_report {
+                    let raw = std::fs::read_to_string(rep_p)
+                        .map_err(|e| CoreError::IoError(e.to_string()))?;
+                    let cmp = compare_sd_report_json_with_load_plan(&raw, &plan)?;
+                    if !cmp.is_eligible() {
+                        return Err(CoreError::ArtifactVerify(
+                            "startup model load plan rejected against TV_SD_REPORT_PATH",
+                        ));
+                    }
+                }
+                Some(plan)
+            } else {
+                build_sd_model_load_plan(mp, None, stage, None).ok()
+            }
+        } else if env_approved_plan.is_some() || env_sd_report.is_some() {
+            return Err(CoreError::Config(
+                "TV_SD_APPROVED_LOAD_PLAN / TV_SD_REPORT_PATH requires a real on-disk --model path",
+            ));
+        } else {
+            None
+        };
         let payload = Arc::new(LiveSnapshotPayload {
             backend: Arc::new(backend),
             receipt,
             schema_version: init_schema,
             target_count: init_targets,
             decision_lease: Arc::clone(&init_lease),
+            adapter_dir: None,
+            load_plan: init_load_plan.clone(),
         });
         let manager =
             HotSwapSnapshotManager::new_base(&init_snap_id, &art_id, id, Arc::clone(&payload));
@@ -178,6 +235,7 @@ impl ServerState {
                 cli_head_path: jev_head_path.map(Path::to_path_buf),
                 allow_builtin_jev,
                 compose_semantic_digest: sem_for_compose,
+                last_emitted_load_plan: RwLock::new(init_load_plan),
                 key_seq: AtomicU64::new(1),
             },
             compose_hotswap,
@@ -195,6 +253,21 @@ impl ServerState {
         match self.hotswap.manager.acquire_request_snapshot() {
             Ok(snap) => snap.payload.clone(),
             Err(_) => Arc::clone(&self.hotswap.fallback_base),
+        }
+    }
+
+    pub(super) fn active_sd_load_plan(&self) -> Option<SdModelLoadPlan> {
+        if let Ok(guard) = self.hotswap.last_emitted_load_plan.read()
+            && let Some(ref p) = *guard
+        {
+            return Some(p.clone());
+        }
+        self.active_payload().load_plan.clone()
+    }
+
+    pub(super) fn record_emitted_load_plan(&self, plan: SdModelLoadPlan) {
+        if let Ok(mut guard) = self.hotswap.last_emitted_load_plan.write() {
+            *guard = Some(plan);
         }
     }
 
@@ -249,12 +322,20 @@ impl ServerState {
                 cache_ns,
             )?,
         );
+        let next_plan = tvqpack_path.or(self.model_path.as_deref()).and_then(|p| {
+            build_sd_model_load_plan(p, None, SdLoadPlanLifecycle::HotSwap, None).ok()
+        });
+        if let Some(ref lp) = next_plan {
+            self.record_emitted_load_plan(lp.clone());
+        }
         let payload = Arc::new(LiveSnapshotPayload {
             backend,
             receipt,
             schema_version: format!("quant-gen-{generation}"),
             target_count: cur.target_count,
             decision_lease: next_lease,
+            adapter_dir: None,
+            load_plan: next_plan,
         });
         let _ = self.hotswap.manager.publish_quant_generation(
             &snap_label,
@@ -281,6 +362,12 @@ impl ServerState {
             .rollback_previous_quant_generation()
             .is_ok()
         {
+            if let Some(ref mp) = self.model_path
+                && let Ok(rb_plan) =
+                    build_sd_model_load_plan(mp, None, SdLoadPlanLifecycle::Rollback, None)
+            {
+                self.record_emitted_load_plan(rb_plan);
+            }
             return Ok(());
         }
         self.sync_quant_activated_snapshot(
@@ -399,6 +486,9 @@ fn respond_hotswap(stream: &mut TcpStream, res: Result<String, (u16, String)>) {
         Ok(json) => write_http_response(stream, 200, "OK", "application/json", json.as_bytes()),
         Err((code, msg)) => {
             let reason = match code {
+                403 => "Forbidden",
+                404 => "Not Found",
+                409 => "Conflict",
                 422 => "Unprocessable Entity",
                 500 => "Internal Server Error",
                 _ => "Bad Request",
@@ -406,6 +496,80 @@ fn respond_hotswap(stream: &mut TcpStream, res: Result<String, (u16, String)>) {
             write_json_error(stream, code, reason, &msg, "adapter_hotswap_error");
         }
     }
+}
+
+fn verify_optional_external_load_plan_gates(
+    raw_body: &str,
+    model_path: &Path,
+    adapter_dir: Option<&Path>,
+    stage: SdLoadPlanLifecycle,
+    regenerated_full: &SdModelLoadPlan,
+) -> Result<(), (u16, String)> {
+    if let Some(app_path) = extract_json_str_field(raw_body, "approved_load_plan_path")
+        .or_else(|| std::env::var("TV_SD_APPROVED_LOAD_PLAN").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let app_raw = std::fs::read_to_string(&app_path).map_err(|e| {
+            (
+                422,
+                format!("failed to read approved_load_plan_path `{app_path}`: {e}"),
+            )
+        })?;
+        let approved: SdModelLoadPlan = serde_json::from_str(&app_raw).map_err(|e| {
+            (
+                422,
+                format!("invalid sd.model-load-plan/1 JSON in `{app_path}`: {e}"),
+            )
+        })?;
+        let approved_has_adapter = approved
+            .objects
+            .iter()
+            .any(|o| o.role.as_deref() == Some("adapter"));
+        let candidate = if approved_has_adapter || adapter_dir.is_none() {
+            regenerated_full.clone()
+        } else {
+            build_sd_model_load_plan(model_path, None, stage, None)
+                .map_err(|e| (422, e.to_string()))?
+        };
+        let cmp = verify_regenerated_against_approved_plan(&approved, &candidate);
+        if !cmp.is_eligible() {
+            let cmp_json = cmp.to_json_string().unwrap_or_default();
+            return Err((
+                409,
+                format!(
+                    "load-plan verification failed ({}/{}) — switch stopped and active instance preserved: {cmp_json}",
+                    cmp.decision, cmp.reason
+                ),
+            ));
+        }
+    }
+
+    if let Some(rep_path) = extract_json_str_field(raw_body, "sd_report_path")
+        .or_else(|| std::env::var("TV_SD_REPORT_PATH").ok())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let rep_raw = std::fs::read_to_string(&rep_path).map_err(|e| {
+            (
+                422,
+                format!("failed to read sd_report_path `{rep_path}`: {e}"),
+            )
+        })?;
+        let base_plan = build_sd_model_load_plan(model_path, None, stage, None)
+            .map_err(|e| (422, e.to_string()))?;
+        let cmp = compare_sd_report_json_with_load_plan(&rep_raw, &base_plan)
+            .map_err(|e| (422, e.to_string()))?;
+        if !cmp.is_eligible() {
+            let cmp_json = cmp.to_json_string().unwrap_or_default();
+            return Err((
+                409,
+                format!(
+                    "SD model report comparison rejected load plan ({}/{}) — switch stopped and active instance preserved: {cmp_json}",
+                    cmp.decision, cmp.reason
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn format_status_json(state: &ServerState) -> String {
@@ -441,6 +605,14 @@ fn format_status_json(state: &ServerState) -> String {
     write_json_string(&mut out, &r.adapter_sha256);
     out.push_str(",\"run_id\":");
     write_json_string(&mut out, &r.run_id);
+    if let Some(plan) = state.active_sd_load_plan()
+        && let Ok(plan_json) = plan.to_json_string()
+    {
+        out.push_str(",\"load_plan_id\":");
+        write_json_string(&mut out, &plan.plan_id);
+        out.push_str(",\"load_plan\":");
+        out.push_str(&plan_json);
+    }
     out.push('}');
     out
 }
@@ -476,8 +648,8 @@ fn stage_adapter_internal(
         .status()
         .map_err(|e| (500, e.to_string()))?;
 
-    // Fast path 1 (Warm cache hit): verify adapter manifest/digests on disk, compute canonical
-    // `snap_id`, and reuse the already-resident verified snapshot if present in bounded history.
+    // Fast path 1 (Warm cache hit): verify adapter manifest/digests AND regenerate fresh
+    // `sd.model-load-plan/1` (`tv.cache_hit`) from disk before reusing the cached snapshot.
     let pre_adapter =
         LoadedLoraAdapter::load_from_dir(adapter_dir).map_err(|e| (422, e.to_string()))?;
     let snap_id = format!(
@@ -489,6 +661,26 @@ fn stage_adapter_internal(
         if existing.receipt.adapter_sha256 == pre_adapter.adapter_sha256()
             && existing.receipt.base_sha256 == pre_adapter.base_sha256()
         {
+            let warm_plan = build_sd_model_load_plan(
+                model_path,
+                Some(adapter_dir),
+                SdLoadPlanLifecycle::CacheHit,
+                None,
+            )
+            .map_err(|e| (422, e.to_string()))?;
+            if let Some(ref prev_plan) = existing.load_plan {
+                let cmp = verify_regenerated_against_approved_plan(prev_plan, &warm_plan);
+                if !cmp.is_eligible() {
+                    let cmp_json = cmp.to_json_string().unwrap_or_default();
+                    return Err((
+                        409,
+                        format!(
+                            "warm snapshot cache hit rejected due to on-disk drift ({}/{}): {cmp_json}",
+                            cmp.decision, cmp.reason
+                        ),
+                    ));
+                }
+            }
             let art_id = existing.receipt.artifact_id.clone();
             let identity = identity_from_receipt(&existing.receipt);
             let key = idem_key.map(ToString::to_string).unwrap_or_else(|| {
@@ -507,6 +699,7 @@ fn stage_adapter_internal(
                     || Ok(Arc::clone(&existing)),
                 )
                 .map_err(|e| (422, e.to_string()))?;
+            state.record_emitted_load_plan(warm_plan);
             return Ok((snap_id, gen_id));
         }
     }
@@ -575,12 +768,21 @@ fn stage_adapter_internal(
         )
         .map_err(|e| (422, e.to_string()))?,
     );
+    let stage_plan = build_sd_model_load_plan(
+        model_path,
+        Some(adapter_dir),
+        SdLoadPlanLifecycle::HotSwap,
+        None,
+    )
+    .map_err(|e| (422, e.to_string()))?;
     let payload = Arc::new(LiveSnapshotPayload {
         backend: Arc::new(backend),
         receipt,
         schema_version: schema_ver,
         target_count: target_cnt,
         decision_lease: next_lease,
+        adapter_dir: Some(adapter_dir.to_path_buf()),
+        load_plan: Some(stage_plan.clone()),
     });
     let gen_id = state
         .hotswap
@@ -594,6 +796,7 @@ fn stage_adapter_internal(
             || Ok(payload),
         )
         .map_err(|e| (422, e.to_string()))?;
+    state.record_emitted_load_plan(stage_plan);
     Ok((snap_id, gen_id))
 }
 
@@ -616,7 +819,16 @@ fn handle_stage(body: &[u8], state: &ServerState) -> Result<String, (u16, String
     )?;
     let mut out = String::from("{\"status\":\"staged\",\"snapshot_id\":");
     write_json_string(&mut out, &snap_id);
-    out.push_str(&format!(",\"generation\":{gen_id}}}"));
+    out.push_str(&format!(",\"generation\":{gen_id}"));
+    if let Some(plan) = state.active_sd_load_plan()
+        && let Ok(plan_json) = plan.to_json_string()
+    {
+        out.push_str(",\"load_plan_id\":");
+        write_json_string(&mut out, &plan.plan_id);
+        out.push_str(",\"load_plan\":");
+        out.push_str(&plan_json);
+    }
+    out.push('}');
     Ok(out)
 }
 
@@ -694,11 +906,49 @@ fn handle_activate(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
         activation_mode = "prod_authorized";
     }
 
+    // UX03 / M5-01..M5-05: Regenerate fresh `sd.model-load-plan/1` (`tv.hot_swap`) from disk
+    // right BEFORE switching the active snapshot pointer; stop the switch and preserve the old
+    // running instance if disk objects or digests diverged from the staged/approved plan or SD report.
+    let model_path = require_hf_model_dir(state)?;
+    let staged_for_plan = state
+        .hotswap
+        .manager
+        .inspect_snapshot(&snap_id)
+        .ok_or_else(|| (404, format!("staged snapshot `{snap_id}` not found")))?;
+    let regenerated_hot_plan = build_sd_model_load_plan(
+        model_path,
+        staged_for_plan.adapter_dir.as_deref(),
+        SdLoadPlanLifecycle::HotSwap,
+        None,
+    )
+    .map_err(|e| (422, e.to_string()))?;
+    if let Some(ref staged_plan) = staged_for_plan.load_plan {
+        let cmp = verify_regenerated_against_approved_plan(staged_plan, &regenerated_hot_plan);
+        if !cmp.is_eligible() {
+            let cmp_json = cmp.to_json_string().unwrap_or_default();
+            return Err((
+                409,
+                format!(
+                    "hot-swap aborted before switch ({}/{}) — active instance preserved: {cmp_json}",
+                    cmp.decision, cmp.reason
+                ),
+            ));
+        }
+    }
+    verify_optional_external_load_plan_gates(
+        raw,
+        model_path,
+        staged_for_plan.adapter_dir.as_deref(),
+        SdLoadPlanLifecycle::HotSwap,
+        &regenerated_hot_plan,
+    )?;
+
     state
         .hotswap
         .manager
         .activate(&snap_id, &cur.active_snapshot_id)
         .map_err(|e| (422, e.to_string()))?;
+    state.record_emitted_load_plan(regenerated_hot_plan);
     let mut status_json = format_status_json(state);
     if status_json.ends_with('}') {
         status_json.pop();
@@ -709,10 +959,45 @@ fn handle_activate(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
 
 fn handle_rollback(body: &[u8], state: &ServerState) -> Result<String, (u16, String)> {
     let model_path = require_hf_model_dir(state)?;
-    let target = std::str::from_utf8(body)
-        .ok()
-        .and_then(|s| extract_json_str_field(s, "snapshot_id"))
-        .unwrap_or_else(|| "base-g0".to_string());
+    let raw = std::str::from_utf8(body).unwrap_or("");
+    let target =
+        extract_json_str_field(raw, "snapshot_id").unwrap_or_else(|| "base-g0".to_string());
+
+    let target_snap = if target == "base-g0" {
+        Some(Arc::clone(&state.hotswap.fallback_base))
+    } else {
+        state.hotswap.manager.inspect_snapshot(&target)
+    };
+    let target_adp_dir = target_snap.as_ref().and_then(|s| s.adapter_dir.as_deref());
+    let regenerated_rb_plan = build_sd_model_load_plan(
+        model_path,
+        target_adp_dir,
+        SdLoadPlanLifecycle::Rollback,
+        None,
+    )
+    .map_err(|e| (422, e.to_string()))?;
+    if let Some(ref snap) = target_snap
+        && let Some(ref expected_plan) = snap.load_plan
+    {
+        let cmp = verify_regenerated_against_approved_plan(expected_plan, &regenerated_rb_plan);
+        if !cmp.is_eligible() {
+            let cmp_json = cmp.to_json_string().unwrap_or_default();
+            return Err((
+                409,
+                format!(
+                    "rollback aborted before switch ({}/{}) — active instance preserved: {cmp_json}",
+                    cmp.decision, cmp.reason
+                ),
+            ));
+        }
+    }
+    verify_optional_external_load_plan_gates(
+        raw,
+        model_path,
+        target_adp_dir,
+        SdLoadPlanLifecycle::Rollback,
+        &regenerated_rb_plan,
+    )?;
 
     if state.hotswap.manager.rollback(&target).is_err() {
         if target != "base-g0" {
@@ -756,6 +1041,8 @@ fn handle_rollback(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
             schema_version: "base".to_string(),
             target_count: 0,
             decision_lease: base_lease,
+            adapter_dir: None,
+            load_plan: Some(regenerated_rb_plan.clone()),
         });
         state
             .hotswap
@@ -775,6 +1062,7 @@ fn handle_rollback(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
             .activate("base-g0", &cur.active_snapshot_id)
             .map_err(|e| (500, e.to_string()))?;
     }
+    state.record_emitted_load_plan(regenerated_rb_plan);
     Ok(format_status_json(state))
 }
 

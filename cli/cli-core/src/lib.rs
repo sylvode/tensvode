@@ -959,15 +959,21 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 .collect();
             run_cli_rerank_with_model(opts.model_dir.as_deref(), query, &candidates)
         }
-        "model" | "info" => {
-            if args.get(2).map(String::as_str) == Some("verify-safetensors") {
+        "model" | "info" => match args.get(2).map(String::as_str) {
+            Some("verify-safetensors") => {
                 let p = args
                     .get(3)
                     .ok_or(CoreError::Config("expected path after verify-safetensors"))?;
-                return verify_safetensors_file_cli(Path::new(p));
+                verify_safetensors_file_cli(Path::new(p))
             }
-            Ok(run_cli_model_info())
-        }
+            Some("load-plan") => {
+                tensvode_cli_model::run_cli_model_load_plan(args.get(3..).unwrap_or(&[]))
+            }
+            Some("check-load-plan" | "compare-load-plan") => {
+                tensvode_cli_model::run_cli_model_check_load_plan(args.get(3..).unwrap_or(&[]))
+            }
+            _ => Ok(run_cli_model_info()),
+        },
         "inspect" => Ok(run_cli_inspect()),
         "probe" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;

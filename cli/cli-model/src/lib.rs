@@ -13,13 +13,15 @@ pub use ollama_discovery::{
 };
 pub use registry::{
     CURATED_MODELS, CuratedModelSpec, find_curated_model, models_cache_dir, resolve_model_path,
-    run_cli_list, run_cli_pull, run_cli_rm,
+    resolve_model_with_sd_load_plan, run_cli_list, run_cli_pull, run_cli_rm,
 };
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
-    RequestedMobileBackend, create_tier0_engine, probe_local_model, probe_safetensors_dir,
+    RequestedMobileBackend, SdLoadPlanLifecycle, SdModelLoadPlan, build_sd_model_load_plan,
+    compare_sd_report_json_with_load_plan, create_tier0_engine, detect_initial_load_plan_lifecycle,
+    probe_local_model, probe_safetensors_dir, verify_regenerated_against_approved_plan,
 };
 use tensvode_loader_safetensors::ParsedSafeTensors;
 
@@ -95,6 +97,203 @@ pub fn probe_model_dir_cli(path: &Path) -> CoreResult<String> {
         report.expert_count,
         report.effective_backend.as_str()
     ))
+}
+
+/// CLI handler for `tv model load-plan <PATH_OR_ALIAS> [--stage import|cache_hit|hot_swap|rollback] [--adapter <DIR>] [--plan-id <ID>] [--out <FILE>]`.
+pub fn run_cli_model_load_plan(args: &[String]) -> CoreResult<String> {
+    let mut target_spec: Option<String> = None;
+    let mut stage_opt: Option<SdLoadPlanLifecycle> = None;
+    let mut adapter_opt: Option<PathBuf> = None;
+    let mut plan_id_opt: Option<String> = None;
+    let mut out_opt: Option<PathBuf> = None;
+
+    let mut i = 0_usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--stage" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or(CoreError::Config("expected stage name after `--stage`"))?;
+                stage_opt = Some(SdLoadPlanLifecycle::parse_strict(raw)?);
+            }
+            "--adapter" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or(CoreError::Config("expected directory after `--adapter`"))?;
+                adapter_opt = Some(PathBuf::from(raw));
+            }
+            "--plan-id" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or(CoreError::Config("expected string after `--plan-id`"))?;
+                plan_id_opt = Some(raw.clone());
+            }
+            "--out" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or(CoreError::Config("expected file path after `--out`"))?;
+                out_opt = Some(PathBuf::from(raw));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(CoreError::Config(
+                    "unknown flag for `tv model load-plan`; expected `--stage`, `--adapter`, `--plan-id`, or `--out`",
+                ));
+            }
+            pos => {
+                if target_spec.is_some() {
+                    return Err(CoreError::Config(
+                        "unexpected extra positional argument for `tv model load-plan`",
+                    ));
+                }
+                target_spec = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let spec = target_spec.ok_or(CoreError::Config(
+        "expected model path or cached alias after `tv model load-plan`",
+    ))?;
+    let direct = PathBuf::from(&spec);
+    let (resolved_path, auto_stage) = if direct.exists() {
+        let st = detect_initial_load_plan_lifecycle(&direct);
+        (direct, st)
+    } else {
+        let p = resolve_model_path(&spec);
+        if !p.exists() {
+            return Err(CoreError::IoError(format!(
+                "model target `{spec}` does not exist on disk or in local cache"
+            )));
+        }
+        (p, SdLoadPlanLifecycle::CacheHit)
+    };
+    let stage = stage_opt.unwrap_or(auto_stage);
+    let plan = build_sd_model_load_plan(
+        &resolved_path,
+        adapter_opt.as_deref(),
+        stage,
+        plan_id_opt.as_deref(),
+    )?;
+    let pretty = plan.to_json_string_pretty()?;
+    if let Some(out_file) = out_opt {
+        if let Some(parent) = out_file.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| CoreError::IoError(e.to_string()))?;
+        }
+        std::fs::write(&out_file, &pretty).map_err(|e| CoreError::IoError(e.to_string()))?;
+    }
+    Ok(pretty)
+}
+
+/// CLI handler for `tv model check-load-plan <PATH_OR_ALIAS> [--sd-report <REPORT.json>] [--approved-plan <PLAN.json>] [--stage ...] [--adapter <DIR>] [--enforce]`.
+pub fn run_cli_model_check_load_plan(args: &[String]) -> CoreResult<String> {
+    let mut target_spec: Option<String> = None;
+    let mut stage_opt: Option<SdLoadPlanLifecycle> = None;
+    let mut adapter_opt: Option<PathBuf> = None;
+    let mut report_opt: Option<PathBuf> = None;
+    let mut approved_opt: Option<PathBuf> = None;
+    let mut enforce = false;
+
+    let mut i = 0_usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--stage" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or(CoreError::Config("expected stage name after `--stage`"))?;
+                stage_opt = Some(SdLoadPlanLifecycle::parse_strict(raw)?);
+            }
+            "--adapter" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or(CoreError::Config("expected directory after `--adapter`"))?;
+                adapter_opt = Some(PathBuf::from(raw));
+            }
+            "--sd-report" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or(CoreError::Config("expected path after `--sd-report`"))?;
+                report_opt = Some(PathBuf::from(raw));
+            }
+            "--approved-plan" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or(CoreError::Config("expected path after `--approved-plan`"))?;
+                approved_opt = Some(PathBuf::from(raw));
+            }
+            "--enforce" => {
+                enforce = true;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(CoreError::Config(
+                    "unknown flag for `tv model check-load-plan`; expected `--sd-report`, `--approved-plan`, `--stage`, `--adapter`, or `--enforce`",
+                ));
+            }
+            pos => {
+                if target_spec.is_some() {
+                    return Err(CoreError::Config(
+                        "unexpected extra positional argument for `tv model check-load-plan`",
+                    ));
+                }
+                target_spec = Some(pos.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    if report_opt.is_none() && approved_opt.is_none() {
+        return Err(CoreError::Config(
+            "`tv model check-load-plan` requires `--sd-report <REPORT.json>` or `--approved-plan <PLAN.json>`",
+        ));
+    }
+    let spec = target_spec.ok_or(CoreError::Config(
+        "expected model path or alias after `tv model check-load-plan`",
+    ))?;
+    let direct = PathBuf::from(&spec);
+    let (resolved_path, auto_stage) = if direct.exists() {
+        let st = detect_initial_load_plan_lifecycle(&direct);
+        (direct, st)
+    } else {
+        let p = resolve_model_path(&spec);
+        if !p.exists() {
+            return Err(CoreError::IoError(format!(
+                "model target `{spec}` does not exist on disk or in local cache"
+            )));
+        }
+        (p, SdLoadPlanLifecycle::CacheHit)
+    };
+    let stage = stage_opt.unwrap_or(auto_stage);
+    let regenerated =
+        build_sd_model_load_plan(&resolved_path, adapter_opt.as_deref(), stage, None)?;
+
+    let cmp = if let Some(rep_path) = report_opt {
+        let rep_raw =
+            std::fs::read_to_string(&rep_path).map_err(|e| CoreError::IoError(e.to_string()))?;
+        compare_sd_report_json_with_load_plan(&rep_raw, &regenerated)?
+    } else {
+        let app_path = approved_opt.ok_or(CoreError::Config("missing `--approved-plan` path"))?;
+        let app_raw =
+            std::fs::read_to_string(&app_path).map_err(|e| CoreError::IoError(e.to_string()))?;
+        let approved = SdModelLoadPlan::from_json_str(&app_raw)?;
+        verify_regenerated_against_approved_plan(&approved, &regenerated)
+    };
+
+    let pretty = cmp.to_json_string_pretty()?;
+    if enforce && !cmp.is_eligible() {
+        return Err(CoreError::ArtifactVerify(
+            "model load plan rejected by pre-load verification (decision != eligible)",
+        ));
+    }
+    Ok(pretty)
 }
 
 #[cfg(test)]

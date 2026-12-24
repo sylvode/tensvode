@@ -317,6 +317,7 @@ pub(crate) mod qwen4_suffix_draft;
 pub mod qwen4_surgery;
 pub mod realtime_scheduler;
 pub mod realtime_session;
+pub mod sd_load_plan;
 pub mod segmented_engram_kv_pools;
 pub mod segmented_quant_pool;
 #[allow(

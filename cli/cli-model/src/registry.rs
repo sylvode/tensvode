@@ -144,6 +144,38 @@ pub fn resolve_model_path(spec: &str) -> PathBuf {
     direct
 }
 
+/// Resolves `spec` (direct path or cached alias/slug) and emits the corresponding
+/// `sd.model-load-plan/1` (`tv.cache_hit` on cache hit, `tv.import` on direct import path).
+pub fn resolve_model_with_sd_load_plan(
+    spec: &str,
+) -> CoreResult<(PathBuf, tensvode_engine_sdk::SdModelLoadPlan)> {
+    let direct = PathBuf::from(spec);
+    if direct.exists() {
+        let stage = tensvode_engine_sdk::detect_initial_load_plan_lifecycle(&direct);
+        let plan = tensvode_engine_sdk::build_sd_model_load_plan(&direct, None, stage, None)?;
+        return Ok((direct, plan));
+    }
+    let slug = normalize_cache_slug(spec)?;
+    let cached_dir = models_cache_dir().join(&slug);
+    if !cached_dir.exists() {
+        return Err(CoreError::IoError(format!(
+            "model `{spec}` not found on disk or in local cache {}",
+            cached_dir.display()
+        )));
+    }
+    let entry = pick_model_entry(&cached_dir);
+    let plan = tensvode_engine_sdk::build_sd_model_load_plan(
+        &entry,
+        None,
+        tensvode_engine_sdk::SdLoadPlanLifecycle::CacheHit,
+        None,
+    )?;
+    if let Ok(pretty) = plan.to_json_string_pretty() {
+        let _ = std::fs::write(cached_dir.join("sd.model-load-plan.json"), pretty);
+    }
+    Ok((entry, plan))
+}
+
 fn pick_model_entry(dir: &Path) -> PathBuf {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return dir.to_path_buf();
@@ -381,6 +413,41 @@ pub fn run_cli_pull(spec: &str, with_extras: bool) -> CoreResult<String> {
     let dest_dir = models_cache_dir().join(&slug);
     std::fs::create_dir_all(&dest_dir).map_err(|e| CoreError::IoError(e.to_string()))?;
 
+    let all_cached = !files.is_empty()
+        && files.iter().all(|rel| {
+            dest_dir
+                .join(rel)
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+        });
+    if all_cached {
+        let total_cached: u64 = files
+            .iter()
+            .filter_map(|rel| dest_dir.join(rel).metadata().ok().map(|m| m.len()))
+            .sum();
+        let entry = pick_model_entry(&dest_dir);
+        let plan_note = tensvode_engine_sdk::build_sd_model_load_plan(
+            &entry,
+            None,
+            tensvode_engine_sdk::SdLoadPlanLifecycle::CacheHit,
+            None,
+        )
+        .ok()
+        .map(|plan| {
+            if let Ok(pretty) = plan.to_json_string_pretty() {
+                let _ = std::fs::write(dest_dir.join("sd.model-load-plan.json"), pretty);
+            }
+            format!(" plan_id={}", plan.plan_id)
+        })
+        .unwrap_or_default();
+        let gib = (total_cached as f64) / (1024.0 * 1024.0 * 1024.0);
+        return Ok(format!(
+            "cache_hit={slug} repo={repo_id} files={} size_gib={gib:.2} path={}{plan_note}",
+            files.len(),
+            dest_dir.display()
+        ));
+    }
+
     let mut total_bytes = 0_u64;
     for rel_file in &files {
         let url = format!("{base_url}/{repo_id}/resolve/main/{rel_file}");
@@ -396,9 +463,25 @@ pub fn run_cli_pull(spec: &str, with_extras: bool) -> CoreResult<String> {
     );
     let _ = std::fs::write(dest_dir.join("tensvode-pull.meta"), manifest_body);
 
+    let entry = pick_model_entry(&dest_dir);
+    let plan_note = tensvode_engine_sdk::build_sd_model_load_plan(
+        &entry,
+        None,
+        tensvode_engine_sdk::SdLoadPlanLifecycle::Import,
+        None,
+    )
+    .ok()
+    .map(|plan| {
+        if let Ok(pretty) = plan.to_json_string_pretty() {
+            let _ = std::fs::write(dest_dir.join("sd.model-load-plan.json"), pretty);
+        }
+        format!(" plan_id={}", plan.plan_id)
+    })
+    .unwrap_or_default();
+
     let gib = (total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
     Ok(format!(
-        "pulled={slug} repo={repo_id} files={} size_gib={gib:.2} path={}",
+        "pulled={slug} repo={repo_id} files={} size_gib={gib:.2} path={}{plan_note}",
         files.len(),
         dest_dir.display()
     ))

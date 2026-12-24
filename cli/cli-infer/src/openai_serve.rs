@@ -1115,6 +1115,27 @@ fn handle_connection(
             let body = state.active_payload().receipt.to_json_string();
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
+        ("GET", "/v1/tensvode/load-plan") => match state.active_sd_load_plan() {
+            Some(plan) => match plan.to_json_string() {
+                Ok(body) => {
+                    write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())
+                }
+                Err(e) => write_json_error(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &e.to_string(),
+                    "load_plan_error",
+                ),
+            },
+            None => write_json_error(
+                &mut stream,
+                422,
+                "Unprocessable Entity",
+                "built-in demo model has no on-disk model load plan; start `tv serve --model <path>`",
+                "load_plan_unavailable",
+            ),
+        },
         ("POST", "/v1/chat/completions") => {
             serve_snapshot_lease::handle_chat_completions(stream, &state, &req.body);
         }
@@ -1346,6 +1367,38 @@ pub fn serve_tvqpack_on_listener_bounded(
         pd,
         jev_head_override,
         false,
+    )?);
+    serve_on_listener_with_security(listener, state, security, Some(max_requests))
+}
+
+/// Serves an exact number of HTTP requests on a pre-bound loopback `TcpListener` for a real
+/// on-disk model directory (`HF SafeTensors`, `GGUF`, or `TVQPACK`) with full hot-swap,
+/// rollback, and `sd.model-load-plan/1` lifecycle support.
+pub fn serve_model_dir_on_listener_bounded(
+    listener: &TcpListener,
+    model_dir: &Path,
+    opts: ServeRuntimeOptions,
+    max_requests: usize,
+) -> CoreResult<usize> {
+    let bind_port = listener.local_addr().ok().map(|a| a.port());
+    let security = Arc::new(serve_security::ServeSecurityConfig {
+        bind_port,
+        access: opts.access,
+        api_key: opts.api_key.clone(),
+        cors_origin: opts.cors_origin.clone(),
+        ..serve_security::ServeSecurityConfig::default()
+    });
+    let (model_id, backend, receipt) =
+        identity::load_serve_backend_and_receipt(Some(model_dir), &opts)?;
+    let pd = ext::PdRuntimeTracker::from_options(&opts.pd)?;
+    let state = Arc::new(ServerState::try_new_state_with_jev(
+        model_id,
+        Some(model_dir.to_path_buf()),
+        backend,
+        receipt,
+        pd,
+        opts.jev_head_path.as_deref(),
+        opts.effective_allow_builtin_jev(),
     )?);
     serve_on_listener_with_security(listener, state, security, Some(max_requests))
 }
