@@ -15,9 +15,43 @@ pub const ROCM_SWA_RING_WINDOW: u32 = 1024;
 /// Default Local Data Share (LDS) tile budget per workgroup (bytes).
 pub const ROCM_DEFAULT_LDS_BYTES: u32 = 32 * 1024;
 
-/// Self-contained IEEE-754 bitwise `FP16 -> FP32` and `BF16 -> FP32` device helpers requiring zero
-/// external `#include` headers in HIPRTC.
+/// Self-contained IEEE-754 bitwise `FP16 -> FP32` and `BF16 -> FP32` device helpers plus
+/// standalone `hipcc --genco` AMDGCN/OCKL workitem & barrier builtins requiring zero external
+/// `#include` headers in either `libhiprtc` or offline `hipcc --genco`.
 pub const ROCM_DEVICE_PRELUDE_CPP: &str = r#"
+#if !defined(__HIPCC_RTC__) && !defined(hipThreadIdx_x)
+extern "C" __device__ __attribute__((const)) unsigned long __ockl_get_local_id(unsigned int);
+extern "C" __device__ __attribute__((const)) unsigned long __ockl_get_group_id(unsigned int);
+extern "C" __device__ __attribute__((const)) unsigned long __ockl_get_local_size(unsigned int);
+#define __TV_HIP_DIM_PROP(DIM, EXPR) \
+    __declspec(property(get = __tv_get_##DIM)) unsigned int DIM; \
+    __device__ inline unsigned int __tv_get_##DIM(void) const { return (unsigned int)(EXPR); }
+struct __tv_hip_thread_idx_t {
+    __TV_HIP_DIM_PROP(x, __ockl_get_local_id(0))
+    __TV_HIP_DIM_PROP(y, __ockl_get_local_id(1))
+    __TV_HIP_DIM_PROP(z, __ockl_get_local_id(2))
+};
+struct __tv_hip_block_idx_t {
+    __TV_HIP_DIM_PROP(x, __ockl_get_group_id(0))
+    __TV_HIP_DIM_PROP(y, __ockl_get_group_id(1))
+    __TV_HIP_DIM_PROP(z, __ockl_get_group_id(2))
+};
+struct __tv_hip_block_dim_t {
+    __TV_HIP_DIM_PROP(x, __ockl_get_local_size(0))
+    __TV_HIP_DIM_PROP(y, __ockl_get_local_size(1))
+    __TV_HIP_DIM_PROP(z, __ockl_get_local_size(2))
+};
+#undef __TV_HIP_DIM_PROP
+extern const __device__ __attribute__((weak)) __tv_hip_thread_idx_t threadIdx;
+extern const __device__ __attribute__((weak)) __tv_hip_block_idx_t blockIdx;
+extern const __device__ __attribute__((weak)) __tv_hip_block_dim_t blockDim;
+__device__ inline __attribute__((convergent)) void __syncthreads(void) {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+}
+#endif
+
 __device__ inline float tv_bits_to_f32(unsigned int u) {
     union { unsigned int u; float f; } cvt;
     cvt.u = u;

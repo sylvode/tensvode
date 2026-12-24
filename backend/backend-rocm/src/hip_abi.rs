@@ -152,23 +152,28 @@ pub fn candidate_hip_library_paths() -> (Vec<PathBuf>, bool) {
             return (vec![PathBuf::from(trimmed)], true);
         }
     }
-    let mut cands = Vec::with_capacity(11);
+    let mut cands = Vec::with_capacity(16);
     if let Ok(rocm_path) = std::env::var("ROCM_PATH") {
         let trimmed = rocm_path.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
+            cands.push(PathBuf::from(format!("{trimmed}/lib/libamdhip64.so.7")));
             cands.push(PathBuf::from(format!("{trimmed}/lib/libamdhip64.so.6")));
             cands.push(PathBuf::from(format!("{trimmed}/lib/libamdhip64.so")));
         }
     }
     for std_path in [
+        "/opt/rocm/lib/libamdhip64.so.7",
         "/opt/rocm/lib/libamdhip64.so.6",
         "/opt/rocm/lib/libamdhip64.so",
         "/opt/rocm/hip/lib/libamdhip64.so",
+        "/usr/lib/x86_64-linux-gnu/libamdhip64.so.7",
         "/usr/lib/x86_64-linux-gnu/libamdhip64.so.6",
         "/usr/lib/x86_64-linux-gnu/libamdhip64.so",
+        "/usr/lib64/libamdhip64.so.7",
         "/usr/lib64/libamdhip64.so.6",
         "/usr/lib64/libamdhip64.so",
         "/usr/lib/libamdhip64.so",
+        "libamdhip64.so.7",
         "libamdhip64.so.6",
         "libamdhip64.so",
         "libamdhip64.dylib",

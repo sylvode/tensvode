@@ -19,6 +19,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from rocm_hsaco_offline import (  # noqa: E402
+    OFFLINE_HSACO_PROVENANCE, OFFLINE_HSACO_PROVENANCE_LABEL, OFFLINE_HSACO_SCHEMA, run_offline_hsaco_gate,
+)
 from rocm_verify_oracles import (  # noqa: E402
     ALL_ROCM_NODES, CONTEXT_BASELINE_TOKENS, EXIT_BLOCKED, EXIT_FAILED, EXIT_INVALID_REF, EXIT_PASS,
     EXPECTED_WORKSPACE_MEMBERS, GFX_ARCH_RE, PINNED_PACKAGE_A_EXTERNAL_MANIFEST, ROCM_HARDWARE_NODES,
@@ -212,7 +215,7 @@ def probe_live_rocm_hardware(
             return False, fallback_hw, "SIMULATED_MOCK_HIP_LIBRARY_REJECTED_FOR_HARDWARE_NODE"
         hip_candidates.append(custom_hip)
     rocm_path = os.environ.get("ROCM_PATH", "/opt/rocm").strip().rstrip("/")
-    hip_candidates.extend([f"{rocm_path}/lib/libamdhip64.so", "/opt/rocm/lib/libamdhip64.so", "/usr/lib/x86_64-linux-gnu/libamdhip64.so", "libamdhip64.so.6", "libamdhip64.so"])
+    hip_candidates.extend([f"{rocm_path}/lib/libamdhip64.so.7", f"{rocm_path}/lib/libamdhip64.so.6", f"{rocm_path}/lib/libamdhip64.so", "/opt/rocm/lib/libamdhip64.so.7", "/opt/rocm/lib/libamdhip64.so", "/usr/lib/x86_64-linux-gnu/libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"])
 
     hip_lib = None
     for cand in hip_candidates:
@@ -247,7 +250,7 @@ def probe_live_rocm_hardware(
         return False, fallback_hw, f"HIP_ABI_PROBE_ERROR:{sanitize_host_text(str(exc))[:160]}"
 
     hiprtc_ver = "absent"
-    for rtc_cand in (os.environ.get("TV_ROCM_HIPRTC_LIB", "").strip(), f"{rocm_path}/lib/libhiprtc.so", "/opt/rocm/lib/libhiprtc.so", "libhiprtc.so.6", "libhiprtc.so"):
+    for rtc_cand in (os.environ.get("TV_ROCM_HIPRTC_LIB", "").strip(), f"{rocm_path}/lib/libhiprtc.so.7", f"{rocm_path}/lib/libhiprtc.so.6", f"{rocm_path}/lib/libhiprtc.so", "/opt/rocm/lib/libhiprtc.so.7", "/opt/rocm/lib/libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6", "libhiprtc.so"):
         if not rtc_cand:
             continue
         try:
@@ -361,6 +364,25 @@ def aggregate_rocm_runs(
             audit_errors.extend(f"{rf.name}:{e}" for e in errs)
         receipts_by_node[node] = rec
 
+    offline_hsaco_verified = receipts_by_node.get("V01", {}).get("evidence_level") == OFFLINE_HSACO_PROVENANCE
+    for cand_hsaco in (runs_dir / "rocm_offline_hsaco_audit.json", runs_dir / "V01_offline_hsaco" / "rocm_offline_hsaco_audit.json"):
+        if cand_hsaco.is_file():
+            try:
+                hdoc = load_json_strict(cand_hsaco)
+            except Exception as exc:
+                audit_errors.append(f"CORRUPT_OFFLINE_HSACO_AUDIT:{cand_hsaco.name}:{sanitize_host_text(str(exc))}"); continue
+            expected_h_sha = canonical_sha256({k: v for k, v in hdoc.items() if k != "audit_sha256"})
+            if hdoc.get("schema") != OFFLINE_HSACO_SCHEMA or hdoc.get("audit_sha256") != expected_h_sha:
+                audit_errors.append(f"TAMPERED_OFFLINE_HSACO_AUDIT:{cand_hsaco.name}"); continue
+            if hdoc.get("provenance") != OFFLINE_HSACO_PROVENANCE or hdoc.get("hardware_executed") is not False or int(hdoc.get("hip_event_completions", 0)) != 0:
+                audit_errors.append(f"OFFLINE_HSACO_PROVENANCE_VIOLATION:{cand_hsaco.name}"); continue
+            if hdoc.get("candidate_sha256") and inferred_cand_sha and hdoc.get("candidate_sha256") != inferred_cand_sha:
+                audit_errors.append(f"CROSS_SHA_OFFLINE_HSACO_AUDIT:{cand_hsaco.name}"); continue
+            if require_clean_tree and bool(hdoc.get("dirty_tree")):
+                audit_errors.append(f"DIRTY_TREE_OFFLINE_HSACO_AUDIT:{cand_hsaco.name}"); continue
+            if hdoc.get("status") == "PASS" and int(hdoc.get("total_compiled_kernel_entrypoints_verified", 0)) == 228 and hdoc.get("zero_register_spills_across_all_targets") is True:
+                offline_hsaco_verified = True
+
     if audit_errors:
         return EXIT_INVALID_REF, {
             "schema": RELEASE_INDEX_SCHEMA, "status": "INVALID_REFERENCE", "release_ready": False,
@@ -373,6 +395,7 @@ def aggregate_rocm_runs(
     missing_or_blocked = sorted(n for n in mandatory_nodes if receipts_by_node.get(n, {}).get("status") != "PASS")
     tiers = {
         "host_pre_hardware_v00_v06": all(receipts_by_node.get(n, {}).get("status") == "PASS" for n in ROCM_HOST_NODES),
+        "offline_3arch_hsaco_compiler_verified": offline_hsaco_verified,
         "p0_mi300x_gfx942_v07_v19": all(receipts_by_node.get(n, {}).get("status") == "PASS" for n in ROCM_MI300X_NODES),
         "p0_1m_context_executed_v18": receipts_by_node.get("V18", {}).get("status") == "PASS" and int(receipts_by_node.get("V18", {}).get("executed_context_tokens", 0)) >= CONTEXT_BASELINE_TOKENS,
         "p1_r9700_32gb_gfx1201_v20": receipts_by_node.get("V20", {}).get("status") == "PASS",
@@ -394,7 +417,9 @@ def aggregate_rocm_runs(
     body = {
         "schema": RELEASE_INDEX_SCHEMA, "namespace": ROCM_NAMESPACE, "status": agg_status, "release_ready": release_ready,
         "candidate_sha256": inferred_cand_sha, "candidate_git_sha": inferred_git_sha, "dirty_tree": any_dirty,
-        "context_capability_tokens": CONTEXT_BASELINE_TOKENS, "tiers": tiers,
+        "context_capability_tokens": CONTEXT_BASELINE_TOKENS,
+        "offline_hsaco_provenance": OFFLINE_HSACO_PROVENANCE_LABEL if offline_hsaco_verified else "NOT_EXECUTED",
+        "tiers": tiers,
         "present_nodes": {
             n: {
                 "status": r["status"], "evidence_level": r["evidence_level"], "arch_tag": r["hardware"]["arch_tag"],
@@ -422,6 +447,7 @@ def run_v06_adversarial_rejection_suite(repo: Path, scratch_root: Path) -> tuple
         ("forged_06_v18_4096_spoofing_1m_execution", "V18", seal_rocm_receipt({**clean["V18"], "executed_context_tokens": 4096})),
         ("forged_07_llvmpipe_mock_hip_software_rasterizer", "V07", seal_rocm_receipt({**clean["V07"], "hardware": {**clean["V07"]["hardware"], "device_name": "llvmpipe (LLVM 19.1) / mock_hip", "is_software_rasterizer": True}})),
         ("forged_08_tampered_receipt_sha256_payload", "V18", {**clean["V18"], "receipt_id": "rocm-V18-tampered"}),
+        ("forged_09_offline_hsaco_spoofing_hardware_v07", "V07", seal_rocm_receipt({**clean["V07"], "evidence_level": OFFLINE_HSACO_PROVENANCE, "hardware": {**clean["V07"]["hardware"], "hip_event_completions": 0}})),
     )
     cases, details = [], []
     for name, target_node, forged_rec in scenarios:
@@ -482,6 +508,7 @@ def execute_rocm_node(
     repo: Path, node: str, out_dir: Path, gmeta: dict[str, Any], toolchain: str,
     package_a: Path | None, ext_manifest: dict[str, Any], ext_manifest_sha: str,
     require_clean_tree: bool, device_ordinal: int = 0, require_gfx950: bool = False,
+    rocm_container: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     schema_doc = load_rocm_schema(repo)
     rpath, lpath = out_dir / f"{node}_receipt.json", out_dir / f"{node}.log"
@@ -534,6 +561,26 @@ def execute_rocm_node(
             cases.append(_case("v01::zero_sdk_no_hard_hip_link_pos", "pos", "PASS" if no_hard_link else "FAILED", int(dt_l * 1000), 0, 0 if no_hard_link else 1))
             rc_n, _, _, dt_n = run_cmd([str(tv_bin), "infer", "--backend", "rocm", "--prompt", "hi"], repo, extra_env={"TV_ROCM_HIP_LIB": "/nonexistent/tv_missing_libamdhip64.so"})
             cases.append(_case("v01::explicit_bad_hip_lib_fails_closed_neg", "neg", "PASS" if rc_n != 0 else "FAILED", int(dt_n * 1000), 1, rc_n))
+        with tempfile.TemporaryDirectory(prefix="tv_rocm_v01_src_") as tmp_src:
+            rc_s, out_s, err_s, dt_s = run_cmd([*cargo_prefix(toolchain), "run", "--locked", "-p", "tensvode-backend-rocm", "--example", "rocm_offline_hsaco_gate", "--no-default-features", "--", "--out-dir", tmp_src, "--dump-sources-only"], repo)
+            logs.append(f"$ rocm_offline_hsaco_gate --dump-sources-only\n{out_s}\n{err_s}\n")
+            man_f = Path(tmp_src) / "modules_manifest.json"
+            cat_ok = rc_s == 0 and man_f.is_file() and load_json_strict(man_f).get("total_unique_kernels") == 38
+            cases.append(_case("v01::production_hip_catalog_38_kernels_zero_include_pos", "pos", "PASS" if cat_ok else "FAILED", int(dt_s * 1000), 0, rc_s if cat_ok else (rc_s or 1)))
+        rc_h, hdoc = run_offline_hsaco_gate(repo, out_dir / "V01_offline_hsaco", toolchain=toolchain, rocm_container=rocm_container, gmeta=gmeta)
+        if rc_h == EXIT_PASS:
+            ev_level = OFFLINE_HSACO_PROVENANCE
+            metrics.update({
+                "offline_hsaco_provenance": OFFLINE_HSACO_PROVENANCE_LABEL,
+                "offline_hsaco_objects_verified": hdoc.get("total_hsaco_objects_verified", 0),
+                "offline_hsaco_entrypoints_verified": hdoc.get("total_compiled_kernel_entrypoints_verified", 0),
+                "offline_hsaco_audit_sha256": hdoc.get("audit_sha256"),
+            })
+            cases.append(_case("v01::offline_real_rocm_compiler_3arch_38kernels_hsaco_and_neg_controls", "both", "PASS", 10, 0, 0))
+        elif rc_h == EXIT_FAILED:
+            cases.append(_case("v01::offline_real_rocm_compiler_3arch_38kernels_hsaco_and_neg_controls", "both", "FAILED", 10, 0, 1, str(hdoc.get("error", "offline_hsaco_compile_failed"))))
+        else:
+            metrics["offline_hsaco_status"] = str(hdoc.get("blocked_reason", "NOT_EXECUTED_NO_LOCAL_ROCM_COMPILER"))
 
     elif node == "V02":
         for cid, cmd in (
@@ -772,7 +819,7 @@ def run_self_test(repo: Path) -> int:
         chk(in_tree_rejected, "out_of_tree_enforcement")
 
         v06_cases, v06_details = run_v06_adversarial_rejection_suite(repo, td / "v06")
-        chk(all(c["status"] == "PASS" for c in v06_cases) and len(v06_details) == 8, "v06_adversarial_8")
+        chk(all(c["status"] == "PASS" for c in v06_cases) and len(v06_details) == 9, "v06_adversarial_9")
 
         has_gfx942, _, _ = probe_live_rocm_hardware(required_arch="gfx942")
         if not has_gfx942:
@@ -790,7 +837,7 @@ def run_self_test(repo: Path) -> int:
         "v04_oracle_cases_passed": sum(1 for c in v04_cases if c["status"] == "PASS"),
         "v04_vectors_sha256": v04_meta["vectors_sha256"],
         "v05_budget_and_tamper_cases_passed": sum(1 for c in v05_cases if c["status"] == "PASS"),
-        "v06_adversarial_forgeries_rejected_exit4": 8, "failures": failures,
+        "v06_adversarial_forgeries_rejected_exit4": 9, "failures": failures,
     }, indent=2, sort_keys=True))
     return EXIT_PASS if not failures else EXIT_FAILED
 
@@ -805,6 +852,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--package-a", type=Path, default=None)
     ap.add_argument("--external-manifest", type=Path, default=None)
     ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--rocm-container", type=str, default=os.environ.get("TV_ROCM_OFFLINE_CONTAINER", "").strip() or None)
     ap.add_argument("--require-clean-tree", action="store_true")
     ap.add_argument("--require-gfx950", action="store_true")
     ap.add_argument("--allow-in-tree-scratch", action="store_true")
@@ -823,9 +871,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sp_v.add_argument("--package-a", type=Path, default=None)
     sp_v.add_argument("--external-manifest", type=Path, default=None)
     sp_v.add_argument("--device", type=int, default=0)
+    sp_v.add_argument("--rocm-container", type=str, default=os.environ.get("TV_ROCM_OFFLINE_CONTAINER", "").strip() or None)
     sp_v.add_argument("--require-clean-tree", action="store_true")
     sp_v.add_argument("--require-gfx950", action="store_true")
     sp_v.add_argument("--allow-in-tree-scratch", action="store_true")
+
+    sp_h = sub.add_parser("hsaco-offline")
+    sp_h.add_argument("--out", type=Path, required=True)
+    sp_h.add_argument("--freeze", type=Path, default=None)
+    sp_h.add_argument("--rocm-container", type=str, default=os.environ.get("TV_ROCM_OFFLINE_CONTAINER", "").strip() or None)
+    sp_h.add_argument("--rust-gate-bin", type=Path, default=None)
+    sp_h.add_argument("--require-clean-tree", action="store_true")
+    sp_h.add_argument("--allow-in-tree-scratch", action="store_true")
 
     sp_a = sub.add_parser("aggregate")
     sp_a.add_argument("--runs", type=Path, required=True)
@@ -871,6 +928,26 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"action": "freeze", "status": "PASS", "freeze_sha256": fdoc["freeze_sha256"], "candidate_sha256": gmeta["candidate_sha256"]}, indent=2, sort_keys=True))
         return EXIT_PASS
 
+    if cmd == "hsaco-offline":
+        out_dir = args.out if args.out.is_absolute() else (repo / args.out)
+        try:
+            enforce_out_of_tree_path(repo, out_dir, bool(args.allow_in_tree_scratch))
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr); return EXIT_INVALID_REF
+        rc_h, hdoc = run_offline_hsaco_gate(repo, out_dir, toolchain=args.toolchain, rocm_container=getattr(args, "rocm_container", None), rust_gate_bin=getattr(args, "rust_gate_bin", None), gmeta=gmeta)
+        print(json.dumps({
+            "action": "hsaco-offline", "status": hdoc.get("status"), "provenance": hdoc.get("provenance"),
+            "provenance_label": hdoc.get("provenance_label", OFFLINE_HSACO_PROVENANCE_LABEL),
+            "hardware_executed": hdoc.get("hardware_executed", False), "hip_event_completions": hdoc.get("hip_event_completions", 0),
+            "candidate_git_sha": gmeta["candidate_git_sha"], "candidate_sha256": gmeta["candidate_sha256"],
+            "dirty_tree": gmeta["dirty_tree"], "total_hsaco_objects_verified": hdoc.get("total_hsaco_objects_verified", 0),
+            "total_compiled_kernel_entrypoints_verified": hdoc.get("total_compiled_kernel_entrypoints_verified", 0),
+            "zero_register_spills_across_all_targets": hdoc.get("zero_register_spills_across_all_targets"),
+            "architecture_summary": hdoc.get("architecture_summary"), "blocked_reason": hdoc.get("blocked_reason"),
+            "audit_sha256": hdoc.get("audit_sha256"),
+        }, indent=2, sort_keys=True))
+        return rc_h
+
     if cmd == "aggregate":
         runs_dir = args.runs if args.runs.is_absolute() else (repo / args.runs)
         has_f = getattr(args, "freeze", None) is not None
@@ -901,7 +978,7 @@ def main(argv: list[str] | None = None) -> int:
     pkg_a = resolve_default_package_a(repo, args.package_a)
     worst_rc, summary_nodes = EXIT_PASS, {}
     for n in target_nodes:
-        rc, rec = execute_rocm_node(repo, n, out_dir, gmeta, args.toolchain, pkg_a, ext_doc, ext_sha, require_clean_tree=bool(args.require_clean_tree), device_ordinal=int(args.device), require_gfx950=bool(args.require_gfx950))
+        rc, rec = execute_rocm_node(repo, n, out_dir, gmeta, args.toolchain, pkg_a, ext_doc, ext_sha, require_clean_tree=bool(args.require_clean_tree), device_ordinal=int(args.device), require_gfx950=bool(args.require_gfx950), rocm_container=getattr(args, "rocm_container", None))
         summary_nodes[n] = {"status": rec.get("status", "INVALID_REFERENCE"), "exit_code": rc}
         if rc == EXIT_INVALID_REF:
             worst_rc = EXIT_INVALID_REF; break

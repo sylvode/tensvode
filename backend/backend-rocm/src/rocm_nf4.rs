@@ -95,7 +95,7 @@ extern "C" __global__ void tv_rocm_nf4_gemv_f32(
     unsigned int has_bias
 ) {
     unsigned int row = blockIdx.x;
-    if (row >= out_rows) { return; }
+    if (row >= out_rows || (unsigned long long)blocks_per_row * 64ull > (unsigned long long)in_cols) { return; }
     unsigned int tid = threadIdx.x;
     __shared__ double s_acc[256];
     double acc = 0.0;
@@ -208,7 +208,7 @@ extern "C" __global__ void tv_rocm_nf4_dq_gemv_f32(
     unsigned int has_bias
 ) {
     unsigned int row = blockIdx.x;
-    if (row >= out_rows) { return; }
+    if (row >= out_rows || block_size == 0u) { return; }
     unsigned int tid = threadIdx.x;
     __shared__ double s_acc[256];
     double acc = 0.0;

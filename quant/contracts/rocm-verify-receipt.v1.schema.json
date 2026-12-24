@@ -117,6 +117,7 @@
       "enum": [
         "static_gate",
         "host_unit_verified",
+        "offline_real_rocm_compiler_hsaco_verified",
         "SIMULATED",
         "hardware_measured"
       ]
@@ -594,6 +595,32 @@
     }
   },
   "allOf": [
+    {
+      "if": {
+        "properties": {
+          "evidence_level": {
+            "const": "offline_real_rocm_compiler_hsaco_verified"
+          }
+        },
+        "required": [
+          "evidence_level"
+        ]
+      },
+      "then": {
+        "properties": {
+          "executed_context_tokens": {
+            "const": 0
+          },
+          "hardware": {
+            "properties": {
+              "hip_event_completions": {
+                "const": 0
+              }
+            }
+          }
+        }
+      }
+    },
     {
       "if": {
         "properties": {

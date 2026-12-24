@@ -64,7 +64,7 @@ pub fn candidate_hiprtc_library_paths() -> (Vec<PathBuf>, bool) {
             return (vec![PathBuf::from(trimmed)], true);
         }
     }
-    let mut cands = Vec::with_capacity(12);
+    let mut cands = Vec::with_capacity(18);
     // Allow hermetic single-library C11 mock overrides via `TV_ROCM_HIP_LIB` when it exports hiprtc.
     if let Ok(hip_env) = std::env::var("TV_ROCM_HIP_LIB") {
         let trimmed = hip_env.trim();
@@ -75,19 +75,24 @@ pub fn candidate_hiprtc_library_paths() -> (Vec<PathBuf>, bool) {
     if let Ok(rocm_path) = std::env::var("ROCM_PATH") {
         let trimmed = rocm_path.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
+            cands.push(PathBuf::from(format!("{trimmed}/lib/libhiprtc.so.7")));
             cands.push(PathBuf::from(format!("{trimmed}/lib/libhiprtc.so.6")));
             cands.push(PathBuf::from(format!("{trimmed}/lib/libhiprtc.so")));
         }
     }
     for std_path in [
+        "/opt/rocm/lib/libhiprtc.so.7",
         "/opt/rocm/lib/libhiprtc.so.6",
         "/opt/rocm/lib/libhiprtc.so",
         "/opt/rocm/hip/lib/libhiprtc.so",
+        "/usr/lib/x86_64-linux-gnu/libhiprtc.so.7",
         "/usr/lib/x86_64-linux-gnu/libhiprtc.so.6",
         "/usr/lib/x86_64-linux-gnu/libhiprtc.so",
+        "/usr/lib64/libhiprtc.so.7",
         "/usr/lib64/libhiprtc.so.6",
         "/usr/lib64/libhiprtc.so",
         "/usr/lib/libhiprtc.so",
+        "libhiprtc.so.7",
         "libhiprtc.so.6",
         "libhiprtc.so",
         "libhiprtc.dylib",

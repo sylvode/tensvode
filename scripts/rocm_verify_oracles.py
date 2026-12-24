@@ -29,7 +29,10 @@ ROCM_MI300X_NODES: tuple[str, ...] = tuple(f"V{i:02d}" for i in range(7, 20))
 ROCM_MANDATORY_RELEASE_NODES: tuple[str, ...] = tuple(n for n in ALL_ROCM_NODES if n not in ("V23", "V25"))
 
 VALID_ROCM_STATUSES = ("PASS", "FAILED", "NOT_EXECUTED", "UNSUPPORTED", "BLOCKED", "INVALID_REFERENCE")
-VALID_EVIDENCE_LEVELS = ("static_gate", "host_unit_verified", "SIMULATED", "hardware_measured")
+VALID_EVIDENCE_LEVELS = (
+    "static_gate", "host_unit_verified", "offline_real_rocm_compiler_hsaco_verified",
+    "SIMULATED", "hardware_measured",
+)
 NODE_TARGET_ARCH: dict[str, str] = {
     **{f"V{i:02d}": "gfx942" for i in range(7, 20)},
     "V20": "gfx1201", "V21": "gfx1201", "V22": "gfx1151", "V23": "gfx950",
@@ -250,6 +253,10 @@ def audit_rocm_receipt(
     )
     if sim_detected and (status == "PASS" or ev_level == "hardware_measured"):
         errors.append(f"ANTI_SIMULATION_VIOLATION:{node}")
+    if ev_level == "offline_real_rocm_compiler_hsaco_verified" and (
+        int(hw.get("hip_event_completions", 0)) != 0 or int(rec.get("executed_context_tokens", 0)) != 0
+    ):
+        errors.append(f"OFFLINE_HSACO_CANNOT_CLAIM_GPU_EXECUTION:{node}")
 
     if node in ROCM_HARDWARE_NODES and status == "PASS":
         if ev_level != "hardware_measured":

@@ -17,6 +17,7 @@ pub mod hip_module;
 pub mod hip_probe;
 pub mod hip_queue;
 pub mod hiprtc;
+pub mod hsaco_offline;
 pub mod kernel_cache;
 pub mod quant_subset;
 pub mod rocm_gqa;
@@ -86,6 +87,18 @@ pub use hiprtc::{
     HIPRTC_ERROR_INVALID_OPTION, HIPRTC_ERROR_INVALID_PROGRAM, HIPRTC_ERROR_OUT_OF_MEMORY,
     HIPRTC_ERROR_PROGRAM_CREATION_FAILURE, HIPRTC_SUCCESS, HipRtcCompiledObject,
     candidate_hiprtc_library_paths,
+};
+#[cfg(unix)]
+pub use hsaco_offline::compile_and_verify_offline_hiprtc_suite;
+pub use hsaco_offline::{
+    AMDHSA_KERNEL_DESCRIPTOR_BYTES, EF_AMDGPU_MACH_AMDGCN_GFX942, EF_AMDGPU_MACH_AMDGCN_GFX1151,
+    EF_AMDGPU_MACH_AMDGCN_GFX1201, EF_AMDGPU_MACH_MASK, ELFOSABI_AMDGPU_HSA, EM_AMDGPU,
+    ROCM_CATALOG_TEMPLATES_KERNEL_NAMES, ROCM_CATALOG_TEMPLATES_MODULE_LABEL,
+    ROCM_OFFLINE_PROVENANCE_TAG, ROCM_OFFLINE_TARGET_ARCHES, ROCM_TOTAL_PRODUCTION_KERNELS,
+    RocmHsacoElfInspection, RocmOfflineCompiledArtifact, RocmOfflineHiprtcSuiteReport,
+    RocmProductionModuleSpec, all_production_rocm_hip_modules, build_rocm_catalog_templates_source,
+    expected_arch_wavefront_size, expected_ef_amdgpu_mach, extract_global_kernel_entry_names,
+    inspect_amdgpu_hsaco_elf, verify_production_catalog_completeness,
 };
 pub use kernel_cache::{
     ROCM_KERNEL_ABI_LAYOUT_VERSION, RocmAtomicKernelCache, RocmCachedKernelArtifact,
