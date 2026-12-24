@@ -12,7 +12,7 @@ HARD_LIMIT = 2000
 SOFT_WARN = 1200
 
 SOURCE_EXTS = {
-    ".rs", ".metal", ".cu", ".cuh", ".c", ".cc", ".cpp", ".h", ".hpp",
+    ".rs", ".metal", ".cu", ".cuh", ".hip", ".c", ".cc", ".cpp", ".h", ".hpp",
     ".py", ".sh", ".toml",
 }
 EXEMPT_NAMES = {"Cargo.lock", "LICENSE", "LICENSE-APACHE", "LICENSE-MIT"}

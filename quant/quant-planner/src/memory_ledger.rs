@@ -61,6 +61,16 @@ impl MemoryDomainId {
     }
 
     #[must_use]
+    pub fn rocm(index: u32) -> Self {
+        Self(format!("rocm{index}"))
+    }
+
+    #[must_use]
+    pub fn host_rss() -> Self {
+        Self("host_rss".to_string())
+    }
+
+    #[must_use]
     pub fn host_pinned() -> Self {
         Self("host_pinned".to_string())
     }

@@ -6,7 +6,11 @@ pub use resident_trial::{
     GqaSplitKvInstancePlan, GqaSplitKvInstancePlanner, STANDARD_SPLIT_KV_CANDIDATES,
     checked_split_kv_workspace_bytes, dedup_split_kv_candidates,
 };
-pub use tensvode_backend_device::DeviceDescriptor;
+pub use tensvode_backend_device::{
+    BackendKind, BackendSelectionPolicy, DeviceDescriptor, DeviceExecutionMode,
+    DeviceReadinessStage, ExecutionChannel, ExecutionContractAudit, RequestedExecutionConfig,
+    StageDeviceProvenance, VerifiedHardwareToken,
+};
 pub use tensvode_core_dtype::DType;
 use tensvode_core_error::CoreResult;
 

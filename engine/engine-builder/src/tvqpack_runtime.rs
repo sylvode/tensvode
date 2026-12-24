@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use tensvode_backend_core::{BackendKind, BackendSelectionPolicy, RequestedExecutionConfig};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_engine_core::realtime::CancellationToken;
 use tensvode_model_head::{JevMoRDecisionHead, ZeroInitGatedWritebackModule};
@@ -121,12 +122,23 @@ impl TvqPackRuntimeEngine {
         }
     }
 
-    /// Opens and strictly verifies a `TVQPACK` v1.0 directory on disk.
+    /// Opens and strictly verifies a `TVQPACK` v1.0 directory honoring `TV_BACKEND` /
+    /// `TV_DEVICE_ORDINAL` / `TV_EXECUTION_MODE` when set.
     pub fn open(path: &Path) -> CoreResult<Self> {
+        let exec_cfg = crate::inkling2_fused_rocm::resolve_requested_execution_from_env()?;
+        Self::open_with_execution(path, exec_cfg)
+    }
+
+    /// Opens and strictly verifies a `TVQPACK` v1.0 directory under an explicit
+    /// [`RequestedExecutionConfig`] (`D01`, `D10`–`D14`), failing closed without silent CPU fallback.
+    pub fn open_with_execution(
+        path: &Path,
+        exec_cfg: RequestedExecutionConfig,
+    ) -> CoreResult<Self> {
         if !is_tvqpack_dir(path) {
             return Err(CoreError::quant(
                 QuantErrorCode::ClosureIncomplete,
-                "TvqPackRuntimeEngine::open",
+                "TvqPackRuntimeEngine::open_with_execution",
                 format!(
                     "`{}` is not a TVQPACK v1.0 directory (missing {MANIFEST_REL_PATH})",
                     path.display()
@@ -135,8 +147,18 @@ impl TvqPackRuntimeEngine {
         }
 
         if is_inkling2_fused_tvqpack_dir(path) {
-            let inkling2 = Arc::new(Inkling2FusedRuntime::open_tvqpack_dir(path)?);
+            let inkling2 = Arc::new(Inkling2FusedRuntime::open_tvqpack_dir_with_execution(
+                path, exec_cfg,
+            )?);
             return Ok(Self::from_shared_inkling2(inkling2));
+        }
+
+        if let BackendSelectionPolicy::Explicit(kind) = exec_cfg.backend
+            && kind != BackendKind::Cpu
+        {
+            return Err(CoreError::Unsupported(
+                "explicit hardware accelerator --backend is not supported on non-Inkling2 legacy TVQPACK runtime (silent CPU fallback forbidden)",
+            ));
         }
 
         let binder = StrictArtifactBinder::new();

@@ -240,6 +240,56 @@ pub(crate) fn resolve_device_profile(spec: &str) -> CoreResult<DeviceTargetProfi
             device_tile_formats: vec!["tv.ds_ih4_swar_v1".to_string(), "tv.ds_pair_v1".to_string()],
             is_simulated: false,
         },
+        "rocm" | "rocm-mi300x" | "mi300x" | "gfx942" => DeviceTargetProfile {
+            device_fingerprint: "amd-instinct-mi300x-192g".to_string(),
+            provider: "rocm".to_string(),
+            arch_tag: "gfx942".to_string(),
+            driver_version: "rocm-hip-7.0".to_string(),
+            alignment_bytes: 4096,
+            native_fused_formats: rocm_native_fused_formats(),
+            device_tile_formats: Vec::new(),
+            is_simulated: false,
+        },
+        "rocm-mi355x" | "mi355x" | "gfx950" => DeviceTargetProfile {
+            device_fingerprint: "amd-instinct-mi355x-288g".to_string(),
+            provider: "rocm".to_string(),
+            arch_tag: "gfx950".to_string(),
+            driver_version: "rocm-hip-7.0".to_string(),
+            alignment_bytes: 4096,
+            native_fused_formats: rocm_native_fused_formats(),
+            device_tile_formats: Vec::new(),
+            is_simulated: false,
+        },
+        "rocm-r9700" | "r9700" | "rocm-gfx1201-32g" => DeviceTargetProfile {
+            device_fingerprint: "amd-radeon-ai-pro-r9700-32g".to_string(),
+            provider: "rocm".to_string(),
+            arch_tag: "gfx1201".to_string(),
+            driver_version: "rocm-hip-7.0".to_string(),
+            alignment_bytes: 4096,
+            native_fused_formats: rocm_native_fused_formats(),
+            device_tile_formats: Vec::new(),
+            is_simulated: false,
+        },
+        "rocm-rx9070xt" | "rx9070xt" | "gfx1201" => DeviceTargetProfile {
+            device_fingerprint: "amd-radeon-rx-9070-xt-16g".to_string(),
+            provider: "rocm".to_string(),
+            arch_tag: "gfx1201".to_string(),
+            driver_version: "rocm-hip-7.0".to_string(),
+            alignment_bytes: 4096,
+            native_fused_formats: rocm_native_fused_formats(),
+            device_tile_formats: Vec::new(),
+            is_simulated: false,
+        },
+        "rocm-strix-halo" | "strix-halo" | "gfx1151" => DeviceTargetProfile {
+            device_fingerprint: "amd-strix-halo-gfx1151-uma".to_string(),
+            provider: "rocm".to_string(),
+            arch_tag: "gfx1151".to_string(),
+            driver_version: "rocm-hip-7.0".to_string(),
+            alignment_bytes: 4096,
+            native_fused_formats: rocm_native_fused_formats(),
+            device_tile_formats: Vec::new(),
+            is_simulated: false,
+        },
         "tile-only" => DeviceTargetProfile {
             device_fingerprint: "generic-tile-accel".to_string(),
             provider: "vulkan".to_string(),
@@ -269,13 +319,22 @@ pub(crate) fn resolve_device_profile(spec: &str) -> CoreResult<DeviceTargetProfi
                 QuantErrorCode::DomainMismatch,
                 "resolve_device_profile",
                 format!(
-                    "unknown device target `{other}` (expected cpu|metal|cuda|tile-only|simulated or profile JSON)"
+                    "unknown device target `{other}` (expected cpu|metal|cuda|rocm|mi300x|mi355x|r9700|rx9070xt|strix-halo|tile-only|simulated or profile JSON)"
                 ),
             ));
         }
     };
     preset.validate()?;
     Ok(preset)
+}
+
+fn rocm_native_fused_formats() -> Vec<String> {
+    vec![
+        "tv.sym_int4_v1".to_string(),
+        "tv.nf4_v1".to_string(),
+        "tvq.inkling2.mixed_q4g32_ste_v1".to_string(),
+        "tvq.inkling2.mixed_q2g32_ste_v1".to_string(),
+    ]
 }
 
 pub(crate) fn run_stage(
@@ -779,4 +838,61 @@ fn load_or_init_lifecycle_store(path: &Path) -> CoreResult<PersistedLifecycleSto
 fn save_lifecycle_store(path: &Path, store: &PersistedLifecycleStore) -> CoreResult<()> {
     let json = canonical_json_string(store)?;
     write_bytes_synced(path, json.as_bytes())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod rocm_preset_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_device_profile_supports_all_rocm_hardware_presets_and_rejects_unknown() {
+        let expected_formats = vec![
+            "tv.sym_int4_v1".to_string(),
+            "tv.nf4_v1".to_string(),
+            "tvq.inkling2.mixed_q4g32_ste_v1".to_string(),
+            "tvq.inkling2.mixed_q2g32_ste_v1".to_string(),
+        ];
+
+        for alias in ["rocm", "rocm-mi300x", "mi300x", "gfx942"] {
+            let p = resolve_device_profile(alias).unwrap();
+            assert_eq!(p.provider, "rocm");
+            assert_eq!(p.arch_tag, "gfx942");
+            assert_eq!(p.alignment_bytes, 4096);
+            assert_eq!(p.native_fused_formats, expected_formats);
+            assert!(!p.is_simulated);
+        }
+
+        for alias in ["rocm-mi355x", "mi355x", "gfx950"] {
+            let p = resolve_device_profile(alias).unwrap();
+            assert_eq!(p.provider, "rocm");
+            assert_eq!(p.arch_tag, "gfx950");
+            assert_eq!(p.alignment_bytes, 4096);
+            assert_eq!(p.native_fused_formats, expected_formats);
+        }
+
+        for alias in ["rocm-r9700", "r9700", "rocm-gfx1201-32g"] {
+            let p = resolve_device_profile(alias).unwrap();
+            assert_eq!(p.provider, "rocm");
+            assert_eq!(p.arch_tag, "gfx1201");
+            assert_eq!(p.device_fingerprint, "amd-radeon-ai-pro-r9700-32g");
+        }
+
+        for alias in ["rocm-rx9070xt", "rx9070xt", "gfx1201"] {
+            let p = resolve_device_profile(alias).unwrap();
+            assert_eq!(p.provider, "rocm");
+            assert_eq!(p.arch_tag, "gfx1201");
+            assert_eq!(p.device_fingerprint, "amd-radeon-rx-9070-xt-16g");
+        }
+
+        for alias in ["rocm-strix-halo", "strix-halo", "gfx1151"] {
+            let p = resolve_device_profile(alias).unwrap();
+            assert_eq!(p.provider, "rocm");
+            assert_eq!(p.arch_tag, "gfx1151");
+            assert_eq!(p.device_fingerprint, "amd-strix-halo-gfx1151-uma");
+        }
+
+        // Negative control: unknown preset fails closed with DomainMismatch.
+        assert!(resolve_device_profile("rocm-bogus-gfx9999").is_err());
+    }
 }

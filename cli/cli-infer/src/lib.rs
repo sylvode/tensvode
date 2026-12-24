@@ -13,9 +13,11 @@ pub use hotswap_manager::{
     HotSwapSnapshotManager, HotSwapStatus, ServedSnapshot, SnapshotExecutionIdentity,
 };
 pub use openai_serve::{
-    PdServeRole, ServePdOptions, ServeRuntimeOptions, run_cli_serve_with_options,
-    run_cli_serve_with_pd, run_cli_serve_with_runtime, serve_model_dir_on_listener_bounded,
-    serve_tvqpack_on_listener_bounded,
+    PdServeRole, ServePdOptions, ServeRuntimeOptions, current_scoped_execution_config,
+    run_cli_serve_with_options, run_cli_serve_with_pd, run_cli_serve_with_runtime,
+    run_cli_serve_with_runtime_and_execution, serve_model_dir_on_listener_bounded,
+    serve_model_dir_on_listener_bounded_with_execution, serve_tvqpack_on_listener_bounded,
+    with_scoped_execution_config,
 };
 pub use quant_control_http::{
     DEFAULT_QUANT_PLAN_CONTEXT_TOKENS, QUANT_TICKET_ALGORITHM_ED25519,
@@ -32,11 +34,275 @@ use tensvode_core_types::{IsolationDomainId, RequestId};
 use tensvode_decode_core::SamplingParams;
 use tensvode_decode_dflash::DFlash2DraftSpec;
 use tensvode_engine_core::{CancellationToken, TensvodeEngine};
-use tensvode_engine_sdk::{create_tier0_engine, load_local_model_engine};
+use tensvode_engine_sdk::{
+    BackendKind, BackendSelectionPolicy, DeviceExecutionMode, RequestedExecutionConfig,
+    create_tier0_engine, load_local_model_engine,
+};
 use tensvode_runtime_request::{
     ClassifyRequest, EmbedRequest, GenerateRequest, LengthOverflowPolicy, RedactRequest,
     RerankRequest,
 };
+
+fn probe_rocm_hip_library_exists() -> bool {
+    if let Ok(custom) = std::env::var("TV_ROCM_HIP_LIB") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Path::new(trimmed).exists();
+        }
+    }
+    if let Ok(rocm_path) = std::env::var("ROCM_PATH") {
+        let trimmed = rocm_path.trim().trim_end_matches('/');
+        if !trimmed.is_empty()
+            && (Path::new(&format!("{trimmed}/lib/libamdhip64.so")).exists()
+                || Path::new(&format!("{trimmed}/lib64/libamdhip64.so")).exists())
+        {
+            return true;
+        }
+    }
+    [
+        "/opt/rocm/lib/libamdhip64.so",
+        "/opt/rocm/lib64/libamdhip64.so",
+        "/usr/lib/x86_64-linux-gnu/libamdhip64.so",
+        "/usr/lib64/libamdhip64.so",
+        "/usr/lib/libamdhip64.so",
+    ]
+    .iter()
+    .any(|p| Path::new(p).exists())
+}
+
+fn count_visible_linux_kfd_gpu_nodes() -> Option<usize> {
+    let nodes_dir = Path::new("/sys/class/kfd/kfd/topology/nodes");
+    if !nodes_dir.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(nodes_dir).ok()?;
+    let mut gpu_nodes = 0_usize;
+    for entry in entries.flatten() {
+        let props = entry.path().join("properties");
+        if let Ok(raw) = std::fs::read_to_string(props) {
+            for line in raw.lines() {
+                let mut parts = line.split_whitespace();
+                if parts.next() == Some("simd_count")
+                    && let Some(val_str) = parts.next()
+                    && let Ok(simds) = val_str.parse::<u64>()
+                    && simds > 0
+                {
+                    gpu_nodes += 1;
+                }
+            }
+        }
+    }
+    Some(gpu_nodes)
+}
+
+fn has_linux_drm_render_node() -> bool {
+    let dri = Path::new("/dev/dri");
+    if !dri.is_dir() {
+        return false;
+    }
+    std::fs::read_dir(dri).ok().is_some_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("renderD"))
+        })
+    })
+}
+
+/// Validates an explicit `--backend` / `--device` / `--execution` contract against compiled Cargo
+/// features AND live host hardware availability (`D14`), failing closed without silent CPU fallback.
+pub fn validate_requested_execution_config(cfg: &RequestedExecutionConfig) -> CoreResult<()> {
+    match cfg.backend {
+        BackendSelectionPolicy::Auto => Ok(()),
+        BackendSelectionPolicy::Explicit(BackendKind::Cpu) => {
+            if cfg!(not(feature = "cpu")) {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend cpu` is not compiled into this binary (rebuild with `--features cpu`)",
+                ));
+            }
+            if cfg.device_ordinal != 0 {
+                return Err(CoreError::Config(
+                    "invalid --device ordinal for `--backend cpu` (host CPU exposes ordinal 0)",
+                ));
+            }
+            if cfg.execution_mode_explicit && cfg.execution_mode == DeviceExecutionMode::Streamed {
+                return Err(CoreError::Unsupported(
+                    "requested `--execution streamed` requires a discrete GPU accelerator backend, not `--backend cpu`",
+                ));
+            }
+            Ok(())
+        }
+        BackendSelectionPolicy::Explicit(BackendKind::Rocm) => {
+            if cfg!(not(feature = "rocm")) {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend rocm` is not compiled into this binary (rebuild with `--features rocm`)",
+                ));
+            }
+            if !cfg!(target_os = "linux") {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend rocm` is unavailable on this host OS (AMD ROCm/HIP requires Linux with `/dev/kfd` and `libamdhip64.so`; silent CPU fallback forbidden)",
+                ));
+            }
+            if !Path::new("/dev/kfd").exists() {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend rocm` failed: `/dev/kfd` kernel fusion driver node is absent on this host (silent CPU fallback forbidden)",
+                ));
+            }
+            if !has_linux_drm_render_node() {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend rocm` failed: no `/dev/dri/renderD*` AMD GPU device node is present on this host",
+                ));
+            }
+            if !probe_rocm_hip_library_exists() {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend rocm` failed: `libamdhip64.so` runtime library was not found on this host",
+                ));
+            }
+            for env_key in ["HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"] {
+                if let Ok(vis) = std::env::var(env_key) {
+                    let trimmed = vis.trim();
+                    let count = if trimmed.is_empty() || trimmed == "-1" {
+                        0
+                    } else {
+                        trimmed.split(',').filter(|s| !s.trim().is_empty()).count()
+                    };
+                    if usize::from(cfg.device_ordinal) >= count {
+                        return Err(CoreError::Config(
+                            "requested `--device` ordinal exceeds visible AMD ROCm devices in HIP/ROCR_VISIBLE_DEVICES",
+                        ));
+                    }
+                }
+            }
+            if let Some(kfd_gpus) = count_visible_linux_kfd_gpu_nodes() {
+                if kfd_gpus == 0 {
+                    return Err(CoreError::Unsupported(
+                        "requested `--backend rocm` failed: zero AMD KFD GPU topology nodes detected on this host",
+                    ));
+                }
+                if usize::from(cfg.device_ordinal) >= kfd_gpus {
+                    return Err(CoreError::Config(
+                        "requested `--device` ordinal exceeds physical AMD KFD GPU count on this host",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        BackendSelectionPolicy::Explicit(BackendKind::Cuda) => {
+            if cfg!(not(feature = "cuda")) {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend cuda` is not compiled into this binary (rebuild with `--features cuda`)",
+                ));
+            }
+            if cfg!(target_os = "macos") {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend cuda` is unavailable on macOS (silent CPU fallback forbidden)",
+                ));
+            }
+            if cfg!(target_os = "linux") {
+                if !Path::new("/dev/nvidiactl").exists()
+                    && !Path::new("/proc/driver/nvidia/version").exists()
+                {
+                    return Err(CoreError::Unsupported(
+                        "requested `--backend cuda` failed: no NVIDIA CUDA kernel driver detected on this host",
+                    ));
+                }
+                let dev_node = format!("/dev/nvidia{}", cfg.device_ordinal);
+                if Path::new("/dev/nvidiactl").exists() && !Path::new(&dev_node).exists() {
+                    return Err(CoreError::Config(
+                        "requested `--device` ordinal has no matching `/dev/nvidia<N>` device node on this host",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        BackendSelectionPolicy::Explicit(BackendKind::Metal) => {
+            if cfg!(not(feature = "metal")) {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend metal` is not compiled into this binary (rebuild with `--features metal`)",
+                ));
+            }
+            if !cfg!(target_os = "macos") {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend metal` requires macOS Apple Metal GPU (silent CPU fallback forbidden)",
+                ));
+            }
+            if cfg.device_ordinal != 0 {
+                return Err(CoreError::Config(
+                    "invalid --device ordinal for `--backend metal` (Apple Silicon unified GPU exposes ordinal 0)",
+                ));
+            }
+            Ok(())
+        }
+        BackendSelectionPolicy::Explicit(BackendKind::Cann) => {
+            if cfg!(not(feature = "cann")) {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend cann` is not compiled into this binary (rebuild with `--features cann`)",
+                ));
+            }
+            if !cfg!(target_os = "linux") {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend cann` requires Linux with Ascend CANN driver (silent CPU fallback forbidden)",
+                ));
+            }
+            let dev_node = format!("/dev/davinci{}", cfg.device_ordinal);
+            if !Path::new("/dev/davinci_manager").exists() && !Path::new(&dev_node).exists() {
+                return Err(CoreError::Unsupported(
+                    "requested `--backend cann` failed: Ascend Da Vinci NPU device node is absent on this host",
+                ));
+            }
+            Ok(())
+        }
+        BackendSelectionPolicy::Explicit(_) => Err(CoreError::Unsupported(
+            "requested `--backend` is not compiled or hardware-verified for inference dispatch",
+        )),
+    }
+}
+
+/// Verifies that an opened runtime backend label strictly matches any explicit `--backend` policy,
+/// catching and blocking silent fallback to CPU (`D14`).
+pub fn verify_loaded_backend_matches_policy(
+    actual_backend_label: &str,
+    cfg: &RequestedExecutionConfig,
+) -> CoreResult<()> {
+    let Some(expected) = cfg.backend.explicit_kind() else {
+        return Ok(());
+    };
+    let lower = actual_backend_label.to_ascii_lowercase();
+    let detected = if lower.contains("rocm") || lower.contains("hip") || lower.contains("gfx") {
+        Some(BackendKind::Rocm)
+    } else if lower.contains("cuda") || lower.contains("sm_") {
+        Some(BackendKind::Cuda)
+    } else if lower.contains("metal") || lower.contains("apple") {
+        Some(BackendKind::Metal)
+    } else if lower.contains("cann") || lower.contains("ascend") {
+        Some(BackendKind::Cann)
+    } else if lower.contains("cpu") || lower.contains("scalar") || lower.contains("tier0") {
+        Some(BackendKind::Cpu)
+    } else {
+        None
+    };
+
+    match expected {
+        BackendKind::Cpu => {
+            if let Some(kind) = detected
+                && kind != BackendKind::Cpu
+            {
+                return Err(CoreError::Unsupported(
+                    "loaded model runtime bound a hardware accelerator despite explicit `--backend cpu`",
+                ));
+            }
+            Ok(())
+        }
+        accel => {
+            if detected != Some(accel) {
+                return Err(CoreError::Unsupported(
+                    "loaded model runtime did not bind requested explicit `--backend` accelerator (silent CPU fallback forbidden)",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
 
 fn load_cli_engine(model_path: Option<&Path>) -> CoreResult<TensvodeEngine> {
     match model_path {
@@ -98,6 +364,32 @@ pub fn run_cli_infer_with_images(
     draft_k: usize,
     temperature: f32,
 ) -> CoreResult<String> {
+    run_cli_infer_with_execution(
+        model_dir,
+        draft_model_dir,
+        images,
+        mmproj_path,
+        prompt,
+        max_tokens,
+        draft_k,
+        temperature,
+        RequestedExecutionConfig::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_cli_infer_with_execution(
+    model_dir: Option<&Path>,
+    draft_model_dir: Option<&Path>,
+    images: &[String],
+    mmproj_path: Option<&Path>,
+    prompt: &str,
+    max_tokens: usize,
+    draft_k: usize,
+    temperature: f32,
+    execution_config: RequestedExecutionConfig,
+) -> CoreResult<String> {
+    validate_requested_execution_config(&execution_config)?;
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(CoreError::Config(
             "temperature must be a finite value >= 0.0",
@@ -140,6 +432,7 @@ pub fn run_cli_infer_with_images(
         if tensvode_engine_sdk::is_tvqpack_dir(p) {
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::TvqPackRuntimeEngine::open(p)?;
+            verify_loaded_backend_matches_policy(engine.backend_label(), &execution_config)?;
             let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
             let report = engine.generate_tokens(prompt, max_tokens.max(1), temperature)?;
             return Ok(format!(
@@ -161,6 +454,7 @@ pub fn run_cli_infer_with_images(
         if tensvode_engine_sdk::Ds41RealConfig::is_ds41_hf_dir(p) {
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::Ds41RealEngine::open_hf_dir(p)?;
+            verify_loaded_backend_matches_policy(engine.backend_label(), &execution_config)?;
             let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
             let spec =
                 engine.generate_tokens_speculative(prompt, max_tokens.max(1), temperature)?;
@@ -189,6 +483,7 @@ pub fn run_cli_infer_with_images(
         if tensvode_engine_sdk::detect_dense_gguf_arch(p).is_some() {
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::Gemma4GgufEngine::open(p)?;
+            verify_loaded_backend_matches_policy(engine.serve_backend_label(), &execution_config)?;
             let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
             let report = engine.generate_tokens(prompt, max_tokens.max(1), temperature)?;
             return Ok(format!(
@@ -208,6 +503,11 @@ pub fn run_cli_infer_with_images(
         if tensvode_engine_sdk::is_qwen4exp_gguf(p) {
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::Qwen4ExpGgufEngine::open(p)?;
+            let actual_lbl = match engine.resident_backend_kind() {
+                Some(kind) => kind.qwen4_serve_label(),
+                None => "cpu-qwen4",
+            };
+            verify_loaded_backend_matches_policy(actual_lbl, &execution_config)?;
             if let Some(spec) = &draft_spec {
                 let target_vocab = engine.hyperparams().vocab_size.unwrap_or(0);
                 let target_layers = engine.main_layer_count();
@@ -232,6 +532,11 @@ pub fn run_cli_infer_with_images(
         if tensvode_engine_sdk::is_inkling2_loop_gguf(p) {
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::Inkling2GgufEngine::open(p)?;
+            let actual_lbl = match engine.resident_backend_kind() {
+                Some(kind) => kind.inkling2_serve_label(),
+                None => "cpu-inkling2",
+            };
+            verify_loaded_backend_matches_policy(actual_lbl, &execution_config)?;
             let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
             let report = if images.is_empty() {
                 engine.generate_greedy(prompt, max_tokens.max(1))?
@@ -265,6 +570,14 @@ pub fn run_cli_infer_with_images(
     }
     let t_load = Instant::now();
     let engine = load_cli_engine(model_dir)?;
+    if model_dir.is_some() {
+        let lbl = if engine.has_resident_session() {
+            engine.backend_arch_tag()
+        } else {
+            "tier0-cpu"
+        };
+        verify_loaded_backend_matches_policy(lbl, &execution_config)?;
+    }
     if let Some(spec) = &draft_spec {
         let cfg = engine.model_config();
         let target_layers = cfg.num_gqa_layers + cfg.num_recurrent_layers;
@@ -326,11 +639,31 @@ pub fn run_cli_infer_with_images(
     ))
 }
 
+pub fn run_cli_chat_with_execution(
+    model_path: &Path,
+    max_tokens: usize,
+    effort: Option<&str>,
+    think_budget: Option<usize>,
+    execution_config: RequestedExecutionConfig,
+) -> CoreResult<String> {
+    validate_requested_execution_config(&execution_config)?;
+    run_cli_chat(model_path, max_tokens, effort, think_budget)
+}
+
 pub fn run_cli_classify(payload: &str) -> CoreResult<String> {
     run_cli_classify_with_model(None, payload)
 }
 
 pub fn run_cli_classify_with_model(model_dir: Option<&Path>, payload: &str) -> CoreResult<String> {
+    run_cli_classify_with_execution(model_dir, payload, RequestedExecutionConfig::default())
+}
+
+pub fn run_cli_classify_with_execution(
+    model_dir: Option<&Path>,
+    payload: &str,
+    execution_config: RequestedExecutionConfig,
+) -> CoreResult<String> {
+    validate_requested_execution_config(&execution_config)?;
     let engine = load_cli_engine(model_dir)?;
     let req = ClassifyRequest {
         request_id: RequestId(2),
@@ -352,6 +685,15 @@ pub fn run_cli_redact(payload: &str) -> CoreResult<String> {
 }
 
 pub fn run_cli_redact_with_model(model_dir: Option<&Path>, payload: &str) -> CoreResult<String> {
+    run_cli_redact_with_execution(model_dir, payload, RequestedExecutionConfig::default())
+}
+
+pub fn run_cli_redact_with_execution(
+    model_dir: Option<&Path>,
+    payload: &str,
+    execution_config: RequestedExecutionConfig,
+) -> CoreResult<String> {
+    validate_requested_execution_config(&execution_config)?;
     let engine = load_cli_engine(model_dir)?;
     let req = RedactRequest {
         request_id: RequestId(3),
@@ -373,6 +715,15 @@ pub fn run_cli_embed(payload: &str) -> CoreResult<String> {
 }
 
 pub fn run_cli_embed_with_model(model_dir: Option<&Path>, payload: &str) -> CoreResult<String> {
+    run_cli_embed_with_execution(model_dir, payload, RequestedExecutionConfig::default())
+}
+
+pub fn run_cli_embed_with_execution(
+    model_dir: Option<&Path>,
+    payload: &str,
+    execution_config: RequestedExecutionConfig,
+) -> CoreResult<String> {
+    validate_requested_execution_config(&execution_config)?;
     let engine = load_cli_engine(model_dir)?;
     let req = EmbedRequest {
         request_id: RequestId(4),
@@ -400,6 +751,21 @@ pub fn run_cli_rerank_with_model(
     query: &str,
     candidates: &[&str],
 ) -> CoreResult<String> {
+    run_cli_rerank_with_execution(
+        model_dir,
+        query,
+        candidates,
+        RequestedExecutionConfig::default(),
+    )
+}
+
+pub fn run_cli_rerank_with_execution(
+    model_dir: Option<&Path>,
+    query: &str,
+    candidates: &[&str],
+    execution_config: RequestedExecutionConfig,
+) -> CoreResult<String> {
+    validate_requested_execution_config(&execution_config)?;
     let engine = load_cli_engine(model_dir)?;
     let cands: Vec<Vec<u8>> = if candidates.is_empty() {
         vec![
@@ -519,5 +885,35 @@ mod tests {
         assert!(matches!(mismatch_err, CoreError::Config(_)));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn d14_execution_policy_validation_blocks_unavailable_explicit_accelerators_and_silent_fallback()
+     {
+        let rocm_cfg =
+            RequestedExecutionConfig::explicit(BackendKind::Rocm, 0, DeviceExecutionMode::Resident);
+        if cfg!(not(feature = "rocm"))
+            || !cfg!(target_os = "linux")
+            || !Path::new("/dev/kfd").exists()
+        {
+            let err =
+                run_cli_infer_with_execution(None, None, &[], None, "ALERT", 2, 0, 0.0, rocm_cfg)
+                    .unwrap_err();
+            assert!(matches!(err, CoreError::Unsupported(_)), "got {err:?}");
+        }
+
+        // Silent CPU fallback check: if explicit ROCm was requested, a runtime reporting CPU MUST fail closed.
+        assert!(verify_loaded_backend_matches_policy("tier0-cpu", &rocm_cfg).is_err());
+        assert!(verify_loaded_backend_matches_policy("cpu-inkling2", &rocm_cfg).is_err());
+        assert!(verify_loaded_backend_matches_policy("metal-resident", &rocm_cfg).is_err());
+        assert!(verify_loaded_backend_matches_policy("rocm-gfx942", &rocm_cfg).is_ok());
+
+        // Invalid CPU ordinal > 0 or `--execution streamed` on `--backend cpu` MUST fail closed.
+        let bad_cpu_ord =
+            RequestedExecutionConfig::explicit(BackendKind::Cpu, 1, DeviceExecutionMode::Resident);
+        assert!(validate_requested_execution_config(&bad_cpu_ord).is_err());
+        let bad_cpu_stream =
+            RequestedExecutionConfig::explicit(BackendKind::Cpu, 0, DeviceExecutionMode::Streamed);
+        assert!(validate_requested_execution_config(&bad_cpu_stream).is_err());
     }
 }

@@ -15,6 +15,7 @@ cpu = ["tensvode-engine-builder/cpu"]
 metal = ["tensvode-engine-builder/metal"]
 cuda = ["tensvode-engine-builder/cuda"]
 cann = ["tensvode-engine-builder/cann"]
+rocm = ["tensvode-engine-builder/rocm"]
 
 [dependencies]
 tensvode-core-types.workspace = true

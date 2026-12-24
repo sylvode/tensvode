@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::TcpStream;
+use std::sync::Arc;
 
 use tensvode_core_error::QuantErrorCode;
 use tensvode_quant_ir::{CanonicalEncoder, Digest, PinnedQuantSnapshot, validate_no_host_path};
@@ -16,8 +17,8 @@ use crate::quant_control_verifier::{
 };
 
 use super::{
-    IdempotentResponse, check_header_ops_role, parse_json_body, resolve_caller_domain,
-    write_core_quant_error, write_opt_str, write_quant_error,
+    IdempotentResponse, StagedQuantCandidate, check_header_ops_role, parse_json_body,
+    resolve_caller_domain, write_core_quant_error, write_opt_str, write_quant_error,
 };
 
 /// Group 3 / Route 3: `POST /v1/quant/stages`
@@ -136,6 +137,150 @@ pub(super) fn handle_stages(
         .and_then(JsonValue::as_bool)
         .unwrap_or(true);
 
+    let (
+        art,
+        resolved_plan_id,
+        cand_pkg_dir,
+        effective_active_bytes,
+        effective_staged_bytes,
+        effective_shared_bytes,
+        effective_warmup_ok,
+        binding_differs_from_active,
+    ) = {
+        let guard = match state.quant_control.tenants.read() {
+            Ok(g) => g,
+            Err(_) => {
+                write_json_error(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    "quant control lock poisoned",
+                    "server_error",
+                );
+                return;
+            }
+        };
+        let Some(tenant) = guard.get(&domain) else {
+            write_json_error(stream, 404, "Not Found", "not found", "not_found");
+            return;
+        };
+        let Some(art) = tenant.artifacts.get(artifact_id).cloned() else {
+            write_json_error(stream, 404, "Not Found", "not found", "not_found");
+            return;
+        };
+        let resolved_plan_id = if let Some(pid) = plan_id_str {
+            match tenant.plans.get(pid) {
+                Some(p)
+                    if p.artifact_id == artifact_id
+                        && p.graph_id == art.graph_id
+                        && p.binding_id == art.binding_id =>
+                {
+                    p.plan_id
+                }
+                _ => {
+                    write_quant_error(
+                        stream,
+                        422,
+                        QuantErrorCode::ClosureIncomplete,
+                        "quant_error",
+                        "unknown plan_id for this tenant/artifact",
+                    );
+                    return;
+                }
+            }
+        } else {
+            Digest::hash_domain(
+                "quant_stage_default_plan",
+                format!("{domain}|{}|{}", art.artifact_id, art.backend_label).as_bytes(),
+            )
+        };
+        let cand_pkg_dir = tenant
+            .artifact_sources
+            .get(artifact_id)
+            .and_then(|s| s.package_dir.clone());
+        let active_snap = tenant.manager.active_snapshot().ok();
+        let binding_differs = active_snap
+            .as_ref()
+            .is_none_or(|s| s.binding_id != art.binding_id);
+        let server_active_bytes = active_snap
+            .as_ref()
+            .and_then(|s| {
+                tenant
+                    .artifacts
+                    .values()
+                    .find(|a| a.binding_id == s.binding_id)
+                    .map(|a| a.weights_bytes)
+            })
+            .unwrap_or(512 * 1024 * 1024);
+        // Server-authoritative floor: client cannot under-report active/staged weights or forge
+        // warmup_probe_ok on an artifact with missing cryptographic digests (A5-H2).
+        let effective_active_bytes = server_active_bytes.max(active_bytes);
+        let effective_staged_bytes = art.weights_bytes.max(staged_bytes);
+        let effective_shared_bytes =
+            shared_bytes.min(effective_active_bytes.min(effective_staged_bytes));
+        let server_warmup_ok = art.graph_id != Digest::zero()
+            && art.binding_id != Digest::zero()
+            && art.receipt_digest != Digest::zero()
+            && art.weights_bytes > 0;
+        let effective_warmup_ok = warmup_probe_ok && server_warmup_ok;
+        (
+            art,
+            resolved_plan_id,
+            cand_pkg_dir,
+            effective_active_bytes,
+            effective_staged_bytes,
+            effective_shared_bytes,
+            effective_warmup_ok,
+            binding_differs,
+        )
+    };
+
+    // Enforce dual-generation peak budget (`effective_active + effective_staged - effective_shared
+    // + scratch + reserve <= ceiling`) BEFORE allocating/opening any candidate backend on disk (`D15`).
+    let required_peak_u128 = u128::from(effective_active_bytes)
+        .saturating_add(u128::from(effective_staged_bytes))
+        .saturating_sub(u128::from(effective_shared_bytes))
+        .saturating_add(u128::from(scratch_bytes))
+        .saturating_add(u128::from(reserve_bytes));
+    if required_peak_u128 > u128::from(ceiling_bytes) {
+        let deficit = required_peak_u128 - u128::from(ceiling_bytes);
+        write_quant_error(
+            stream,
+            507,
+            QuantErrorCode::BudgetInfeasible,
+            "quant_budget_error",
+            &format!(
+                "dual-generation hot-swap budget infeasible: required {required_peak_u128} bytes > ceiling {ceiling_bytes} bytes (deficit {deficit} bytes)"
+            ),
+        );
+        return;
+    }
+
+    // Pre-open and verify real candidate ServeBackend + SdModelLoadPlan outside the tenant lock
+    // when a package directory is bound (or fail closed if strict real TVQPACK serving lacks one).
+    let pre_staged = if !effective_warmup_ok {
+        None
+    } else if let Some(ref pkg_dir) = cand_pkg_dir {
+        match state.open_candidate_package_for_quant_stage(&art.model_id, pkg_dir) {
+            Ok(opened) => Some(opened),
+            Err(err) => {
+                write_core_quant_error(stream, &err, false);
+                return;
+            }
+        }
+    } else if state.is_strict_tvqpack_serving() && binding_differs_from_active {
+        write_quant_error(
+            stream,
+            422,
+            QuantErrorCode::ClosureIncomplete,
+            "quant_error",
+            "candidate artifact lacks a verified local package directory in strict TVQPACK serving",
+        );
+        return;
+    } else {
+        None
+    };
+
     let mut guard = match state.quant_control.tenants.write() {
         Ok(g) => g,
         Err(_) => {
@@ -153,60 +298,6 @@ pub(super) fn handle_stages(
         write_json_error(stream, 404, "Not Found", "not found", "not_found");
         return;
     };
-    let Some(art) = tenant.artifacts.get(artifact_id).cloned() else {
-        write_json_error(stream, 404, "Not Found", "not found", "not_found");
-        return;
-    };
-    let resolved_plan_id = if let Some(pid) = plan_id_str {
-        match tenant.plans.get(pid) {
-            Some(p)
-                if p.artifact_id == artifact_id
-                    && p.graph_id == art.graph_id
-                    && p.binding_id == art.binding_id =>
-            {
-                p.plan_id
-            }
-            _ => {
-                write_quant_error(
-                    stream,
-                    422,
-                    QuantErrorCode::ClosureIncomplete,
-                    "quant_error",
-                    "unknown plan_id for this tenant/artifact",
-                );
-                return;
-            }
-        }
-    } else {
-        Digest::hash_domain(
-            "quant_stage_default_plan",
-            format!("{domain}|{}|{}", art.artifact_id, art.backend_label).as_bytes(),
-        )
-    };
-
-    let active_snap = tenant.manager.active_snapshot().ok();
-    let server_active_bytes = active_snap
-        .as_ref()
-        .and_then(|s| {
-            tenant
-                .artifacts
-                .values()
-                .find(|a| a.binding_id == s.binding_id)
-                .map(|a| a.weights_bytes)
-        })
-        .unwrap_or(512 * 1024 * 1024);
-    // Server-authoritative floor: client cannot under-report active/staged weights or forge
-    // warmup_probe_ok on an artifact with missing cryptographic digests (A5-H2).
-    let effective_active_bytes = server_active_bytes.max(active_bytes);
-    let effective_staged_bytes = art.weights_bytes.max(staged_bytes);
-    let effective_shared_bytes =
-        shared_bytes.min(effective_active_bytes.min(effective_staged_bytes));
-    let server_warmup_ok = art.graph_id != Digest::zero()
-        && art.binding_id != Digest::zero()
-        && art.receipt_digest != Digest::zero()
-        && art.weights_bytes > 0;
-    let effective_warmup_ok = warmup_probe_ok && server_warmup_ok;
-
     let next_gen = tenant.manager.current_generation().saturating_add(1);
     let candidate = match PinnedQuantSnapshot::new(
         next_gen,
@@ -237,10 +328,24 @@ pub(super) fn handle_stages(
             return;
         }
     };
+    let staged_plan = pre_staged.as_ref().and_then(|(_, _, lp)| lp.clone());
     tenant
         .stage_tokens
         .insert(token.token_id.clone(), token.clone());
+    tenant.staged_candidates.insert(
+        token.token_id.clone(),
+        StagedQuantCandidate {
+            artifact_id: art.artifact_id.clone(),
+            package_dir: cand_pkg_dir,
+            pre_staged,
+        },
+    );
     drop(guard);
+
+    if let Some(lp) = staged_plan {
+        state.set_staged_load_plan(Some(lp.clone()));
+        state.record_emitted_load_plan(lp);
+    }
 
     let job_id = state.quant_control.record_job(
         &domain,
@@ -456,6 +561,71 @@ pub(super) fn handle_activate(
         );
         return;
     };
+    let cur_status = match tenant.manager.status() {
+        Ok(s) => s,
+        Err(err) => {
+            write_core_quant_error(stream, &err, false);
+            return;
+        }
+    };
+    if cur_status.generation != expected_gen || stage_tok.generation_base != expected_gen {
+        write_quant_error(
+            stream,
+            409,
+            QuantErrorCode::SnapshotLeaseConflict,
+            "quant_conflict_error",
+            &format!(
+                "CAS generation mismatch: expected {expected_gen}, active {}, stage_base {}",
+                cur_status.generation, stage_tok.generation_base
+            ),
+        );
+        return;
+    }
+
+    // Preserve the active generation's actual LiveSnapshotPayload for bit-exact rollback BEFORE switching.
+    let prev_binding_id = cur_status.active_binding_id;
+    tenant
+        .committed_payloads
+        .entry(prev_binding_id)
+        .or_insert_with(|| state.active_payload());
+
+    let staged_cand = tenant.staged_candidates.get(stage_token_id).cloned();
+    let candidate_pkg_dir = staged_cand
+        .as_ref()
+        .and_then(|c| c.package_dir.clone())
+        .or_else(|| {
+            tenant
+                .artifacts
+                .values()
+                .find(|a| a.binding_id == stage_tok.candidate_binding_id)
+                .and_then(|a| {
+                    tenant
+                        .artifact_sources
+                        .get(&a.artifact_id)
+                        .and_then(|s| s.package_dir.clone())
+                })
+        });
+    let binding_differs = prev_binding_id != stage_tok.candidate_binding_id;
+    let target_gen = expected_gen.saturating_add(1);
+
+    // Prepare & verify the real candidate LiveSnapshotPayload BEFORE advancing `tenant.manager`
+    // so control-plane generation and data-plane `hotswap.manager` NEVER diverge on failure (`F12-2`).
+    let prepared_payload = match state.prepare_quant_activated_payload(
+        &stage_tok.candidate_snapshot_id.to_hex(),
+        &stage_tok.candidate_binding_id.to_hex(),
+        &stage_tok.candidate_plan_id.to_hex(),
+        target_gen,
+        candidate_pkg_dir.as_deref(),
+        staged_cand.as_ref().and_then(|c| c.pre_staged.clone()),
+        binding_differs,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            write_core_quant_error(stream, &err, false);
+            return;
+        }
+    };
+
     let new_gen = match tenant.manager.activate_with_token(&stage_tok, expected_gen) {
         Ok(g) => g,
         Err(err) => {
@@ -470,23 +640,28 @@ pub(super) fn handle_activate(
             return;
         }
     };
-    if let Err(err) = state.sync_quant_activated_snapshot(
+    if let Err(err) = state.commit_quant_activated_payload(
         &status.active_snapshot_id.to_hex(),
         &status.active_binding_id.to_hex(),
-        &status.active_plan_id.to_hex(),
         new_gen,
-        None,
+        Arc::clone(&prepared_payload),
     ) {
         write_core_quant_error(stream, &err, false);
         return;
     }
+    tenant.previous_active_binding = Some(prev_binding_id);
+    tenant
+        .committed_payloads
+        .insert(status.active_binding_id, prepared_payload);
+    tenant.staged_candidates.remove(stage_token_id);
 
+    let activated_artifact_id = staged_cand.map(|c| c.artifact_id);
     let job_id = state.quant_control.record_job(
         &domain,
         "activate",
         "completed",
         Some(new_gen),
-        None,
+        activated_artifact_id,
         Some(status.active_snapshot_id.to_hex()),
         Some(status.active_binding_id.to_hex()),
         Some(status.active_plan_id.to_hex()),
@@ -696,6 +871,48 @@ pub(super) fn handle_rollback(
         return;
     }
 
+    // Pre-verify CAS generation & on-disk rollback target BEFORE mutating `tenant.manager` so
+    // disk drift or missing rollback targets abort cleanly without control/data-plane divergence (`F12-2`).
+    let pre_status = match tenant.manager.status() {
+        Ok(s) => s,
+        Err(err) => {
+            write_core_quant_error(stream, &err, false);
+            return;
+        }
+    };
+    if pre_status.generation != expected_gen {
+        write_quant_error(
+            stream,
+            409,
+            QuantErrorCode::SnapshotLeaseConflict,
+            "quant_conflict_error",
+            &format!(
+                "CAS rollback mismatch: expected {expected_gen}, active {}",
+                pre_status.generation
+            ),
+        );
+        return;
+    }
+    if let Some(prev_bind) = tenant.previous_active_binding {
+        let prev_payload = tenant.committed_payloads.get(&prev_bind);
+        let prev_pkg_dir = tenant
+            .artifacts
+            .values()
+            .find(|a| a.binding_id == prev_bind)
+            .and_then(|a| {
+                tenant
+                    .artifact_sources
+                    .get(&a.artifact_id)
+                    .and_then(|s| s.package_dir.clone())
+            });
+        if let Err(err) =
+            state.preverify_quant_rollback_target(prev_payload, prev_pkg_dir.as_deref())
+        {
+            write_core_quant_error(stream, &err, false);
+            return;
+        }
+    }
+
     let (tripped, bad_page_count, quarantined_hex) = if emergency_bad_page {
         match tenant
             .manager
@@ -726,12 +943,41 @@ pub(super) fn handle_rollback(
             return;
         }
     };
-    let _ = state.sync_quant_rolled_back_snapshot(
-        &status.active_snapshot_id.to_hex(),
-        &status.active_binding_id.to_hex(),
-        &status.active_plan_id.to_hex(),
-        status.generation,
-    );
+    if !emergency_bad_page || tripped {
+        let target_payload = tenant
+            .committed_payloads
+            .get(&status.active_binding_id)
+            .cloned();
+        let target_pkg_dir = tenant
+            .artifacts
+            .values()
+            .find(|a| a.binding_id == status.active_binding_id)
+            .and_then(|a| {
+                tenant
+                    .artifact_sources
+                    .get(&a.artifact_id)
+                    .and_then(|s| s.package_dir.clone())
+            });
+        let synced = match state.prepare_and_sync_quant_rollback(
+            &status.active_snapshot_id.to_hex(),
+            &status.active_binding_id.to_hex(),
+            &status.active_plan_id.to_hex(),
+            status.generation,
+            target_payload,
+            target_pkg_dir.as_deref(),
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                write_core_quant_error(stream, &err, false);
+                return;
+            }
+        };
+        tenant
+            .committed_payloads
+            .insert(status.active_binding_id, synced);
+        tenant.previous_active_binding = None;
+        tenant.staged_candidates.clear();
+    }
     let job_id = state.quant_control.record_job(
         &domain,
         if emergency_bad_page {

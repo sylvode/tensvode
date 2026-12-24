@@ -56,6 +56,10 @@ OPERATORS_V1_64: tuple[str, ...] = tuple(
     "engram.verify_pages.v1 engram.inject.v1 ldlq.fit_pairs.v1".split()
 )
 
+OPERATORS_PHASE1_EXT_4: tuple[str, ...] = (
+    "residual.ortho_project.v1", "attn.sink_calibrate.v1", "residual.evidence_steer.v1", "rotation.cayley_fit.v1",
+)
+
 # Exact Q01..Q80 primary verification node mapping (§13.1-§13.5).
 NODE_TICKETS: dict[str, tuple[str, ...]] = {
     "V01": tuple("Q01 Q02 Q07 Q08 Q18 Q46 Q49".split()),
@@ -310,6 +314,9 @@ def read_ops_from_rust_source(repo: Path) -> list[str]:
     p = repo / "quant" / "quant-core" / "src" / "ops_id.rs"
     return OPS_ID_NAME_RE.findall(p.read_text(encoding="utf-8")) if p.is_file() else list(OPERATORS_V1_64)
 
+def ops_id_rs_matches(repo: Path) -> bool:
+    return tuple(read_ops_from_rust_source(repo)) in (OPERATORS_V1_64, OPERATORS_V1_64 + OPERATORS_PHASE1_EXT_4)
+
 def count_dep_dag_whitelist_edges(repo: Path) -> int:
     p = repo / "scripts" / "check_dep_dag.py"
     if not p.is_file():
@@ -438,7 +445,7 @@ def validate_manifest_structure(manifest: dict[str, Any], repo: Path | None = No
     ops = manifest.get("operators_v1")
     if not isinstance(ops, list) or len(ops) != 64 or len(set(ops)) != 64 or tuple(ops) != OPERATORS_V1_64:
         errors.append("INVALID_OPERATORS_V1_64")
-    elif repo is not None and tuple(read_ops_from_rust_source(repo)) != OPERATORS_V1_64:
+    elif repo is not None and not ops_id_rs_matches(repo):
         errors.append("OPERATORS_V1_DRIFT_FROM_OPS_ID_RS")
     tickets = manifest.get("tickets")
     if not isinstance(tickets, list) or len(tickets) != 80 or set(tickets) != set(ALL_TICKETS_80):
@@ -487,7 +494,7 @@ def generate_manifest(repo: Path, out_path: Path, toolchain: str) -> dict[str, A
     members, dir_to_pkg, ident_to_pkg = load_workspace_members(repo)
     if len(members) != EXPECTED_WORKSPACE_MEMBERS or len(set(members)) != EXPECTED_WORKSPACE_MEMBERS:
         raise RuntimeError(f"Expected {EXPECTED_WORKSPACE_MEMBERS} unique workspace members, got {len(members)}")
-    if tuple(read_ops_from_rust_source(repo)) != OPERATORS_V1_64:
+    if not ops_id_rs_matches(repo):
         raise RuntimeError("quant/quant-core/src/ops_id.rs drifted from OPERATORS_V1_64")
     whitelist_count = count_dep_dag_whitelist_edges(repo)
     if whitelist_count > MAX_WHITELIST_EDGES:
@@ -687,6 +694,55 @@ def _verify_capabilities_template(repo: Path) -> tuple[bool, dict[str, Any], str
     gguf = [e for e in doc.get("entries", []) if e.get("operation") == "train_lora_or_sft_direct_on_gguf"]
     return (True, doc, "ok") if (gguf and all(e.get("verified_level") == "unsupported" for e in gguf)) else (False, doc, "GGUF direct training policy violated")
 
+def ingest_verified_rocm_receipts(
+    repo: Path, rocm_dir: Path | None, expected_candidate_sha256: str
+) -> dict[str, Any] | None:
+    """Ingests external `rocm-plan/v1` receipts (`V07..V11`) when all 5 pass live AMD GPU schema & anti-simulation gates."""
+    env_dir = os.environ.get("TV_ROCM_RECEIPT_DIR", "").strip()
+    rdir = rocm_dir if rocm_dir is not None else (Path(env_dir) if env_dir else None)
+    if rdir is None:
+        return None
+    rdir = rdir if rdir.is_absolute() else (repo / rdir)
+    if not rdir.is_dir():
+        raise RuntimeError(f"ROCM_RECEIPT_DIR_NOT_FOUND:{sanitize_host_text(str(rdir))}")
+    sdir = str(Path(__file__).resolve().parent)
+    if sdir not in sys.path:
+        sys.path.insert(0, sdir)
+    from rocm_verify_oracles import audit_rocm_receipt, load_rocm_schema
+
+    r_schema = load_rocm_schema(repo)
+    req_nodes = ("V07", "V08", "V09", "V10", "V11")
+    recs: dict[str, dict[str, Any]] = {}
+    for n in req_nodes:
+        rp = rdir / f"{n}_receipt.json"
+        if not rp.is_file():
+            continue
+        rec = load_json_strict(rp)
+        if (errs := audit_rocm_receipt(rec, expected_candidate_sha256=expected_candidate_sha256, schema_doc=r_schema)):
+            raise RuntimeError(f"ROCM_RECEIPT_AUDIT_FAILED:{n}:{errs}")
+        recs[n] = rec
+    if not all(n in recs and recs[n].get("status") == "PASS" for n in req_nodes):
+        return None
+    if not all(
+        r.get("evidence_level") == "hardware_measured"
+        and r.get("hardware", {}).get("backend") == "rocm"
+        and r.get("hardware", {}).get("is_simulated") is False
+        and r.get("hardware", {}).get("is_software_rasterizer") is False
+        and int(r.get("hardware", {}).get("hip_event_completions", 0)) >= 1
+        for r in recs.values()
+    ):
+        raise RuntimeError("ROCM_RECEIPT_MISSING_HARDWARE_MEASURED_INVARIANT")
+    v09_hw = recs["V09"]["hardware"]
+    return {
+        "target": "rocm", "work_order": "Q30", "ds_case": "DS06", "status": "PASS",
+        "evidence_level": "hardware_measured", "actual_backend": "rocm",
+        "device_name": v09_hw["device_name"], "arch_tag": v09_hw["arch_tag"],
+        "queue_completions": sum(int(r["hardware"]["hip_event_completions"]) for r in recs.values()),
+        "backed_by_receipt_id": recs["V09"]["receipt_id"],
+        "rocm_receipt_digests": {n: recs[n]["receipt_sha256"] for n in req_nodes},
+        "blocked_reason": None,
+    }
+
 def verify_capabilities_backed_by_receipts(
     caps_doc: dict[str, Any],
     receipts_by_node: dict[str, dict[str, Any]],
@@ -703,7 +759,19 @@ def verify_capabilities_backed_by_receipts(
     for q in caps_doc.get("quant_v1_capabilities", []):
         if q.get("verified_level") != "hardware_measured":
             continue
-        cid, rec = str(q.get("capability_id", "unknown")), receipts_by_node.get(str(q.get("backed_by_node")))
+        cid = str(q.get("capability_id", "unknown"))
+        if q.get("target") == "rocm" and q.get("backed_by_node") == "rocm-plan/V07-V11":
+            rt = (hw_targets or {}).get("rocm", {})
+            digs = rt.get("rocm_receipt_digests")
+            if not (
+                rt.get("status") == "PASS" and rt.get("evidence_level") == "hardware_measured"
+                and rt.get("actual_backend") == "rocm" and not looks_simulated(rt.get("device_name"))
+                and int(rt.get("queue_completions", 0)) >= 5 and rt.get("backed_by_receipt_id") == q.get("backed_by_receipt_id")
+                and isinstance(digs, dict) and set(digs) == {"V07", "V08", "V09", "V10", "V11"}
+            ):
+                errors.append(f"UNBACKED_OR_SPOOFED_ROCM_CAPABILITY:{cid}")
+            continue
+        rec = receipts_by_node.get(str(q.get("backed_by_node")))
         if rec is None:
             errors.append(f"UNBACKED_HARDWARE_CAPABILITY:{cid}"); continue
         hw = rec.get("hardware", {})
@@ -729,7 +797,8 @@ def verify_capabilities_backed_by_receipts(
     return errors
 
 def build_f12_index_and_capabilities(
-    repo: Path, out_dir: Path, git_meta: dict[str, Any], manifest: dict[str, Any], hw_matrix: dict[str, Any] | None
+    repo: Path, out_dir: Path, git_meta: dict[str, Any], manifest: dict[str, Any], hw_matrix: dict[str, Any] | None,
+    rocm_receipt_dir: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     cand_sha = git_meta["candidate_sha256"]
     receipts_by_node = {n: load_json_strict(p) for n in ALL_NODES if (p := out_dir / f"{n}_receipt.json").is_file()}
@@ -737,7 +806,10 @@ def build_f12_index_and_capabilities(
         raise RuntimeError(f"RECEIPT_AUDIT_FAILED:{a_errs}")
 
     mpath = out_dir / "V04_hardware_matrix.json"
-    hw_targets = (hw_matrix if hw_matrix is not None else (load_json_strict(mpath) if mpath.is_file() else {"targets": probe_absent_hardware_targets()})).get("targets", {})
+    hw_targets = dict((hw_matrix if hw_matrix is not None else (load_json_strict(mpath) if mpath.is_file() else {"targets": probe_absent_hardware_targets()})).get("targets", {}))
+    rocm_live = ingest_verified_rocm_receipts(repo, rocm_receipt_dir, cand_sha)
+    if rocm_live is not None:
+        hw_targets["rocm"] = rocm_live
     block_reasons = (["DIRTY_WORKING_TREE"] if git_meta["dirty_tree"] else [])
     if (missing := [n for n in ALL_NODES if receipts_by_node.get(n, {}).get("status") != "PASS"]):
         block_reasons.append(f"NODES_NOT_ALL_PASS:{','.join(missing)}")
@@ -784,7 +856,14 @@ def build_f12_index_and_capabilities(
     quant_caps: list[dict[str, Any]] = [
         {"capability_id": "quant_v1_static_gate", "target": "static", "verified_level": "static_only" if (v01_rec and v01_rec["status"] == "PASS") else "not_run", "backed_by_node": "V01" if v01_rec else None, "backed_by_receipt_id": v01_rec["receipt_id"] if v01_rec else None},
         {"capability_id": "quant_v1_apple_metal_live", "target": "metal", "device_name": v04_rec["hardware"]["device_name"] if metal_ok else None, "verified_level": "hardware_measured" if metal_ok else ("blocked" if m_info.get("status") == "BLOCKED" else "not_run"), "backed_by_node": "V04" if metal_ok else None, "backed_by_receipt_id": v04_rec["receipt_id"] if metal_ok else None, "blocked_reason": None if metal_ok else m_info.get("blocked_reason", "V04_NOT_RUN")},
-        *[{"capability_id": f"quant_v1_{t}", "target": t, "verified_level": "blocked", "backed_by_node": "V04" if v04_rec else None, "backed_by_receipt_id": v04_rec["receipt_id"] if v04_rec else None, "blocked_reason": hw_targets.get(t, {}).get("blocked_reason", dr)} for t, _, _, dr in ABSENT_HW_TARGET_META],
+        *[
+            (
+                {"capability_id": "quant_v1_rocm", "target": "rocm", "device_name": rocm_live["device_name"], "verified_level": "hardware_measured", "backed_by_node": "rocm-plan/V07-V11", "backed_by_receipt_id": rocm_live["backed_by_receipt_id"], "blocked_reason": None}
+                if (t == "rocm" and rocm_live is not None)
+                else {"capability_id": f"quant_v1_{t}", "target": t, "verified_level": "blocked", "backed_by_node": "V04" if v04_rec else None, "backed_by_receipt_id": v04_rec["receipt_id"] if v04_rec else None, "blocked_reason": hw_targets.get(t, {}).get("blocked_reason", dr)}
+            )
+            for t, _, _, dr in ABSENT_HW_TARGET_META
+        ],
     ]
     for n, cid in (("V02", "quant_v1_cpu_codecs_d01_d10"), ("V03", "quant_v1_12_families_tvqpack_engram"), ("V05", "quant_v1_qat_qlora_tvckpt17_reload"), ("V06", "quant_v1_mckp_ldlq_ablations_ds10"), ("V07", "quant_v1_a_to_b_supernet_ds11"), ("V08", "quant_v1_cli_sdk_http_hotswap_ds12")):
         r = receipts_by_node.get(n)
@@ -940,7 +1019,7 @@ def run_builtin_selftest_assertions(repo: Path, run_disk_tests: bool = True) -> 
 
     chk(len(OPERATORS_V1_64) == 64 and len(set(OPERATORS_V1_64)) == 64 and all(o.endswith(".v1") for o in OPERATORS_V1_64), "ops_64")
     chk(len(ALL_TICKETS_80) == 80 and len(TICKET_TO_NODE) == 80 and EXPECTED_WORKSPACE_MEMBERS == 228 and MAX_WHITELIST_EDGES == 40, "constants")
-    chk(CONTEXT_BASELINE_TOKENS == 1_048_576 and tuple(read_ops_from_rust_source(repo)) == OPERATORS_V1_64, "ops_id_rs_sync")
+    chk(CONTEXT_BASELINE_TOKENS == 1_048_576 and ops_id_rs_matches(repo), "ops_id_rs_sync")
 
     sha_a, sha_b = tvq1_domain_hash("candidate_v1", b"commit_a\ntree_a"), tvq1_domain_hash("candidate_v1", b"commit_b\ntree_b")
     base_rec: dict[str, Any] = {
@@ -994,8 +1073,24 @@ def run_builtin_selftest_assertions(repo: Path, run_disk_tests: bool = True) -> 
             enforce_out_of_tree_path(repo, td, False)
             write_json(td / "V04_receipt.json", base_rec)
             gm_dirty = {"candidate_sha256": sha_a, "candidate_git_sha": "a" * 40, "git_tree_sha": "b" * 40, "dirty_tree": True}
-            f12_d, _ = build_f12_index_and_capabilities(repo, td, gm_dirty, {"manifest_sha256": "c" * 64}, {"targets": hw_t})
+            f12_d, caps_d = build_f12_index_and_capabilities(repo, td, gm_dirty, {"manifest_sha256": "c" * 64}, {"targets": hw_t})
             chk(f12_d["release_authorized"] is False and "DIRTY_WORKING_TREE" in f12_d["release_block_reasons"], "dirty_tree_blocks_release")
+            chk(f12_d["hardware_targets"]["rocm"]["status"] == "BLOCKED" and any(q["capability_id"] == "quant_v1_rocm" and q["verified_level"] == "blocked" for q in caps_d["quant_v1_capabilities"]), "rocm_blocked_without_receipts")
+            from rocm_verify_oracles import seal_rocm_receipt
+            rdir = td / "rocm_live"
+            for rn in ("V07", "V08", "V09", "V10", "V11"):
+                write_json(rdir / f"{rn}_receipt.json", seal_rocm_receipt({
+                    "schema": "tv.rocm-verify-receipt/v1", "namespace": "rocm-plan/v1", "receipt_id": f"rocm-{rn}-st",
+                    "node": rn, "qualified_node": f"rocm-plan/{rn}", "status": "PASS", "evidence_level": "hardware_measured",
+                    "candidate_git_sha": "a" * 40, "git_tree_sha": "b" * 40, "candidate_sha256": sha_a, "dirty_tree": False,
+                    "context_capability_tokens": 1048576, "executed_context_tokens": 4096 if rn in ("V10", "V11") else 0,
+                    "hardware": {"target_id": "amd-rocm-gfx942-ord0", "backend": "rocm", "arch_tag": "gfx942", "device_name": "AMD Instinct MI300X", "driver_version": "60342131", "runtime_version": "60342131", "hiprtc_version": "6.3", "wavefront_size": 64, "total_memory_bytes": 192 * (1024**3), "free_memory_bytes": 180 * (1024**3), "hip_event_completions": 4, "is_simulated": False, "is_software_rasterizer": False},
+                    "execution_telemetry": {"requested_mode": "resident", "actual_mode": "resident", "windows_evaluated": 1, "windows_on_gpu": 1, "windows_on_cpu": 0} if rn == "V11" else None,
+                    "cases": [{"case_id": f"{rn}::ok", "polarity": "pos", "status": "PASS", "elapsed_ms": 1}],
+                    "blocked_reason": None, "generated_at_unix": 1798000000,
+                }))
+            f12_r, caps_r = build_f12_index_and_capabilities(repo, td, gm_dirty, {"manifest_sha256": "c" * 64}, {"targets": hw_t}, rocm_receipt_dir=rdir)
+            chk(f12_r["hardware_targets"]["rocm"]["status"] == "PASS" and any(q["capability_id"] == "quant_v1_rocm" and q["verified_level"] == "hardware_measured" for q in caps_r["quant_v1_capabilities"]), "rocm_upgraded_with_verified_v07_v11")
             write_json(td / "V02_receipt.json", rec_v02_b)
             try:
                 build_f12_index_and_capabilities(repo, td, gm_dirty, {"manifest_sha256": "c" * 64}, {"targets": hw_t})
@@ -1031,7 +1126,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     for name, reqs in (
         ("generate-manifest", [("--out", {"type": Path, "required": True})]),
         ("discover", [("--manifest", {"type": Path, "required": True})]),
-        ("verify", [("--manifest", {"type": Path, "required": True}), ("--node", {"choices": [*ALL_NODES, "ALL"], "required": True}), ("--out", {"type": Path, "required": True}), ("--allow-in-tree-scratch", {"action": "store_true"})]),
+        ("verify", [("--manifest", {"type": Path, "required": True}), ("--node", {"choices": [*ALL_NODES, "ALL"], "required": True}), ("--out", {"type": Path, "required": True}), ("--rocm-receipt-dir", {"type": Path, "default": None}), ("--allow-in-tree-scratch", {"action": "store_true"})]),
+        ("aggregate", [("--manifest", {"type": Path, "required": True}), ("--out", {"type": Path, "required": True}), ("--rocm-receipt-dir", {"type": Path, "default": None}), ("--allow-in-tree-scratch", {"action": "store_true"})]),
     ):
         sp = sub.add_parser(name)
         sp.add_argument("--profile", type=str, default=PROFILE_QUANT_V1)
@@ -1048,7 +1144,7 @@ def main(argv: list[str] | None = None) -> int:
     toolchain = DEFAULT_TOOLCHAIN if getattr(args, "toolchain", None) is None else args.toolchain
     if args.self_test:
         return run_self_test(repo)
-    if args.command not in ("generate-manifest", "discover", "verify"):
+    if args.command not in ("generate-manifest", "discover", "verify", "aggregate"):
         ap.print_help(); return 2
     if args.profile != PROFILE_QUANT_V1:
         print(f"ERROR: unsupported profile `{args.profile}` (expected `{PROFILE_QUANT_V1}`)", file=sys.stderr)
@@ -1074,6 +1170,10 @@ def main(argv: list[str] | None = None) -> int:
     gmeta = git_info(repo)
     if gmeta["dirty_tree"]:
         print("WARNING: working tree is dirty (dirty_tree=true); production release authorization is BLOCKED.", file=sys.stderr)
+    if args.command == "aggregate":
+        f12_idx, caps_doc = build_f12_index_and_capabilities(repo, out_dir, gmeta, manifest, None, rocm_receipt_dir=args.rocm_receipt_dir)
+        print(json.dumps({"action": "aggregate", "profile": PROFILE_QUANT_V1, "candidate_sha256": gmeta["candidate_sha256"], "rocm_status": f12_idx["hardware_targets"].get("rocm", {}).get("status"), "release_authorized": f12_idx["release_authorized"], "f12_index_sha256": f12_idx["index_sha256"], "capabilities_sha256": caps_doc["capabilities_sha256"]}, indent=2, sort_keys=True))
+        return 0
     _, _, ident_to_pkg = load_workspace_members(repo)
     receipts, hw_mat_last = [], None
     for node in (list(ALL_NODES) if args.node == "ALL" else [args.node]):
@@ -1081,7 +1181,7 @@ def main(argv: list[str] | None = None) -> int:
         receipts.append(rec)
         if hw_mat is not None:
             hw_mat_last = hw_mat
-    f12_idx, caps_doc = build_f12_index_and_capabilities(repo, out_dir, gmeta, manifest, hw_mat_last)
+    f12_idx, caps_doc = build_f12_index_and_capabilities(repo, out_dir, gmeta, manifest, hw_mat_last, rocm_receipt_dir=args.rocm_receipt_dir)
     print(json.dumps({
         "action": "verify", "profile": PROFILE_QUANT_V1, "candidate_sha256": gmeta["candidate_sha256"],
         "candidate_git_sha": gmeta["candidate_git_sha"], "dirty_tree": gmeta["dirty_tree"],

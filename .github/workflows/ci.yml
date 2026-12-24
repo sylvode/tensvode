@@ -79,6 +79,14 @@ jobs:
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: cargo +1.100.1 clippy -p tensvode-engine-builder -p tensvode-cli-inspect --all-targets --locked --no-default-features --features "cpu cann" -- -D warnings
 
+      - name: Clippy ROCm CLI, engine & backend crates (--features "cpu rocm")
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: cargo +1.100.1 clippy -p tensvode-backend-rocm -p tensvode-engine-builder -p tensvode-cli-inspect -p tensvode-cli-infer -p tensvode-cli-core --all-targets --locked --no-default-features --features "cpu rocm" -- -D warnings
+
+      - name: Clippy Linux multi-backend CLI (--features "cpu cuda rocm")
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: cargo +1.100.1 clippy -p tensvode-cli-core --all-targets --locked --no-default-features --features "cpu cuda rocm" -- -D warnings
+
       - name: Clippy heterogeneous accelerator backends (CANN / ROCm / Intel XPU)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: cargo +1.100.1 clippy -p tensvode-cann-core -p tensvode-distributed-hccl -p tensvode-backend-rocm -p tensvode-backend-intel --all-targets --locked --no-default-features -- -D warnings
@@ -111,6 +119,14 @@ jobs:
       - name: Test CANN engine & inspect crates (--features "cpu cann")
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: cargo +1.100.1 test -p tensvode-engine-builder -p tensvode-cli-inspect --locked --no-default-features --features "cpu cann"
+
+      - name: Test ROCm backend, engine & CLI crates (--features "cpu rocm")
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: cargo +1.100.1 test -p tensvode-backend-rocm -p tensvode-engine-builder -p tensvode-cli-inspect -p tensvode-cli-core --locked --no-default-features --features "cpu rocm"
+
+      - name: Run ROCm outer receipt schema, Python format oracles & negative-receipt self-test
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: python3 scripts/verify_rocm.py --self-test
 
       - name: Run workspace doctests (--no-default-features)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}

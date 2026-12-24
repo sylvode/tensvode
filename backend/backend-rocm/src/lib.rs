@@ -1,304 +1,251 @@
-//! `tensvode-backend-rocm` — Zero-SDK AMD ROCm / HIP compute backend supporting AMD discrete GPUs
-//! (RDNA 3, RDNA 4, CDNA 2, CDNA 3, CDNA 4) and unified-memory Ryzen AI Max+ (Strix Halo) APUs.
-//! Dynamically binds `libamdhip64.so` (or `TV_ROCM_HIP_LIB`) at runtime via `DynamicHipDriver`,
-//! returning `CoreError::Unsupported` cleanly on driverless hosts while supporting CI simulation
-//! and live C11 `dlopen` ABI verification.
+//! `tensvode-backend-rocm` — Zero-SDK AMD ROCm / HIP compute backend supporting discrete GPUs
+//! (`MI300X` `gfx942`, `MI355X` `gfx950`, `Radeon AI PRO R9700` 32 GiB `gfx1201`, `RX 9070 XT`
+//! 16 GiB `gfx1201`, `RX 7900 XTX` `gfx1100`) and unified-memory APUs (`Ryzen AI Max+ 395 /
+//! Radeon 8060S` `gfx1151`).
+//!
+//! Dynamically loads `libamdhip64.so` and `libhiprtc.so` at runtime without compile-time ROCm SDK
+//! headers, enforces the 8-stage [`DeviceReadinessStage`] ladder, atomically caches compiled code
+//! objects by SHA-256, isolates mock/software drivers from [`VerifiedHardwareToken`] and native
+//! `PASS` receipts, and executes dense, `tv.sym_int4_v1` (`G=32`), `tv.nf4_v1` / `tv.nf4_dq_v1`,
+//! and `Inkling-2` TVQPACK v5 causal kernels on device streams.
 
+pub mod dense;
+pub mod hip_abi;
 pub mod hip_ffi;
+pub mod hip_memory;
+pub mod hip_module;
+pub mod hip_probe;
+pub mod hip_queue;
+pub mod hiprtc;
+pub mod kernel_cache;
 pub mod quant_subset;
+pub mod rocm_gqa;
+mod rocm_inkling2_causal_step;
+mod rocm_inkling2_hybrid;
+pub mod rocm_inkling2_kernels;
+pub mod rocm_inkling2_kv;
+mod rocm_inkling2_pack;
+pub mod rocm_inkling2_resident;
 pub mod rocm_kernels;
+pub mod rocm_nf4;
+pub mod rocm_uma;
 
+#[cfg(test)]
+mod rocm_verification_tests;
+
+pub use dense::{
+    ROCM_DENSE_KERNEL_NAMES, ROCM_DENSE_MODULE_LABEL, RocmCausalGqaParams,
+    build_rocm_dense_kernels_source, causal_gqa_cpu_reference, encode_f32_slice_to_bf16_words,
+};
+#[cfg(unix)]
+pub use dense::{
+    causal_gqa_f32_rocm, elementwise_add_f32_rocm, gemm_bf16_f32_rocm, gemv_bf16_f32_rocm,
+    log_softmax_f32_rocm, matmul_f32_rocm, rmsnorm_f32_rocm, rope_f32_rocm, swiglu_f32_rocm,
+};
 pub use hip_ffi::{
-    DynamicHipDriver, HIP_HOST_MALLOC_COHERENT, HIP_HOST_MALLOC_DEFAULT, HIP_HOST_MALLOC_MAPPED,
-    HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE,
-    HIP_MEMCPY_HOST_TO_HOST, HIP_SUCCESS,
+    DynamicHipDriver, HIP_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY,
+    HIP_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM, HIP_DEVICE_ATTRIBUTE_CLOCK_RATE,
+    HIP_DEVICE_ATTRIBUTE_CONCURRENT_KERNELS, HIP_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS,
+    HIP_DEVICE_ATTRIBUTE_DIRECT_MANAGED_MEM_ACCESS_FROM_HOST, HIP_DEVICE_ATTRIBUTE_ECC_ENABLED,
+    HIP_DEVICE_ATTRIBUTE_INTEGRATED, HIP_DEVICE_ATTRIBUTE_MANAGED_MEMORY,
+    HIP_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, HIP_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+    HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, HIP_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,
+    HIP_DEVICE_ATTRIBUTE_PCI_BUS_ID, HIP_DEVICE_ATTRIBUTE_PCI_DEVICE_ID,
+    HIP_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID, HIP_DEVICE_ATTRIBUTE_WARP_SIZE, HIP_ERROR_DEINITIALIZED,
+    HIP_ERROR_FILE_NOT_FOUND, HIP_ERROR_INVALID_CONTEXT, HIP_ERROR_INVALID_DEVICE,
+    HIP_ERROR_INVALID_HANDLE, HIP_ERROR_INVALID_IMAGE, HIP_ERROR_INVALID_SOURCE,
+    HIP_ERROR_INVALID_VALUE, HIP_ERROR_LAUNCH_FAILURE, HIP_ERROR_LAUNCH_OUT_OF_RESOURCES,
+    HIP_ERROR_MAP_FAILED, HIP_ERROR_NO_DEVICE, HIP_ERROR_NOT_FOUND, HIP_ERROR_NOT_INITIALIZED,
+    HIP_ERROR_NOT_READY, HIP_ERROR_NOT_SUPPORTED, HIP_ERROR_OUT_OF_MEMORY, HIP_ERROR_UNKNOWN,
+    HIP_EVENT_BLOCKING_SYNC, HIP_EVENT_DEFAULT, HIP_EVENT_DISABLE_TIMING, HIP_EVENT_INTERPROCESS,
+    HIP_HOST_MALLOC_COHERENT, HIP_HOST_MALLOC_DEFAULT, HIP_HOST_MALLOC_MAPPED,
+    HIP_HOST_MALLOC_NON_COHERENT, HIP_HOST_MALLOC_NUMA_USER, HIP_HOST_MALLOC_PORTABLE,
+    HIP_HOST_MALLOC_WRITE_COMBINED, HIP_MEMCPY_DEFAULT, HIP_MEMCPY_DEVICE_TO_DEVICE,
+    HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE, HIP_MEMCPY_HOST_TO_HOST, HIP_SUCCESS,
+    HipDriverResourceStats, candidate_hip_library_paths, fallback_hip_error_name,
+};
+#[cfg(unix)]
+pub use hip_memory::{HipDeviceBuffer, HipHostPinnedBuffer};
+pub use hip_memory::{validate_positive_dim_u32, validate_positive_finite_eps};
+#[cfg(unix)]
+pub use hip_module::HipModule;
+pub use hip_module::{HipKernelLaunchConfig, HipTimedKernelLaunch};
+#[cfg(unix)]
+pub use hip_probe::probe_single_hip_device;
+pub use hip_probe::{
+    AmdRocmArchProfile, RocmArchProfile, RocmDeviceProbeInfo, RocmHostProbeReport,
+    RocmRuntimeProbe, canonical_gfx_arch_tag, extract_gfx_arch_token,
+    kfd_gfx_target_version_to_arch, probe_host_rocm_runtime, probe_rocm_host,
+    scan_raw_hip_device_prop_for_gcn_arch,
+};
+pub use hip_queue::combine_primary_and_cleanup;
+#[cfg(unix)]
+pub use hip_queue::{HipEvent, HipStream};
+pub use hiprtc::{
+    DynamicHipRtc, HIPRTC_ERROR_COMPILATION, HIPRTC_ERROR_INVALID_INPUT,
+    HIPRTC_ERROR_INVALID_OPTION, HIPRTC_ERROR_INVALID_PROGRAM, HIPRTC_ERROR_OUT_OF_MEMORY,
+    HIPRTC_ERROR_PROGRAM_CREATION_FAILURE, HIPRTC_SUCCESS, HipRtcCompiledObject,
+    candidate_hiprtc_library_paths,
+};
+pub use kernel_cache::{
+    ROCM_KERNEL_ABI_LAYOUT_VERSION, RocmAtomicKernelCache, RocmCachedKernelArtifact,
+    RocmKernelCacheKeyInput, RocmLoadedKernelDigest, default_rocm_kernel_cache_dir,
 };
 pub use quant_subset::{
-    HipEventReceipt, RocmQuantGateReport, RocmQuantSubsetDispatcher, RocmQuantSubsetOutcome,
+    HipEventReceipt, ROCM_SYM_INT4_KERNEL_NAMES, ROCM_SYM_INT4_MODULE_LABEL, RocmQuantGateReport,
+    RocmQuantSubsetDispatcher, RocmQuantSubsetOutcome, RocmQueueCompletionReceipt,
+    RocmSymInt4SubsetExecutor, build_rocm_sym_int4_kernels_source,
 };
+pub use rocm_inkling2_kernels::{
+    ROCM_INKLING2_CONTEXT_BASELINE_1M, ROCM_INKLING2_KERNEL_NAMES, ROCM_INKLING2_MODULE_LABEL,
+    RocmInkling2CausalStepResult, RocmInkling2GlobalWeightsRef, RocmInkling2LayerRef,
+    RocmInkling2LoopCtrlRef, RocmInkling2ModelSpec, build_rocm_inkling2_kernels_source,
+    validate_v5_expert_format_geometry,
+};
+#[cfg(unix)]
+pub use rocm_inkling2_kv::RocmInkling2DeviceKvState;
+pub use rocm_inkling2_kv::RocmInkling2KvSnapshot;
+#[cfg(unix)]
+pub use rocm_inkling2_resident::RocmInkling2CausalResident;
 pub use rocm_kernels::{
-    HIP_FUSED_RMSNORM_SWIGLU_KERNEL, HIP_GATED_DELTANET_KERNEL,
-    HIP_PAGED_FLASH_ATTENTION_SWA1024_KERNEL, HIP_Q4_NVFP4_GEMV_KERNEL,
-    HIP_STRIX_HALO_ZERO_COPY_UNIFIED_KERNEL, ROCM_DEFAULT_LDS_BYTES, ROCM_SWA_RING_WINDOW,
-    RocmKernelDescriptor, RocmKernelKind, RocmLaunchPlan, RocmMatrixInstruction,
-    StrixHaloDispatchDecision, all_rocm_kernels, plan_fused_rmsnorm_swiglu, plan_gated_deltanet,
-    plan_paged_flash_attention_swa, plan_q4_nvfp4_gemv, plan_strix_halo_unified_dispatch,
-    validate_hip_kernel_source,
+    HIP_CAUSAL_GQA_SWA_KERNEL, HIP_FUSED_RMSNORM_SWIGLU_KERNEL,
+    HIP_STRIX_HALO_ZERO_COPY_UNIFIED_KERNEL, HIP_SYM_INT4_G32_GEMV_W4A16_KERNEL,
+    ROCM_DEFAULT_LDS_BYTES, ROCM_DEVICE_PRELUDE_CPP, ROCM_SWA_RING_WINDOW, RocmKernelDescriptor,
+    RocmKernelKind, RocmLaunchPlan, RocmMatrixInstruction, StrixHaloDispatchDecision,
+    all_rocm_kernels, plan_fused_rmsnorm_swiglu, plan_paged_flash_attention_swa,
+    plan_strix_halo_unified_dispatch, plan_sym_int4_g32_gemv, validate_hip_kernel_source,
 };
+pub use rocm_nf4::{
+    NF4_BLOCK_BYTES, NF4_BLOCK_ELEMENTS, NF4_CODEBOOK, ROCM_NF4_KERNEL_NAMES,
+    ROCM_NF4_MODULE_LABEL, RocmNf4DoubleQuantTensor, build_rocm_nf4_kernels_source,
+    encode_nf4_blocks_rocm, nearest_nf4_nibble_rocm,
+};
+#[cfg(unix)]
+pub use rocm_nf4::{
+    decode_nf4_blocks_rocm, decode_nf4_double_quant_rocm, gemm_nf4_double_quant_f32_rocm,
+    gemm_nf4_f32_rocm, gemv_nf4_double_quant_f32_rocm, gemv_nf4_f32_rocm,
+};
+#[cfg(unix)]
+pub use rocm_uma::RocmUmaBuffer;
+pub use rocm_uma::{RocmUmaMappedRange, RocmUmaPlacementMode, RocmUmaSharedBudget};
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tensvode_backend_core::{ComputeBackend, ExecutionContext, LogicalOpKind};
 use tensvode_backend_device::{
-    BackendKind, CapabilityMaturityTier, DeviceDescriptor, OrthogonalCapabilityAxes,
+    BackendKind, DeviceDescriptor, DeviceReadinessStage, ExecutionChannel, HardwareGateStatus,
+    OrthogonalCapabilityAxes, VerifiedHardwareToken,
 };
 use tensvode_core_dtype::DType;
-use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_core_types::{ByteSize, DeviceId};
+use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
+use tensvode_core_types::DeviceId;
 
-/// AMD GPU and unified-memory APU ISA classification for ROCm / HIP dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RocmArchProfile {
-    /// AMD RDNA 4 discrete GPU (`Radeon RX 9070 XT / 9070`, Wave32, WMMA FP16/BF16/FP8/INT8, 16 GB GDDR6).
-    Rdna4Gfx1201,
-    /// AMD RDNA 3.5 Unified-Memory APU (`Ryzen AI Max+ 395 / Radeon 8060S`, 40 CU, up to 128 GB
-    /// unified LPDDR5X / 96 GB GPU VRAM, Wave32 WMMA, zero-copy unified memory + Zen 5 AVX-512 synergy).
-    StrixHaloGfx1151,
-    /// AMD RDNA 3 discrete GPU (`Radeon RX 7900 XTX`, 24 GB GDDR6, Wave32 WMMA).
-    Rdna3Gfx1100,
-    /// AMD CDNA 2 datacenter GPU (`Instinct MI250X / MI210`, HBM2e, Wave64 MFMA).
-    Cdna2Gfx90a,
-    /// AMD CDNA 3 datacenter GPU (`Instinct MI300X / MI325X`, 192-256 GB HBM3/HBM3e, 5.3 TB/s, Wave64 FP8 MFMA).
-    Cdna3Gfx942,
-    /// AMD CDNA 4 datacenter GPU (`Instinct MI350X / MI355X`, 288 GB HBM3e, Native FP4/FP6/FP8 MFMA).
-    Cdna4Gfx950,
-    /// Unprobed driverless fallback profile.
-    Unprobed,
+static NEXT_BACKEND_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_LEDGER_NONCES: usize = 4096;
+
+#[derive(Debug)]
+struct NonceRecord {
+    nonce: u64,
+    ordinal: u16,
+    code_sha256: String,
 }
 
-impl RocmArchProfile {
-    #[must_use]
-    pub const fn wavefront_width(self) -> u32 {
-        match self {
-            Self::Cdna2Gfx90a | Self::Cdna3Gfx942 | Self::Cdna4Gfx950 => 64,
-            Self::Rdna4Gfx1201 | Self::StrixHaloGfx1151 | Self::Rdna3Gfx1100 => 32,
-            Self::Unprobed => 0,
+#[derive(Debug)]
+struct RocmNonceLedger {
+    next_nonce: AtomicU64,
+    records: Mutex<VecDeque<NonceRecord>>,
+}
+
+impl RocmNonceLedger {
+    fn new() -> Self {
+        Self {
+            next_nonce: AtomicU64::new(1),
+            records: Mutex::new(VecDeque::with_capacity(128)),
         }
     }
 
-    #[must_use]
-    pub const fn supports_fp8_mfma(self) -> bool {
-        matches!(self, Self::Cdna3Gfx942 | Self::Cdna4Gfx950)
-    }
-
-    #[must_use]
-    pub const fn supports_fp8_wmma(self) -> bool {
-        matches!(self, Self::Rdna4Gfx1201)
-    }
-
-    #[must_use]
-    pub const fn supports_native_fp4_fp6_mfma(self) -> bool {
-        matches!(self, Self::Cdna4Gfx950)
-    }
-
-    #[must_use]
-    pub const fn supports_wmma(self) -> bool {
-        matches!(
-            self,
-            Self::Rdna4Gfx1201 | Self::StrixHaloGfx1151 | Self::Rdna3Gfx1100
-        )
-    }
-
-    #[must_use]
-    pub const fn supports_mfma(self) -> bool {
-        matches!(
-            self,
-            Self::Cdna2Gfx90a | Self::Cdna3Gfx942 | Self::Cdna4Gfx950
-        )
-    }
-
-    #[must_use]
-    pub const fn is_unified_memory_apu(self) -> bool {
-        matches!(self, Self::StrixHaloGfx1151)
-    }
-
-    #[must_use]
-    pub const fn supports_zen5_avx512_synergy(self) -> bool {
-        matches!(self, Self::StrixHaloGfx1151)
-    }
-
-    #[must_use]
-    pub const fn compute_unit_count(self) -> u32 {
-        match self {
-            Self::Rdna4Gfx1201 => 64,
-            Self::StrixHaloGfx1151 => 40,
-            Self::Rdna3Gfx1100 => 96,
-            Self::Cdna2Gfx90a => 110,
-            Self::Cdna3Gfx942 => 304,
-            Self::Cdna4Gfx950 => 256,
-            Self::Unprobed => 0,
+    fn issue(&self, ordinal: u16, code_sha256: String) -> u64 {
+        let nonce = self.next_nonce.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.records.lock() {
+            if guard.len() >= MAX_LEDGER_NONCES {
+                let _ = guard.pop_front();
+            }
+            guard.push_back(NonceRecord {
+                nonce,
+                ordinal,
+                code_sha256,
+            });
         }
+        nonce
     }
 
-    #[must_use]
-    pub const fn default_vram_gib(self) -> usize {
-        match self {
-            Self::Rdna4Gfx1201 => 16,
-            Self::StrixHaloGfx1151 => 96,
-            Self::Rdna3Gfx1100 => 24,
-            Self::Cdna2Gfx90a => 64,
-            Self::Cdna3Gfx942 => 192,
-            Self::Cdna4Gfx950 => 288,
-            Self::Unprobed => 0,
+    fn contains(&self, nonce: u64, ordinal: u16, code_sha256: &str) -> bool {
+        if nonce == 0 || code_sha256.is_empty() {
+            return false;
         }
+        let Ok(guard) = self.records.lock() else {
+            return false;
+        };
+        guard
+            .iter()
+            .any(|r| r.nonce == nonce && r.ordinal == ordinal && r.code_sha256 == code_sha256)
     }
+}
 
-    #[must_use]
-    pub const fn max_unified_system_memory_gib(self) -> Option<usize> {
-        match self {
-            Self::StrixHaloGfx1151 => Some(128),
-            _ => None,
-        }
-    }
+#[derive(Debug)]
+struct RocmBackendShared {
+    instance_id: u64,
+    driver: Option<Arc<DynamicHipDriver>>,
+    hiprtc: Option<Arc<DynamicHipRtc>>,
+    kernel_cache: RocmAtomicKernelCache,
+    #[cfg(unix)]
+    modules: Mutex<BTreeMap<String, Arc<HipModule>>>,
+    kernel_digests: Mutex<Vec<RocmLoadedKernelDigest>>,
+    nonce_ledger: RocmNonceLedger,
+    queue_event_completions: AtomicU64,
+}
 
-    #[must_use]
-    pub const fn peak_bandwidth_gb_s(self) -> u32 {
-        match self {
-            Self::Rdna4Gfx1201 => 640,
-            Self::StrixHaloGfx1151 => 256,
-            Self::Rdna3Gfx1100 => 960,
-            Self::Cdna2Gfx90a => 3200,
-            Self::Cdna3Gfx942 => 5300,
-            Self::Cdna4Gfx950 => 8000,
-            Self::Unprobed => 0,
-        }
-    }
-
-    #[must_use]
-    pub const fn arch_tag(self) -> &'static str {
-        match self {
-            Self::Rdna4Gfx1201 => "gfx1201",
-            Self::StrixHaloGfx1151 => "gfx1151",
-            Self::Rdna3Gfx1100 => "gfx1100",
-            Self::Cdna2Gfx90a => "gfx90a",
-            Self::Cdna3Gfx942 => "gfx942",
-            Self::Cdna4Gfx950 => "gfx950",
-            Self::Unprobed => "hip-reserved",
-        }
-    }
-
-    #[must_use]
-    pub const fn canonical_name(self) -> &'static str {
-        match self {
-            Self::Rdna4Gfx1201 => "AMD Radeon RX 9070 XT (RDNA 4 gfx1201)",
-            Self::StrixHaloGfx1151 => "AMD Ryzen AI Max+ 395 / Radeon 8060S (Strix Halo gfx1151)",
-            Self::Rdna3Gfx1100 => "AMD Radeon RX 7900 XTX (RDNA 3 gfx1100)",
-            Self::Cdna2Gfx90a => "AMD Instinct MI250X (CDNA 2 gfx90a)",
-            Self::Cdna3Gfx942 => "AMD Instinct MI300X / MI325X (CDNA 3 gfx942)",
-            Self::Cdna4Gfx950 => "AMD Instinct MI350X / MI355X (CDNA 4 gfx950)",
-            Self::Unprobed => "AMD ROCm HIP Reserved Backend",
-        }
-    }
-
-    #[must_use]
-    pub fn supported_dtypes(self) -> Vec<DType> {
-        match self {
-            Self::Rdna4Gfx1201 | Self::Cdna3Gfx942 | Self::Cdna4Gfx950 => vec![
-                DType::FP32,
-                DType::FP16,
-                DType::BF16,
-                DType::FP8E4M3,
-                DType::FP8E5M2,
-                DType::INT8,
-                DType::INT32,
-            ],
-            Self::StrixHaloGfx1151 | Self::Rdna3Gfx1100 | Self::Cdna2Gfx90a => vec![
-                DType::FP32,
-                DType::FP16,
-                DType::BF16,
-                DType::INT8,
-                DType::INT32,
-            ],
-            Self::Unprobed => Vec::new(),
-        }
-    }
-
-    /// Classifies a HIP device name string into a known `RocmArchProfile`.
-    #[must_use]
-    pub fn from_device_name(name: &str) -> Self {
-        let lower = name.to_ascii_lowercase();
-        if lower.contains("gfx1201") || lower.contains("9070") {
-            Self::Rdna4Gfx1201
-        } else if lower.contains("gfx1151")
-            || lower.contains("8060s")
-            || lower.contains("strix halo")
-            || lower.contains("ai max")
-        {
-            Self::StrixHaloGfx1151
-        } else if lower.contains("gfx1100") || lower.contains("7900") {
-            Self::Rdna3Gfx1100
-        } else if lower.contains("gfx950") || lower.contains("mi350") || lower.contains("mi355") {
-            Self::Cdna4Gfx950
-        } else if lower.contains("gfx942") || lower.contains("mi300") || lower.contains("mi325") {
-            Self::Cdna3Gfx942
-        } else if lower.contains("gfx90a") || lower.contains("mi250") || lower.contains("mi210") {
-            Self::Cdna2Gfx90a
-        } else {
-            Self::Unprobed
-        }
-    }
-
-    #[must_use]
-    pub fn build_descriptor(
-        self,
-        id: DeviceId,
-        name_override: Option<String>,
-        vram_bytes_override: Option<usize>,
-    ) -> DeviceDescriptor {
-        let total_bytes = vram_bytes_override
-            .unwrap_or_else(|| self.default_vram_gib().saturating_mul(1_usize << 30));
-        DeviceDescriptor {
-            id,
-            generation: 1,
-            kind: BackendKind::Rocm,
-            name: name_override.unwrap_or_else(|| self.canonical_name().to_string()),
-            arch_tag: self.arch_tag().to_string(),
-            unified_memory: self.is_unified_memory_apu(),
-            total_memory: ByteSize(total_bytes),
-            warp_or_simd_width: self.wavefront_width(),
-            supported_dtypes: self.supported_dtypes(),
+impl RocmBackendShared {
+    fn new(
+        driver: Option<Arc<DynamicHipDriver>>,
+        hiprtc: Option<Arc<DynamicHipRtc>>,
+        kernel_cache: RocmAtomicKernelCache,
+    ) -> Self {
+        Self {
+            instance_id: NEXT_BACKEND_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            driver,
+            hiprtc,
+            kernel_cache,
+            #[cfg(unix)]
+            modules: Mutex::new(BTreeMap::new()),
+            kernel_digests: Mutex::new(Vec::new()),
+            nonce_ledger: RocmNonceLedger::new(),
+            queue_event_completions: AtomicU64::new(0),
         }
     }
 }
 
-/// Host-side ROCm / HIP runtime availability snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RocmRuntimeProbe {
-    pub hip_lib_found: bool,
-    pub kfd_device_present: bool,
-    pub env_override_path: Option<String>,
-}
-
-impl RocmRuntimeProbe {
-    #[must_use]
-    pub const fn is_runtime_ready(&self) -> bool {
-        self.hip_lib_found && (self.kfd_device_present || self.env_override_path.is_some())
-    }
-}
-
-/// Probes host filesystem and environment for an AMD ROCm / HIP runtime without panicking.
-#[must_use]
-pub fn probe_host_rocm_runtime() -> RocmRuntimeProbe {
-    let env_override_path = std::env::var("TV_ROCM_HIP_LIB")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let env_exists = env_override_path
-        .as_deref()
-        .is_some_and(|p| Path::new(p).exists());
-    let std_lib_exists = Path::new("/opt/rocm/lib/libamdhip64.so").exists()
-        || Path::new("/opt/rocm/hip/lib/libamdhip64.so").exists();
-    let kfd_device_present = Path::new("/dev/kfd").exists();
-
-    RocmRuntimeProbe {
-        hip_lib_found: env_exists || std_lib_exists,
-        kfd_device_present,
-        env_override_path,
-    }
-}
-
-/// Full AMD ROCm / HIP `ComputeBackend` handle supporting live `DynamicHipDriver` execution,
-/// Strix Halo unified-memory zero-copy dispatch, CI simulation mode, and driverless fallback.
+/// AMD ROCm / HIP `ComputeBackend` handle supporting dynamic `libamdhip64` + `libhiprtc` module
+/// execution, SHA-256 kernel caching, monotonic event-nonce verification, Strix Halo coherent
+/// UMA zero-copy placement, opt-in CI simulation, and clean driverless fallback.
 #[derive(Clone, Debug)]
 pub struct RocmBackendHandle {
     desc: DeviceDescriptor,
     axes: OrthogonalCapabilityAxes,
     profile: RocmArchProfile,
+    readiness_stage: DeviceReadinessStage,
     device_ordinal: u16,
-    driver: Option<Arc<DynamicHipDriver>>,
+    is_simulated: bool,
+    is_integrated_apu: bool,
+    can_map_host_memory: bool,
+    allow_simulated_dispatch: bool,
     allow_host_simulation: bool,
+    shared: Arc<RocmBackendShared>,
 }
+
+/// Ergonomic alias for [`RocmBackendHandle`].
+pub type RocmBackend = RocmBackendHandle;
 
 impl Default for RocmBackendHandle {
     fn default() -> Self {
@@ -307,73 +254,227 @@ impl Default for RocmBackendHandle {
 }
 
 impl RocmBackendHandle {
-    /// Probes `DynamicHipDriver::open_system_or_env()` at runtime with zero compile-time ROCm SDK.
+    /// Probes the current host for a live non-simulated AMD ROCm GPU (`ordinal 0`), running the
+    /// controlled bootstrap self-test if present and falling back cleanly to a non-executable
+    /// driverless handle otherwise.
     #[must_use]
     pub fn new_auto() -> Self {
         #[cfg(unix)]
-        if let Ok(drv) = DynamicHipDriver::open_system_or_env()
-            && let Ok(handle) = Self::try_from_dynamic_driver(Arc::new(drv), 0)
-        {
+        if let Ok(handle) = Self::open_strict(0) {
             return handle;
         }
         Self::new_driverless(DeviceId(0))
     }
 
-    /// Creates a driverless non-executable ROCm handle reporting `Compilable` maturity.
+    /// Creates a driverless non-executable ROCm handle reporting `Unavailable` / `Compilable`.
     #[must_use]
     pub fn new_driverless(id: DeviceId) -> Self {
-        let profile = RocmArchProfile::Unprobed;
+        let profile = RocmArchProfile::UnknownGfx;
+        let stage = DeviceReadinessStage::Unavailable;
         Self {
             desc: profile.build_descriptor(id, None, Some(0)),
-            axes: OrthogonalCapabilityAxes {
-                compile_feature_enabled: false,
-                runtime_driver_ready: false,
-                calibration_cache_valid: false,
-                maturity_tier: CapabilityMaturityTier::Compilable,
-            },
+            axes: stage.to_capability_axes(false, false),
             profile,
+            readiness_stage: stage,
             device_ordinal: id.0,
-            driver: None,
+            is_simulated: false,
+            is_integrated_apu: false,
+            can_map_host_memory: false,
+            allow_simulated_dispatch: false,
             allow_host_simulation: false,
+            shared: Arc::new(RocmBackendShared::new(
+                None,
+                None,
+                RocmAtomicKernelCache::new_default_dir(),
+            )),
         }
     }
 
-    /// Binds `RocmBackendHandle` directly to a live `DynamicHipDriver` and HIP device ordinal.
+    /// Opens a live non-simulated AMD ROCm GPU on `ordinal` and runs the bootstrap self-test.
+    /// Rejects mock/software drivers and `hipMemGetInfo` failures fail-closed.
+    #[cfg(unix)]
+    pub fn open_strict(ordinal: u16) -> CoreResult<Self> {
+        let drv = Arc::new(DynamicHipDriver::open_system_or_env()?);
+        let rtc = Arc::new(DynamicHipRtc::open_system_or_env()?);
+        Self::try_from_driver_and_hiprtc_strict(
+            drv,
+            rtc,
+            ordinal,
+            RocmAtomicKernelCache::new_default_dir(),
+        )
+    }
+
+    /// Strictly binds a live non-simulated `(DynamicHipDriver, DynamicHipRtc)` pair on `ordinal`
+    /// and promotes the handle to `DeviceReadinessStage::SelfTestPassed` only after running and
+    /// verifying a real `hipModuleLaunchKernel` + `HipEvent` self-test.
+    #[cfg(unix)]
+    pub fn try_from_driver_and_hiprtc_strict(
+        driver: Arc<DynamicHipDriver>,
+        hiprtc: Arc<DynamicHipRtc>,
+        ordinal: u16,
+        kernel_cache: RocmAtomicKernelCache,
+    ) -> CoreResult<Self> {
+        let info = probe_single_hip_device(&driver, ordinal, true)?;
+        if info.is_simulated || hiprtc.is_mock_hiprtc() {
+            return Err(CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "RocmBackendHandle::try_from_driver_and_hiprtc_strict",
+                "mock or software HIP/HIPRTC driver rejected from strict hardware handle construction",
+            ));
+        }
+        if info.readiness_stage < DeviceReadinessStage::ModuleCompatible {
+            return Err(CoreError::Unsupported(
+                "AMD ROCm device did not reach ModuleCompatible stage required for self-test",
+            ));
+        }
+        let vram_usize = usize::try_from(info.total_vram_bytes).unwrap_or(usize::MAX);
+        let mut desc = info.arch_profile.build_descriptor(
+            DeviceId(ordinal),
+            Some(info.name),
+            Some(vram_usize),
+        );
+        desc.arch_tag = info.arch_tag;
+        desc.warp_or_simd_width = info.wavefront_size;
+        desc.unified_memory = info.is_integrated_apu;
+
+        let mut handle = Self {
+            desc,
+            axes: info.readiness_stage.to_capability_axes(true, false),
+            profile: info.arch_profile,
+            readiness_stage: info.readiness_stage,
+            device_ordinal: ordinal,
+            is_simulated: false,
+            is_integrated_apu: info.is_integrated_apu,
+            can_map_host_memory: info.can_map_host_memory,
+            allow_simulated_dispatch: false,
+            allow_host_simulation: false,
+            shared: Arc::new(RocmBackendShared::new(
+                Some(driver),
+                Some(hiprtc),
+                kernel_cache,
+            )),
+        };
+
+        let _ = dense::execute_bootstrap_self_test(&handle)?;
+        handle.readiness_stage = DeviceReadinessStage::SelfTestPassed;
+        handle.axes = DeviceReadinessStage::SelfTestPassed.to_capability_axes(true, false);
+        Ok(handle)
+    }
+
+    /// Backwards-compatible constructor binding `DynamicHipDriver` on `ordinal`.
+    ///
+    /// Fails closed if `hipMemGetInfo` fails. When `driver.is_mock_driver()` is true, keeps
+    /// `is_simulated = true` and caps maturity at `Compilable` (never falsely reporting
+    /// `HardwareMeasured`).
     #[cfg(unix)]
     pub fn try_from_dynamic_driver(
         driver: Arc<DynamicHipDriver>,
         ordinal: usize,
     ) -> CoreResult<Self> {
-        let count = driver.device_count()? as usize;
-        if ordinal >= count {
-            return Err(CoreError::Unsupported(
-                "requested AMD ROCm HIP device ordinal out of range",
-            ));
-        }
         let ord_u16 = u16::try_from(ordinal)
             .map_err(|_| CoreError::InvalidLayout("HIP device ordinal exceeds u16"))?;
-        driver.set_device(ord_u16)?;
-        let raw_name = driver.device_name(ord_u16)?;
-        let profile = RocmArchProfile::from_device_name(&raw_name);
-        let vram_override = driver.mem_info(ord_u16).ok().map(|(_, total)| total);
-        let desc = profile.build_descriptor(DeviceId(ord_u16), Some(raw_name), vram_override);
+        let hiprtc_opt = DynamicHipRtc::open_system_or_env()
+            .ok()
+            .or_else(|| DynamicHipRtc::open_path(std::path::Path::new(driver.loaded_path())).ok())
+            .map(Arc::new);
+        let info = probe_single_hip_device(&driver, ord_u16, hiprtc_opt.is_some())?;
+        let is_sim = info.is_simulated || hiprtc_opt.as_ref().is_some_and(|r| r.is_mock_hiprtc());
+        if !is_sim && let Some(rtc) = hiprtc_opt {
+            return Self::try_from_driver_and_hiprtc_strict(
+                driver,
+                rtc,
+                ord_u16,
+                RocmAtomicKernelCache::new_default_dir(),
+            );
+        }
+        if let Some(rtc) = hiprtc_opt {
+            return Self::try_from_mock_driver_for_test(
+                driver,
+                rtc,
+                ord_u16,
+                RocmAtomicKernelCache::new_default_dir(),
+            );
+        }
+
+        let vram_usize = usize::try_from(info.total_vram_bytes).unwrap_or(usize::MAX);
+        let mut desc = info.arch_profile.build_descriptor(
+            DeviceId(ord_u16),
+            Some(info.name),
+            Some(vram_usize),
+        );
+        desc.arch_tag = info.arch_tag;
+        desc.warp_or_simd_width = info.wavefront_size;
+        desc.unified_memory = info.is_integrated_apu;
 
         Ok(Self {
             desc,
-            axes: OrthogonalCapabilityAxes {
-                compile_feature_enabled: true,
-                runtime_driver_ready: true,
-                calibration_cache_valid: true,
-                maturity_tier: CapabilityMaturityTier::HardwareMeasured,
-            },
-            profile,
+            axes: info.readiness_stage.to_capability_axes(true, is_sim),
+            profile: info.arch_profile,
+            readiness_stage: info.readiness_stage,
             device_ordinal: ord_u16,
-            driver: Some(driver),
+            is_simulated: is_sim,
+            is_integrated_apu: info.is_integrated_apu,
+            can_map_host_memory: info.can_map_host_memory,
+            allow_simulated_dispatch: false,
             allow_host_simulation: false,
+            shared: Arc::new(RocmBackendShared::new(
+                Some(driver),
+                None,
+                RocmAtomicKernelCache::new_default_dir(),
+            )),
         })
     }
 
-    /// Instantiates a specific `RocmArchProfile` in deterministic host-simulated CI mode.
+    /// Explicit opt-in CI/unit-test constructor backed by `mock_hip_driver`.
+    ///
+    /// Executes the full C11 `hiprtc -> hipModuleLoadData -> hipModuleLaunchKernel -> HipEvent`
+    /// pipeline while permanently locking `is_simulated = true` and `Compilable` maturity so
+    /// mock runs can NEVER mint a [`VerifiedHardwareToken`] or [`HardwareGateStatus::Pass`].
+    #[cfg(unix)]
+    pub fn try_from_mock_driver_for_test(
+        driver: Arc<DynamicHipDriver>,
+        hiprtc: Arc<DynamicHipRtc>,
+        ordinal: u16,
+        kernel_cache: RocmAtomicKernelCache,
+    ) -> CoreResult<Self> {
+        let info = probe_single_hip_device(&driver, ordinal, true)?;
+        let vram_usize = usize::try_from(info.total_vram_bytes).unwrap_or(usize::MAX);
+        let mut desc = info.arch_profile.build_descriptor(
+            DeviceId(ordinal),
+            Some(info.name),
+            Some(vram_usize),
+        );
+        desc.arch_tag = info.arch_tag;
+        desc.warp_or_simd_width = info.wavefront_size;
+        desc.unified_memory = info.is_integrated_apu;
+
+        let mut handle = Self {
+            desc,
+            axes: info.readiness_stage.to_capability_axes(true, true),
+            profile: info.arch_profile,
+            readiness_stage: info.readiness_stage,
+            device_ordinal: ordinal,
+            is_simulated: true,
+            is_integrated_apu: info.is_integrated_apu,
+            can_map_host_memory: info.can_map_host_memory,
+            allow_simulated_dispatch: true,
+            allow_host_simulation: false,
+            shared: Arc::new(RocmBackendShared::new(
+                Some(driver),
+                Some(hiprtc),
+                kernel_cache,
+            )),
+        };
+
+        let _ = dense::execute_bootstrap_self_test(&handle)?;
+        handle.readiness_stage = DeviceReadinessStage::SelfTestPassed;
+        // `to_capability_axes(true, true)` keeps `runtime_driver_ready = false` & `Compilable`.
+        handle.axes = DeviceReadinessStage::SelfTestPassed.to_capability_axes(true, true);
+        Ok(handle)
+    }
+
+    /// Instantiates a pure host-simulated CI profile (`is_simulated = true`).
+    /// Never mints [`VerifiedHardwareToken`] or `HardwareGateStatus::Pass`.
     #[must_use]
     pub fn new_simulated_for_ci(
         id: DeviceId,
@@ -383,17 +484,66 @@ impl RocmBackendHandle {
         let vram_bytes = vram_gib_override.map(|gib| gib.saturating_mul(1_usize << 30));
         Self {
             desc: profile.build_descriptor(id, None, vram_bytes),
-            axes: OrthogonalCapabilityAxes {
-                compile_feature_enabled: true,
-                runtime_driver_ready: true,
-                calibration_cache_valid: true,
-                maturity_tier: CapabilityMaturityTier::CorrectnessVerified,
-            },
+            axes: DeviceReadinessStage::SelfTestPassed.to_capability_axes(true, true),
             profile,
+            readiness_stage: DeviceReadinessStage::SelfTestPassed,
             device_ordinal: id.0,
-            driver: None,
+            is_simulated: true,
+            is_integrated_apu: profile.is_unified_memory_apu(),
+            can_map_host_memory: profile.is_unified_memory_apu(),
+            allow_simulated_dispatch: false,
             allow_host_simulation: true,
+            shared: Arc::new(RocmBackendShared::new(
+                None,
+                None,
+                RocmAtomicKernelCache::new_default_dir(),
+            )),
         }
+    }
+
+    #[must_use]
+    pub fn instance_id(&self) -> u64 {
+        self.shared.instance_id
+    }
+
+    #[must_use]
+    pub const fn device_ordinal(&self) -> u16 {
+        self.device_ordinal
+    }
+
+    #[must_use]
+    pub fn arch_tag(&self) -> &str {
+        &self.desc.arch_tag
+    }
+
+    #[must_use]
+    pub const fn arch_profile(&self) -> RocmArchProfile {
+        self.profile
+    }
+
+    #[must_use]
+    pub const fn readiness_stage(&self) -> DeviceReadinessStage {
+        self.readiness_stage
+    }
+
+    #[must_use]
+    pub const fn is_simulated(&self) -> bool {
+        self.is_simulated
+    }
+
+    #[must_use]
+    pub const fn is_integrated_apu(&self) -> bool {
+        self.is_integrated_apu
+    }
+
+    #[must_use]
+    pub const fn can_map_host_memory(&self) -> bool {
+        self.can_map_host_memory
+    }
+
+    #[must_use]
+    pub const fn is_unified_zero_copy(&self) -> bool {
+        self.is_integrated_apu && self.can_map_host_memory
     }
 
     #[must_use]
@@ -407,22 +557,214 @@ impl RocmBackendHandle {
     }
 
     #[must_use]
-    pub const fn arch_profile(&self) -> RocmArchProfile {
-        self.profile
+    pub fn queue_event_completions(&self) -> u64 {
+        self.shared.queue_event_completions.load(Ordering::Acquire)
     }
 
     #[must_use]
-    pub const fn is_unified_zero_copy(&self) -> bool {
-        self.profile.is_unified_memory_apu()
+    pub const fn gate_status(&self) -> HardwareGateStatus {
+        if self.is_simulated {
+            HardwareGateStatus::Simulated
+        } else if (self.readiness_stage as u8) >= (DeviceReadinessStage::SelfTestPassed as u8) {
+            HardwareGateStatus::Pass
+        } else {
+            HardwareGateStatus::Blocked
+        }
+    }
+
+    /// Returns all loaded HIP kernel module audit digests tracked separately from model weights.
+    #[must_use]
+    pub fn loaded_kernel_digests(&self) -> Vec<RocmLoadedKernelDigest> {
+        self.shared
+            .kernel_digests
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.clone())
+    }
+
+    /// Flattens `(kernel_name, code_sha256_hex)` across all loaded HIP modules on this handle.
+    #[must_use]
+    pub fn loaded_kernel_sha256_pairs(&self) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        for d in self.loaded_kernel_digests() {
+            for k in d.kernel_names {
+                pairs.push((k, d.code_sha256.clone()));
+            }
+        }
+        pairs
+    }
+
+    /// Mints a [`VerifiedHardwareToken`] only when this handle is non-simulated, passed live
+    /// hardware self-test, and completed `>= 1` hardware event.
+    pub fn verified_hardware_token(&self) -> CoreResult<VerifiedHardwareToken> {
+        VerifiedHardwareToken::issue_non_simulated(
+            BackendKind::Rocm,
+            self.device_ordinal,
+            self.arch_tag(),
+            self.readiness_stage,
+            self.is_simulated,
+            self.queue_event_completions(),
+        )
+    }
+
+    /// Verifies that `receipt` carries a genuine non-zero monotonic completion nonce issued by
+    /// THIS live non-simulated `RocmBackendHandle` on the matching device ordinal.
+    pub fn verify_native_receipt(
+        &self,
+        receipt: &RocmQueueCompletionReceipt,
+    ) -> CoreResult<VerifiedHardwareToken> {
+        if self.is_simulated || receipt.is_simulated() {
+            return Err(CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "RocmBackendHandle::verify_native_receipt",
+                "simulated or mock HIP receipt rejected from native hardware PASS",
+            ));
+        }
+        if receipt.completion_nonce() == 0 {
+            return Err(CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "RocmBackendHandle::verify_native_receipt",
+                "zero completion_nonce rejected",
+            ));
+        }
+        if receipt.backend_instance_id() != self.instance_id() {
+            return Err(CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "RocmBackendHandle::verify_native_receipt",
+                "receipt backend_instance_id does not match live RocmBackendHandle",
+            ));
+        }
+        if receipt.device_ordinal() != self.device_ordinal {
+            return Err(CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "RocmBackendHandle::verify_native_receipt",
+                "receipt device_ordinal mismatch",
+            ));
+        }
+        if !receipt.is_verified_hardware_completion()
+            || !self.shared.nonce_ledger.contains(
+                receipt.completion_nonce(),
+                receipt.device_ordinal(),
+                receipt.code_sha256_hex(),
+            )
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "RocmBackendHandle::verify_native_receipt",
+                "forged or unrecorded HIP queue completion nonce rejected",
+            ));
+        }
+        self.verified_hardware_token()
+    }
+
+    pub(crate) fn ensure_dispatch_permitted(&self, channel: ExecutionChannel) -> CoreResult<()> {
+        channel.verify_stage_permitted(
+            self.readiness_stage,
+            self.is_simulated,
+            self.allow_simulated_dispatch,
+        )
+    }
+
+    #[cfg(unix)]
+    pub fn live_driver(&self) -> CoreResult<&Arc<DynamicHipDriver>> {
+        self.shared.driver.as_ref().ok_or(CoreError::Unsupported(
+            "AMD ROCm backend has no live libamdhip64 driver bound",
+        ))
+    }
+
+    #[cfg(unix)]
+    pub fn live_hiprtc(&self) -> CoreResult<&Arc<DynamicHipRtc>> {
+        self.shared.hiprtc.as_ref().ok_or(CoreError::Unsupported(
+            "AMD ROCm backend has no live libhiprtc compiler bound",
+        ))
+    }
+
+    #[cfg(unix)]
+    pub fn get_or_load_module(
+        &self,
+        module_label: &str,
+        source: &str,
+        kernel_names: &[&str],
+    ) -> CoreResult<Arc<HipModule>> {
+        if let Ok(guard) = self.shared.modules.lock()
+            && let Some(existing) = guard.get(module_label)
+        {
+            return Ok(Arc::clone(existing));
+        }
+
+        let drv = self.live_driver()?;
+        let rtc = self.live_hiprtc()?;
+        let wave = self.desc.warp_or_simd_width.max(32);
+        let key_in = RocmKernelCacheKeyInput {
+            program_name: module_label,
+            source,
+            extra_flags: &["-O3"],
+            arch_tag: self.arch_tag(),
+            wavefront_size: wave,
+            hiprtc_version: rtc.version(),
+            driver_version: drv.driver_version().unwrap_or(0),
+            runtime_version: drv.runtime_version().unwrap_or(0),
+            is_simulated: self.is_simulated,
+            abi_layout_version: ROCM_KERNEL_ABI_LAYOUT_VERSION,
+        };
+        let cached = self.shared.kernel_cache.get_or_compile(rtc, &key_in)?;
+        let loaded = Arc::new(HipModule::load(
+            Arc::clone(drv),
+            self.device_ordinal,
+            module_label,
+            self.arch_tag(),
+            &cached.code_bytes,
+            cached.cache_key_sha256,
+            cached.code_sha256,
+            cached.cache_hit,
+            kernel_names,
+        )?);
+        let digest = loaded.audit_digest();
+
+        if let Ok(mut d_guard) = self.shared.kernel_digests.lock() {
+            d_guard.push(digest);
+        }
+        if let Ok(mut m_guard) = self.shared.modules.lock() {
+            m_guard.insert(module_label.to_string(), Arc::clone(&loaded));
+        }
+        Ok(loaded)
+    }
+
+    pub(crate) fn record_timed_launch(
+        &self,
+        op_label: &'static str,
+        launch: &HipTimedKernelLaunch,
+    ) -> RocmQueueCompletionReceipt {
+        self.shared
+            .queue_event_completions
+            .fetch_add(1, Ordering::AcqRel);
+        let nonce = self
+            .shared
+            .nonce_ledger
+            .issue(self.device_ordinal, launch.code_sha256_hex.clone());
+        RocmQueueCompletionReceipt::new_live(
+            self.instance_id(),
+            nonce,
+            self.device_ordinal,
+            self.is_simulated,
+            op_label,
+            launch.kernel_name.clone(),
+            launch.code_sha256_hex.clone(),
+            launch.stream_handle,
+            launch.start_event_handle,
+            launch.end_event_handle,
+            true,
+            launch.elapsed_ms,
+            HIP_SUCCESS,
+            self.profile,
+            self.desc.name.clone(),
+        )
     }
 }
 
 fn validate_matmul_dims(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> CoreResult<()> {
-    if m == 0 || k == 0 || n == 0 {
-        return Err(CoreError::InvalidLayout(
-            "matmul dimensions m, k, n must be non-zero",
-        ));
-    }
+    let _ = validate_positive_dim_u32(m, "matmul m must be non-zero u32")?;
+    let _ = validate_positive_dim_u32(k, "matmul k must be non-zero u32")?;
+    let _ = validate_positive_dim_u32(n, "matmul n must be non-zero u32")?;
     let expected_a = m
         .checked_mul(k)
         .ok_or(CoreError::InvalidLayout("matmul m*k overflow"))?;
@@ -437,12 +779,15 @@ fn validate_matmul_dims(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> C
     Ok(())
 }
 
-fn validate_rmsnorm_dims(x: &[f32], weight: &[f32], hidden: usize) -> CoreResult<()> {
-    if hidden == 0 || x.is_empty() || !x.len().is_multiple_of(hidden) || weight.len() != hidden {
+fn validate_rmsnorm_dims(x: &[f32], weight: &[f32], eps: f32, hidden: usize) -> CoreResult<()> {
+    validate_positive_finite_eps(eps)?;
+    let _ = validate_positive_dim_u32(hidden, "rmsnorm hidden must be non-zero u32")?;
+    if x.is_empty() || !x.len().is_multiple_of(hidden) || weight.len() != hidden {
         return Err(CoreError::InvalidLayout(
             "rmsnorm input/weight dimensions are invalid",
         ));
     }
+    let _ = validate_positive_dim_u32(x.len() / hidden, "rmsnorm rows exceeds u32")?;
     Ok(())
 }
 
@@ -483,8 +828,15 @@ impl ComputeBackend for RocmBackendHandle {
         &self.desc
     }
 
-    fn supports_op(&self, op: LogicalOpKind, dtype: DType, _backward: bool) -> bool {
-        if !self.axes.is_executable() {
+    fn supports_op(&self, op: LogicalOpKind, dtype: DType, backward: bool) -> bool {
+        // ROCm backward/training and LinearRecurrentScan (DeltaNet) are strictly out of scope.
+        if backward || matches!(op, LogicalOpKind::LinearRecurrentScan) {
+            return false;
+        }
+        let can_exec = self.axes.is_executable()
+            || self.allow_simulated_dispatch
+            || self.allow_host_simulation;
+        if !can_exec {
             return false;
         }
         let op_ok = matches!(
@@ -494,10 +846,12 @@ impl ComputeBackend for RocmBackendHandle {
                 | LogicalOpKind::RoPE
                 | LogicalOpKind::SwiGLU
                 | LogicalOpKind::Attention
-                | LogicalOpKind::LinearRecurrentScan
+                | LogicalOpKind::LogSoftmax
                 | LogicalOpKind::ElementwiseAdd
         );
-        op_ok && self.desc.supports_dtype(dtype)
+        let dtype_ok = matches!(dtype, DType::FP32 | DType::BF16 | DType::FP16)
+            && self.desc.supports_dtype(dtype);
+        op_ok && dtype_ok
     }
 
     fn matmul_f32(
@@ -509,25 +863,20 @@ impl ComputeBackend for RocmBackendHandle {
         n: usize,
         ctx: &mut ExecutionContext<'_>,
     ) -> CoreResult<Vec<f32>> {
-        if !self.axes.is_executable() {
+        validate_matmul_dims(a, b, m, k, n)?;
+        if !self.axes.is_executable()
+            && !self.allow_simulated_dispatch
+            && !self.allow_host_simulation
+        {
             return Err(CoreError::Unsupported(
-                "AMD ROCm backend is compiled in zero-SDK isolation mode without libamdhip64",
+                "AMD ROCm backend has no verified live libamdhip64 + libhiprtc runtime bound",
             ));
         }
-        validate_matmul_dims(a, b, m, k, n)?;
         ctx.notify_op(LogicalOpKind::MatMul, &[1, 2], 3)?;
 
         #[cfg(unix)]
-        if let Some(drv) = &self.driver {
-            return drv.run_matmul_f32(
-                self.device_ordinal,
-                a,
-                b,
-                m,
-                k,
-                n,
-                self.is_unified_zero_copy(),
-            );
+        if self.shared.driver.is_some() && self.shared.hiprtc.is_some() {
+            return dense::matmul_f32_rocm(self, a, b, m, k, n);
         }
 
         if self.allow_host_simulation {
@@ -535,7 +884,7 @@ impl ComputeBackend for RocmBackendHandle {
         }
 
         Err(CoreError::Unsupported(
-            "AMD ROCm backend has no live libamdhip64 driver bound",
+            "AMD ROCm backend requires both libamdhip64 and libhiprtc for HIP module execution",
         ))
     }
 
@@ -547,24 +896,20 @@ impl ComputeBackend for RocmBackendHandle {
         hidden: usize,
         ctx: &mut ExecutionContext<'_>,
     ) -> CoreResult<Vec<f32>> {
-        if !self.axes.is_executable() {
+        validate_rmsnorm_dims(x, weight, eps, hidden)?;
+        if !self.axes.is_executable()
+            && !self.allow_simulated_dispatch
+            && !self.allow_host_simulation
+        {
             return Err(CoreError::Unsupported(
-                "AMD ROCm backend is compiled in zero-SDK isolation mode without libamdhip64",
+                "AMD ROCm backend has no verified live libamdhip64 + libhiprtc runtime bound",
             ));
         }
-        validate_rmsnorm_dims(x, weight, hidden)?;
         ctx.notify_op(LogicalOpKind::RmsNorm, &[1, 2], 3)?;
 
         #[cfg(unix)]
-        if let Some(drv) = &self.driver {
-            return drv.run_rmsnorm_f32(
-                self.device_ordinal,
-                x,
-                weight,
-                eps,
-                hidden,
-                self.is_unified_zero_copy(),
-            );
+        if self.shared.driver.is_some() && self.shared.hiprtc.is_some() {
+            return dense::rmsnorm_f32_rocm(self, x, weight, eps, hidden);
         }
 
         if self.allow_host_simulation {
@@ -572,7 +917,7 @@ impl ComputeBackend for RocmBackendHandle {
         }
 
         Err(CoreError::Unsupported(
-            "AMD ROCm backend has no live libamdhip64 driver bound",
+            "AMD ROCm backend requires both libamdhip64 and libhiprtc for HIP module execution",
         ))
     }
 }
@@ -637,261 +982,5 @@ impl ComputeBackend for ReservedStubBackend {
         ctx: &mut ExecutionContext<'_>,
     ) -> CoreResult<Vec<f32>> {
         self.inner.rmsnorm_f32(x, weight, eps, hidden, ctx)
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    use std::process::Command;
-
-    #[test]
-    fn rocm_arch_profiles_cover_rdna4_strix_halo_rdna3_cdna2_cdna3_cdna4() {
-        // RDNA 4 (RX 9070 XT / 9070)
-        assert_eq!(RocmArchProfile::Rdna4Gfx1201.wavefront_width(), 32);
-        assert!(RocmArchProfile::Rdna4Gfx1201.supports_wmma());
-        assert!(RocmArchProfile::Rdna4Gfx1201.supports_fp8_wmma());
-        assert_eq!(RocmArchProfile::Rdna4Gfx1201.default_vram_gib(), 16);
-        assert_eq!(RocmArchProfile::Rdna4Gfx1201.arch_tag(), "gfx1201");
-
-        // RDNA 3.5 Unified Memory APU (Ryzen AI Max+ 395 / Radeon 8060S)
-        let strix = RocmArchProfile::StrixHaloGfx1151;
-        assert_eq!(strix.wavefront_width(), 32);
-        assert_eq!(strix.compute_unit_count(), 40);
-        assert_eq!(strix.default_vram_gib(), 96);
-        assert_eq!(strix.max_unified_system_memory_gib(), Some(128));
-        assert!(strix.is_unified_memory_apu());
-        assert!(strix.supports_zen5_avx512_synergy());
-        assert!(strix.supports_wmma());
-
-        // RDNA 3 (RX 7900 XTX)
-        assert_eq!(RocmArchProfile::Rdna3Gfx1100.wavefront_width(), 32);
-        assert_eq!(RocmArchProfile::Rdna3Gfx1100.default_vram_gib(), 24);
-
-        // CDNA 3 (MI300X / MI325X)
-        assert_eq!(RocmArchProfile::Cdna3Gfx942.wavefront_width(), 64);
-        assert!(RocmArchProfile::Cdna3Gfx942.supports_fp8_mfma());
-        assert_eq!(RocmArchProfile::Cdna3Gfx942.default_vram_gib(), 192);
-        assert_eq!(RocmArchProfile::Cdna3Gfx942.peak_bandwidth_gb_s(), 5300);
-
-        // CDNA 4 (MI350X / MI355X)
-        assert_eq!(RocmArchProfile::Cdna4Gfx950.wavefront_width(), 64);
-        assert!(RocmArchProfile::Cdna4Gfx950.supports_fp8_mfma());
-        assert!(RocmArchProfile::Cdna4Gfx950.supports_native_fp4_fp6_mfma());
-        assert_eq!(RocmArchProfile::Cdna4Gfx950.default_vram_gib(), 288);
-    }
-
-    #[test]
-    fn reserved_stub_backend_backwards_compatibility() {
-        let rocm = ReservedStubBackend::new(DeviceId(4));
-        assert_eq!(rocm.arch_profile(), RocmArchProfile::Unprobed);
-        assert!(!rocm.supports_op(LogicalOpKind::MatMul, DType::FP32, false));
-        let mut ctx = ExecutionContext::eager();
-        assert!(matches!(
-            rocm.rmsnorm_f32(&[1.0], &[1.0], 1e-5, 1, &mut ctx),
-            Err(CoreError::Unsupported(_))
-        ));
-    }
-
-    #[test]
-    fn kernel_templates_and_launch_planners_validate_cleanly() {
-        let kernels = all_rocm_kernels();
-        assert_eq!(kernels.len(), 5);
-        for desc in kernels {
-            assert!(
-                validate_hip_kernel_source(desc),
-                "HIP kernel template failed validation: {}",
-                desc.entry_name
-            );
-        }
-
-        let gemv_cdna4 = plan_q4_nvfp4_gemv(RocmArchProfile::Cdna4Gfx950, 4096, 4096, 1).unwrap();
-        assert_eq!(gemv_cdna4.wavefront_width, 64);
-        assert_eq!(
-            gemv_cdna4.matrix_isa,
-            RocmMatrixInstruction::MfmaFp4Fp6Wave64
-        );
-        assert!(!gemv_cdna4.zero_copy_unified);
-
-        let attn_strix =
-            plan_paged_flash_attention_swa(RocmArchProfile::StrixHaloGfx1151, 32, 4096, 128, 16)
-                .unwrap();
-        assert_eq!(attn_strix.wavefront_width, 32);
-        assert!(attn_strix.zero_copy_unified);
-        assert_eq!(attn_strix.swa_ring_window, Some(1024));
-
-        let rms_rdna4 = plan_fused_rmsnorm_swiglu(RocmArchProfile::Rdna4Gfx1201, 16, 4096).unwrap();
-        assert_eq!(rms_rdna4.matrix_isa, RocmMatrixInstruction::WmmaFp8Wave32);
-
-        let delta = plan_gated_deltanet(RocmArchProfile::Cdna3Gfx942, 2, 16, 64).unwrap();
-        assert_eq!(delta.grid_dim, [32, 1, 1]);
-
-        assert_eq!(
-            plan_strix_halo_unified_dispatch(RocmArchProfile::StrixHaloGfx1151, 1, 512 * 1024),
-            StrixHaloDispatchDecision::CpuZen5Avx512Synergy
-        );
-        assert_eq!(
-            plan_strix_halo_unified_dispatch(
-                RocmArchProfile::StrixHaloGfx1151,
-                128,
-                128 * 1024 * 1024
-            ),
-            StrixHaloDispatchDecision::HybridUnifiedSplit
-        );
-        assert_eq!(
-            plan_strix_halo_unified_dispatch(
-                RocmArchProfile::StrixHaloGfx1151,
-                8,
-                16 * 1024 * 1024
-            ),
-            StrixHaloDispatchDecision::GpuZeroCopyWmma
-        );
-    }
-
-    #[test]
-    fn ci_simulation_mode_executes_matmul_and_rmsnorm_across_amd_profiles() {
-        let strix = RocmBackendHandle::new_simulated_for_ci(
-            DeviceId(1),
-            RocmArchProfile::StrixHaloGfx1151,
-            Some(96),
-        );
-        assert!(strix.descriptor().unified_memory);
-        assert!(strix.descriptor().has_tensor_or_simd_matrix());
-        assert!(strix.supports_op(LogicalOpKind::MatMul, DType::BF16, false));
-
-        let mut ctx = ExecutionContext::eager();
-        let prod = strix
-            .matmul_f32(
-                &[1.0, 2.0, 3.0, 4.0],
-                &[3.0, 1.0, 2.0, 5.0],
-                2,
-                2,
-                2,
-                &mut ctx,
-            )
-            .unwrap();
-        assert_eq!(prod, vec![7.0, 11.0, 17.0, 23.0]);
-
-        let normed = strix
-            .rmsnorm_f32(&[3.0, 4.0], &[1.0, 1.0], 0.0, 2, &mut ctx)
-            .unwrap();
-        assert!((normed[0] - 0.848_528_15).abs() < 1e-4);
-        assert!((normed[1] - 1.131_370_9).abs() < 1e-4);
-
-        let mi355 = RocmBackendHandle::new_simulated_for_ci(
-            DeviceId(2),
-            RocmArchProfile::Cdna4Gfx950,
-            None,
-        );
-        assert!(mi355.supports_op(LogicalOpKind::MatMul, DType::FP8E4M3, false));
-        assert_eq!(mi355.descriptor().total_memory, ByteSize(288_usize << 30));
-    }
-
-    #[test]
-    fn probe_host_rocm_runtime_never_panics() {
-        let probe = probe_host_rocm_runtime();
-        if !probe.is_runtime_ready() {
-            let auto = RocmBackendHandle::new_auto();
-            assert!(!auto.capabilities().is_executable());
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dynamic_dlopen_c11_mock_hip_driver_executes_full_abi_and_zeroize_lifecycle() {
-        let c_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("c_tests/mock_hip_driver.c");
-        let ext = if cfg!(target_os = "macos") {
-            "dylib"
-        } else {
-            "so"
-        };
-        let lib_path = std::env::temp_dir().join(format!(
-            "libtv_mock_hip_driver_{}.{ext}",
-            std::process::id()
-        ));
-
-        let mut cmd = Command::new("cc");
-        cmd.args([
-            "-shared", "-fPIC", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-        ])
-        .arg(&c_src);
-        if !cfg!(target_os = "macos") {
-            cmd.arg("-lm");
-        }
-        let status = cmd.arg("-o").arg(&lib_path).status().unwrap();
-        assert!(status.success(), "failed to compile mock_hip_driver.c");
-
-        let drv = Arc::new(DynamicHipDriver::open_path(&lib_path).unwrap());
-        assert_eq!(drv.device_count().unwrap(), 3);
-        assert!(drv.has_matmul_kernel());
-        assert!(drv.has_rmsnorm_kernel());
-
-        // Device 0: Discrete RDNA 4 (RX 9070 XT)
-        let rx9070 = RocmBackendHandle::try_from_dynamic_driver(Arc::clone(&drv), 0).unwrap();
-        assert_eq!(rx9070.arch_profile(), RocmArchProfile::Rdna4Gfx1201);
-        assert_eq!(rx9070.descriptor().arch_tag, "gfx1201");
-        assert!(!rx9070.is_unified_zero_copy());
-        assert_eq!(
-            rx9070.capabilities().maturity_tier,
-            CapabilityMaturityTier::HardwareMeasured
-        );
-
-        let mut ctx = ExecutionContext::eager();
-        let prod = rx9070
-            .matmul_f32(
-                &[1.0, 2.0, 3.0, 4.0],
-                &[3.0, 1.0, 2.0, 5.0],
-                2,
-                2,
-                2,
-                &mut ctx,
-            )
-            .unwrap();
-        assert_eq!(prod, vec![7.0, 11.0, 17.0, 23.0]);
-
-        let normed = rx9070
-            .rmsnorm_f32(&[3.0, 4.0], &[1.0, 1.0], 0.0, 2, &mut ctx)
-            .unwrap();
-        assert!((normed[0] - 0.848_528_15).abs() < 1e-4);
-        assert!((normed[1] - 1.131_370_9).abs() < 1e-4);
-
-        // Device 1: Strix Halo RDNA 3.5 Unified-Memory APU (hipHostMalloc zero-copy path)
-        let strix = RocmBackendHandle::try_from_dynamic_driver(Arc::clone(&drv), 1).unwrap();
-        assert_eq!(strix.arch_profile(), RocmArchProfile::StrixHaloGfx1151);
-        assert!(strix.is_unified_zero_copy());
-        assert!(strix.descriptor().unified_memory);
-        let strix_prod = strix
-            .matmul_f32(
-                &[2.0, 0.0, 0.0, 3.0],
-                &[4.0, 5.0, 6.0, 7.0],
-                2,
-                2,
-                2,
-                &mut ctx,
-            )
-            .unwrap();
-        assert_eq!(strix_prod, vec![8.0, 10.0, 18.0, 21.0]);
-
-        // Device 2: CDNA 4 (MI355X, 288 GB HBM3e)
-        let mi355 = RocmBackendHandle::try_from_dynamic_driver(Arc::clone(&drv), 2).unwrap();
-        assert_eq!(mi355.arch_profile(), RocmArchProfile::Cdna4Gfx950);
-        assert_eq!(mi355.descriptor().total_memory, ByteSize(288_usize << 30));
-
-        // Explicit H2D -> hipMemset(0) zeroize -> D2H -> hipFree -> hipStreamDestroy verification
-        drv.set_device(0).unwrap();
-        let stream = drv.stream_create().unwrap();
-        let dev_ptr = drv.malloc_device(128).unwrap();
-        drv.memcpy_h2d(dev_ptr, &[0xAB_u8; 64]).unwrap();
-        drv.stream_synchronize(stream).unwrap();
-        drv.memset_zero(dev_ptr, 128).unwrap();
-        let mut verify_zero = [0xFF_u8; 64];
-        drv.memcpy_d2h(&mut verify_zero, dev_ptr).unwrap();
-        assert_eq!(verify_zero, [0_u8; 64]);
-        drv.free_device(dev_ptr).unwrap();
-        drv.stream_destroy(stream).unwrap();
-
-        let _ = std::fs::remove_file(&lib_path);
     }
 }

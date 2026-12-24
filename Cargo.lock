@@ -2423,6 +2423,7 @@ dependencies = [
  "serde_json",
  "tensvode-backend-core",
  "tensvode-backend-dispatch",
+ "tensvode-backend-rocm",
  "tensvode-cann-core",
  "tensvode-core-config",
  "tensvode-core-error",

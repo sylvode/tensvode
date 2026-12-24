@@ -2,6 +2,16 @@
 
 All notable changes to Tensvode are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Zero-SDK AMD ROCm / HIP Inference Backend, Multi-SKU Execution Modes & Outer Verification Harness**:
+  - Wired `--features rocm` across `tensvode-cli-core`, `tensvode-cli-infer`, `tensvode-cli-inspect`, `tensvode-cli-model`, `tensvode-cli-bench`, `tensvode-engine-sdk`, `tensvode-engine-builder`, and `tensvode-backend-rocm`, and added `"cpu cuda rocm"` to the Linux `x86_64-unknown-linux-gnu` `tv` release build matrix (while keeping `tv-train` on `"cpu cuda"`, as ROCm post-training remains out of scope).
+  - Implemented dynamic `dlopen` loading of `libamdhip64.so` and `libhiprtc.so` with content-addressed HSACO caching, RAII stream/event/allocation guards, strict anti-simulation isolation (preventing C11 mock or software-rasterizer drivers from claiming `HardwareMeasured` status), and explicit `--backend rocm --device <ordinal> --execution <resident|streamed|hybrid>` selection across `tv infer`, `tv chat`, `tv serve`, and `tv inspect`.
+  - Added ROCm HIP kernel and dual VRAM/host-RAM admission support for dense `FP32`/`BF16`/`FP16` MatMul and RMSNorm, `tv.sym_int4_v1` (`G=32`, signed `[-7, +7]`, `0x8` sentinel and dirty-tail rejection, W4A16 GEMV/GEMM/`table.gather`), standalone `tv.nf4_v1` (`36 B`/64-weight block decode/GEMV/GEMM), and `TVQPACK` v5 `Group32Q4` (`tag=1`) / `Group32Q2` (`tag=2`) fused `Inkling-2` MoE causal execution across CDNA 3 Wave64 (`gfx942`), RDNA 4 Wave32 (`gfx1201` 32 GB resident vs 16 GB layer-streamed DMA), and Strix Halo unified memory (`gfx1151` copy vs `hipHostMallocMapped` zero-copy), plus `merkle.mrkl` sidecar coverage in `sd.model-load-plan/1`.
+  - Added the versioned `tv.rocm-verify-receipt/v1` outer receipt contract (`quant/contracts/rocm-verify-receipt.v1.schema.json`), independent Python format and budget oracles (`scripts/rocm_verify_oracles.py`), end-to-end verification runner (`scripts/verify_rocm.py`), and external ROCm receipt ingestion in `scripts/run_quant_batches.py`. Host compilation, mock-ABI fault-injection, format oracles, and 8-scenario adversarial receipt rejection are verified in CI (`python3 scripts/verify_rocm.py --self-test`); driverless hosts report `NOT_EXECUTED`/`BLOCKED` (`exit 3`) until executed on physical AMD ROCm GPUs.
+
 ## [0.6.6] - 2026-12-23
 
 ### Performance

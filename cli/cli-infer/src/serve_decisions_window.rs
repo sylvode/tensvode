@@ -113,12 +113,21 @@ pub(crate) fn extract_decision_probes_for_backend(
                 head_source,
             )?;
             let total = out.prompt_tokens.max(1);
+            let win_dev = if out.used_resident_gpu {
+                ink2.causal_decode_device().to_string()
+            } else {
+                "cpu".to_string()
+            };
             return Ok(Inkling2Loop1WindowBatch {
                 prompt_tokens: total,
                 window_tokens: cfg.window_tokens,
                 window_stride: cfg.window_stride,
                 windows_evaluated: 1,
                 used_resident_gpu: out.used_resident_gpu,
+                window_devices: vec![win_dev],
+                windows_on_accelerator: usize::from(out.used_resident_gpu),
+                windows_on_cpu: usize::from(!out.used_resident_gpu),
+                decision_head_device: "cpu",
                 probes: vec![Inkling2Loop1WindowProbe {
                     window_index: 0,
                     token_start: 0,
@@ -147,19 +156,28 @@ pub(crate) fn extract_decision_probes_for_backend(
     }
 
     // Generic real-backend text windowing (`Inkling2Gguf`, `Tier0`, `Ds41`) — zero synthetic fallback.
-    let (terminal_h, mut used_gpu) = single_pass_fn(backend, prompt_text, target_dim, head_source)?;
+    let (terminal_h, term_gpu) = single_pass_fn(backend, prompt_text, target_dim, head_source)?;
     let words: Vec<&str> = prompt_text.split_whitespace().collect();
     let approx_tokens = words.len().max(1);
     let force_sliding = cfg.mode == DecisionAggregationMode::SlidingWindow;
     if cfg.mode == DecisionAggregationMode::Terminal
         || (approx_tokens <= cfg.window_tokens && !force_sliding)
     {
+        let dev_label = if term_gpu {
+            backend.backend_label().to_string()
+        } else {
+            "cpu".to_string()
+        };
         return Ok(Inkling2Loop1WindowBatch {
             prompt_tokens: approx_tokens,
             window_tokens: cfg.window_tokens,
             window_stride: cfg.window_stride,
             windows_evaluated: 1,
-            used_resident_gpu: used_gpu,
+            used_resident_gpu: term_gpu,
+            window_devices: vec![dev_label],
+            windows_on_accelerator: usize::from(term_gpu),
+            windows_on_cpu: usize::from(!term_gpu),
+            decision_head_device: "cpu",
             probes: vec![Inkling2Loop1WindowProbe {
                 window_index: 0,
                 token_start: 0,
@@ -173,6 +191,9 @@ pub(crate) fn extract_decision_probes_for_backend(
 
     let spans = build_sliding_window_spans(approx_tokens, cfg.window_tokens, cfg.window_stride)?;
     let mut probes = Vec::with_capacity(1 + spans.len() * 2);
+    let mut window_devices = Vec::with_capacity(spans.len());
+    let mut windows_on_accelerator = 0_usize;
+    let mut windows_on_cpu = 0_usize;
     probes.push(Inkling2Loop1WindowProbe {
         window_index: 0,
         token_start: 0,
@@ -184,7 +205,7 @@ pub(crate) fn extract_decision_probes_for_backend(
     for (w_idx, (w_start, w_end)) in spans.iter().copied().enumerate() {
         let win_text = words[w_start..w_end].join(" ");
         let (wh, w_gpu) = single_pass_fn(backend, &win_text, target_dim, head_source)?;
-        used_gpu |= w_gpu;
+        let mut span_all_gpu = w_gpu;
         probes.push(Inkling2Loop1WindowProbe {
             window_index: w_idx + 1,
             token_start: w_start,
@@ -197,7 +218,7 @@ pub(crate) fn extract_decision_probes_for_backend(
         if mid > w_start + 12 && mid < w_end {
             let half_text = words[w_start..mid].join(" ");
             let (mh, m_gpu) = single_pass_fn(backend, &half_text, target_dim, head_source)?;
-            used_gpu |= m_gpu;
+            span_all_gpu &= m_gpu;
             probes.push(Inkling2Loop1WindowProbe {
                 window_index: w_idx + 1,
                 token_start: w_start,
@@ -207,14 +228,26 @@ pub(crate) fn extract_decision_probes_for_backend(
                 is_full_terminal: false,
             });
         }
+        if span_all_gpu && term_gpu {
+            windows_on_accelerator += 1;
+            window_devices.push(backend.backend_label().to_string());
+        } else {
+            windows_on_cpu += 1;
+            window_devices.push("cpu".to_string());
+        }
     }
+    let all_gpu = !spans.is_empty() && windows_on_accelerator == spans.len() && windows_on_cpu == 0;
 
     Ok(Inkling2Loop1WindowBatch {
         prompt_tokens: approx_tokens,
         window_tokens: cfg.window_tokens,
         window_stride: cfg.window_stride,
         windows_evaluated: spans.len(),
-        used_resident_gpu: used_gpu,
+        used_resident_gpu: all_gpu,
+        window_devices,
+        windows_on_accelerator,
+        windows_on_cpu,
+        decision_head_device: "cpu",
         probes,
     })
 }
@@ -455,6 +488,11 @@ pub(crate) fn evaluate_and_aggregate_decision_probes(
         "window_tokens": batch.window_tokens,
         "window_stride": batch.window_stride,
         "windows_evaluated": batch.windows_evaluated,
+        "windows_on_accelerator": batch.windows_on_accelerator,
+        "windows_on_cpu": batch.windows_on_cpu,
+        "window_devices": batch.window_devices,
+        "decision_head_device": batch.decision_head_device,
+        "used_resident_gpu": batch.used_resident_gpu,
         "probes_evaluated": probes_evaluated,
         "threat_triggered": threat_triggered,
         "peak_window_index": chosen_probe.window_index,

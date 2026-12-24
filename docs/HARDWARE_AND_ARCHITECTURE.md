@@ -4,7 +4,7 @@
 
 ## 1. Hardware Support Matrix
 
-Tensvode uses **zero-SDK compilation**: the entire Rust workspace compiles cleanly on any host with `--no-default-features`, and GPU runtimes are loaded dynamically at runtime (`libcuda.so`/`libnvrtc.so` on Linux, `objc2-metal` on macOS/iOS). See [CAPABILITIES.json](CAPABILITIES.json) (`tv-train capabilities --json`) for the exact machine-readable verification status of every operation.
+Tensvode uses **zero-SDK compilation**: the entire Rust workspace compiles cleanly on any host with `--no-default-features`, and GPU runtimes are loaded dynamically at runtime (`libcuda.so`/`libnvrtc.so` on NVIDIA Linux, `libamdhip64.so`/`libhiprtc.so` on AMD ROCm Linux, `objc2-metal` on macOS/iOS). See [CAPABILITIES.json](CAPABILITIES.json) (`tv-train capabilities --json`) for the exact machine-readable verification status of every operation.
 
 ### Hardware-Verified Backends
 
@@ -19,7 +19,7 @@ Tensvode uses **zero-SDK compilation**: the entire Rust workspace compiles clean
 | Platform / Backend | Build Flag / Crate | Runtime Binding | Status | Scope & Limitations |
 | :--- | :---: | :--- | :---: | :--- |
 | **C11 FFI, iOS & Android JNI** | `engine-ffi`, `engine-ios`, `engine-android` | Generational 64-bit `TvHandle`, Jetsam / `onTrimMemory`, JNI | **ABI & Host Unit-Verified** | Cross-compiles and passes host ABI/lifecycle tests; no prebuilt mobile SDK packages or physical phone benchmarks yet |
-| **AMD ROCm / HIP** | `backend-rocm` | Dynamic `libamdhip64.so` | **Compile / Dynamic-Load Skeleton** | Zero-SDK dynamic loader and RDNA/CDNA/Strix Halo kernel planners; fails closed on missing driver; not hardware-benchmarked |
+| **AMD ROCm / HIP (`gfx942`, `gfx1201`, `gfx1151`)** | `--features "cpu rocm"` (`"cpu cuda rocm"` on Linux `x86_64` releases) | Dynamic `libamdhip64.so`, `libhiprtc.so`, `/dev/kfd` | **Host, Mock-ABI & Oracle-Verified (Live GPU Pending)** | Zero-SDK `dlopen` HIP + HIPRTC module loader with content-addressed HSACO caching, RAII stream/event/memory guards, dense `FP32`/`BF16`/`FP16` MatMul & RMSNorm, `tv.sym_int4_v1` (`G=32` W4A16 GEMV/GEMM/`table.gather`), standalone `tv.nf4_v1` (`36 B`/64-weight decode/GEMV/GEMM), and `TVQPACK` v5 `Group32Q4`/`Group32Q2` fused `Inkling-2` MoE causal inference across `--execution resident\|streamed\|hybrid`. Supports CDNA 3 Wave64 (`gfx942` Instinct MI300X 192 GB resident), RDNA 4 Wave32 (`gfx1201` Radeon AI PRO R9700 32 GB resident vs RX 9070 XT 16 GB layer-streamed DMA), and Strix Halo UMA (`gfx1151` Ryzen AI Max+ 395 explicit copy and `hipHostMallocMapped` zero-copy). Mock/simulated drivers and driverless hosts fail closed and cannot emit `hardware_measured` receipts; live physical AMD GPU execution (`scripts/verify_rocm.py`), ROCm post-training (`tv-train`), and multi-GPU ROCm collectives are not hardware-verified yet. |
 | **Huawei Ascend CANN** | `--features "cpu cann"` (`cann-core`) | Dynamic `libascendcl.so`, `libhccl.so` | **Compile / Dynamic-Load Skeleton** | Zero-SDK dynamic loader and Ascend C tiling planners; fails closed on driverless hosts; not hardware-benchmarked |
 | **Intel Level Zero / XMX** | `backend-intel` | Dynamic `libze_loader.so.1` | **Compile / Dynamic-Load Skeleton** | Zero-SDK dynamic loader and Xe/XMX dispatch contracts; strictly fails closed (`Unsupported`) when symbols are absent; not hardware-benchmarked |
 | **Vulkan 1.3 SPIR-V & WebGPU (WGSL)** | `backend-vulkan`, `backend-wgpu` | Zero-SDK SPIR-V 1.6 / WGSL | **Compile / Contract Skeleton** | SPIR-V validation, ICD probing, and WebGPU buffer-limit contracts; not wired into production LLM serving |
@@ -75,6 +75,7 @@ Every commit is verified by automated checks across Linux (Zero-SDK), macOS (App
 ```sh
 python3 scripts/check_source_limits.py        # File size (< 2,000 lines) and LF line-ending checks
 python3 scripts/check_dep_dag.py --self-test  # Acyclic workspace dependency DAG check (228 crates)
+python3 scripts/verify_rocm.py --self-test    # ROCm outer receipt schema, format oracles & negative-receipt checks
 cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
 cargo test --workspace --locked --no-default-features
 ```

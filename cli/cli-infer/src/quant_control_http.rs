@@ -21,18 +21,21 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_core_types::IsolationDomainId;
+use tensvode_engine_sdk::{ModelIdentityReceipt, SdModelLoadPlan};
 use tensvode_quant_ir::{CanonicalEncoder, Digest, PinnedQuantSnapshot, validate_no_host_path};
 use tensvode_runtime_lifecycle::{
     ActiveSnapshotLease, BadPageCircuitBreakerConfig, QuantHotSwapManager, QuantStageToken,
 };
 
 use crate::openai_serve::{
-    JsonValue, ServerState, parse_json, write_http_response, write_json_error, write_json_string,
+    JsonValue, LiveSnapshotPayload, ServeBackend, ServerState, parse_json, write_http_response,
+    write_json_error, write_json_string,
 };
 use crate::quant_control_verifier::reject_host_paths_in_json;
 pub use crate::quant_control_verifier::{
@@ -78,12 +81,32 @@ struct IdempotentResponse {
     body: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RegisteredArtifactSource {
+    pub(crate) package_dir: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+pub(crate) struct StagedQuantCandidate {
+    pub(crate) artifact_id: String,
+    pub(crate) package_dir: Option<PathBuf>,
+    pub(crate) pre_staged: Option<(
+        Arc<ServeBackend>,
+        ModelIdentityReceipt,
+        Option<SdModelLoadPlan>,
+    )>,
+}
+
 struct QuantTenantState {
     isolation_domain_id: IsolationDomainId,
     manager: Arc<QuantHotSwapManager>,
     artifacts: BTreeMap<String, QuantTenantArtifact>,
+    artifact_sources: BTreeMap<String, RegisteredArtifactSource>,
     plans: BTreeMap<String, QuantSimulatedPlan>,
     stage_tokens: BTreeMap<String, QuantStageToken>,
+    staged_candidates: BTreeMap<String, StagedQuantCandidate>,
+    committed_payloads: BTreeMap<Digest, Arc<LiveSnapshotPayload>>,
+    previous_active_binding: Option<Digest>,
     idempotency: BTreeMap<(String, String), IdempotentResponse>,
 }
 
@@ -203,6 +226,25 @@ impl LiveQuantControlPlane {
         initial_plan_id: Digest,
         cb_cfg: BadPageCircuitBreakerConfig,
     ) -> CoreResult<Arc<QuantHotSwapManager>> {
+        self.register_tenant_domain_with_package_dir(
+            isolation_domain,
+            initial_artifact,
+            initial_plan_id,
+            cb_cfg,
+            None,
+        )
+    }
+
+    /// Registers a tenant isolation domain with an optional server-verified local `package_dir`
+    /// for real candidate/rollback backend binding (`D15` / `F12-2`).
+    pub fn register_tenant_domain_with_package_dir(
+        &self,
+        isolation_domain: &str,
+        initial_artifact: QuantTenantArtifact,
+        initial_plan_id: Digest,
+        cb_cfg: BadPageCircuitBreakerConfig,
+        package_dir: Option<PathBuf>,
+    ) -> CoreResult<Arc<QuantHotSwapManager>> {
         validate_no_host_path("isolation_domain", isolation_domain)?;
         validate_no_host_path("artifact_id", &initial_artifact.artifact_id)?;
         let init_snap = PinnedQuantSnapshot::new(
@@ -217,6 +259,11 @@ impl LiveQuantControlPlane {
         )?);
         let domain_id = derive_quant_isolation_domain_id(isolation_domain);
         let mut artifacts = BTreeMap::new();
+        let mut artifact_sources = BTreeMap::new();
+        artifact_sources.insert(
+            initial_artifact.artifact_id.clone(),
+            RegisteredArtifactSource { package_dir },
+        );
         artifacts.insert(initial_artifact.artifact_id.clone(), initial_artifact);
         let mut guard = self.tenants.write().map_err(|_| {
             CoreError::quant(
@@ -231,8 +278,12 @@ impl LiveQuantControlPlane {
                 isolation_domain_id: domain_id,
                 manager: Arc::clone(&manager),
                 artifacts,
+                artifact_sources,
                 plans: BTreeMap::new(),
                 stage_tokens: BTreeMap::new(),
+                staged_candidates: BTreeMap::new(),
+                committed_payloads: BTreeMap::new(),
+                previous_active_binding: None,
                 idempotency: BTreeMap::new(),
             },
         );
@@ -244,6 +295,65 @@ impl LiveQuantControlPlane {
         &self,
         isolation_domain: &str,
         artifact: QuantTenantArtifact,
+    ) -> CoreResult<()> {
+        self.register_tenant_artifact_internal(isolation_domain, artifact, None)
+    }
+
+    /// Registers an additional server-verified receipt-backed artifact bound to a verified local
+    /// `package_dir` on disk (`D15` / `F12-2`).
+    pub fn register_tenant_artifact_with_package_dir(
+        &self,
+        isolation_domain: &str,
+        artifact: QuantTenantArtifact,
+        package_dir: PathBuf,
+    ) -> CoreResult<()> {
+        self.register_tenant_artifact_internal(isolation_domain, artifact, Some(package_dir))
+    }
+
+    /// Binds or updates the server-verified local `package_dir` for an existing registered artifact.
+    pub fn bind_tenant_artifact_package_dir(
+        &self,
+        isolation_domain: &str,
+        artifact_id: &str,
+        package_dir: PathBuf,
+    ) -> CoreResult<()> {
+        validate_no_host_path("isolation_domain", isolation_domain)?;
+        validate_no_host_path("artifact_id", artifact_id)?;
+        let mut guard = self.tenants.write().map_err(|_| {
+            CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "LiveQuantControlPlane::bind_tenant_artifact_package_dir",
+                "tenants lock poisoned",
+            )
+        })?;
+        let tenant = guard.get_mut(isolation_domain).ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::DomainMismatch,
+                "LiveQuantControlPlane::bind_tenant_artifact_package_dir",
+                format!("unregistered tenant `{isolation_domain}`"),
+            )
+        })?;
+        if !tenant.artifacts.contains_key(artifact_id) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "LiveQuantControlPlane::bind_tenant_artifact_package_dir",
+                format!("unregistered artifact `{artifact_id}` in tenant `{isolation_domain}`"),
+            ));
+        }
+        tenant.artifact_sources.insert(
+            artifact_id.to_string(),
+            RegisteredArtifactSource {
+                package_dir: Some(package_dir),
+            },
+        );
+        Ok(())
+    }
+
+    fn register_tenant_artifact_internal(
+        &self,
+        isolation_domain: &str,
+        artifact: QuantTenantArtifact,
+        package_dir: Option<PathBuf>,
     ) -> CoreResult<()> {
         validate_no_host_path("isolation_domain", isolation_domain)?;
         validate_no_host_path("artifact_id", &artifact.artifact_id)?;
@@ -261,10 +371,36 @@ impl LiveQuantControlPlane {
                 format!("unregistered tenant `{isolation_domain}`"),
             )
         })?;
+        tenant.artifact_sources.insert(
+            artifact.artifact_id.clone(),
+            RegisteredArtifactSource { package_dir },
+        );
         tenant
             .artifacts
             .insert(artifact.artifact_id.clone(), artifact);
         Ok(())
+    }
+
+    pub(crate) fn seed_default_active_payload(
+        &self,
+        model_path: Option<PathBuf>,
+        payload: Arc<LiveSnapshotPayload>,
+    ) {
+        if let Ok(mut guard) = self.tenants.write()
+            && let Some(default_tenant) = guard.get_mut("default")
+            && let Ok(snap) = default_tenant.manager.active_snapshot()
+        {
+            default_tenant
+                .committed_payloads
+                .insert(snap.binding_id, payload);
+            if let Some(mp) = model_path {
+                for src in default_tenant.artifact_sources.values_mut() {
+                    if src.package_dir.is_none() {
+                        src.package_dir = Some(mp.clone());
+                    }
+                }
+            }
+        }
     }
 
     /// Acquires a per-request [`ActiveSnapshotLease`] pinning the tenant's active quant generation
@@ -884,3 +1020,469 @@ fn handle_plans(
 #[cfg(test)]
 #[path = "quant_control_http_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod d15_f12_2_real_binding_tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::thread;
+
+    use ed25519_dalek::SigningKey;
+    use tensvode_engine_sdk::{
+        Qwen4GenerateOptions, compute_model_identity_receipt, load_local_model_engine,
+    };
+    use tensvode_quant_ir::Digest;
+    use tensvode_runtime_lifecycle::BadPageCircuitBreakerConfig;
+
+    use super::*;
+    use crate::openai_serve::{ServeBackend, ServerState, ext, parse_json, serve_on_listener};
+
+    fn build_min_safetensors(tensors: &[(&str, &[usize], &[f32])]) -> Vec<u8> {
+        let mut hdr = Vec::with_capacity(tensors.len());
+        let mut body = Vec::new();
+        for (name, shape, data) in tensors {
+            let start = body.len();
+            for &v in *data {
+                body.extend_from_slice(&v.to_le_bytes());
+            }
+            let end = body.len();
+            let dims = shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            hdr.push(format!(
+                r#""{name}":{{"dtype":"F32","shape":[{dims}],"data_offsets":[{start},{end}]}}"#
+            ));
+        }
+        let h = format!("{{{}}}", hdr.join(","));
+        let mut out = Vec::with_capacity(8 + h.len() + body.len());
+        out.extend_from_slice(&(h.len() as u64).to_le_bytes());
+        out.extend_from_slice(h.as_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn write_tiny_hf_1m_variant(dir: &Path, favored_token: usize) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen2","num_hidden_layers":1,"hidden_size":8,"num_attention_heads":2,"num_key_value_heads":1,"intermediate_size":12,"vocab_size":16,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"max_position_embeddings":1048576}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tokenizer.json"),
+            r#"{"version":"1.0","added_tokens":[{"id":14,"content":"<|im_start|>","special":true},{"id":15,"content":"<|im_end|>","special":true}],"model":{"type":"BPE","vocab":{"S":0,"E":1,"C":2,"\u0120":3,"k":4,"e":5,"y":6,"SE":7,"SEC":8,"\u0120k":9,"\u0120ke":10,"\u0120key":11,"A":12,"B":13},"merges":["S E","SE C","\u0120 k","\u0120k e","\u0120ke y"]}}"#,
+        )
+        .unwrap();
+        let fill = |n: usize, s: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 7 + 3) % 13) as f32 - 6.0) * s)
+                .collect()
+        };
+        let ones = vec![1.0_f32; 8];
+        let mut embed = vec![0.1_f32; 16 * 8];
+        for r in 0..16 {
+            embed[r * 8] = 1.0;
+        }
+        let mut lm_head = vec![-2.0_f32; 16 * 8];
+        for d in 0..8 {
+            lm_head[favored_token * 8 + d] = 12.0;
+        }
+        let zeros64 = vec![0.0_f32; 64];
+        let zeros32 = vec![0.0_f32; 32];
+        let zeros96 = vec![0.0_f32; 96];
+        let st = build_min_safetensors(&[
+            ("model.embed_tokens.weight", &[16, 8], &embed),
+            ("model.layers.0.input_layernorm.weight", &[8], &ones),
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                &[8, 8],
+                &fill(64, 0.01),
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.weight",
+                &[4, 8],
+                &fill(32, 0.01),
+            ),
+            ("model.layers.0.self_attn.v_proj.weight", &[4, 8], &zeros32),
+            ("model.layers.0.self_attn.q_proj.bias", &[8], &[0.0_f32; 8]),
+            ("model.layers.0.self_attn.k_proj.bias", &[4], &[0.0_f32; 4]),
+            ("model.layers.0.self_attn.v_proj.bias", &[4], &[0.0_f32; 4]),
+            ("model.layers.0.self_attn.o_proj.weight", &[8, 8], &zeros64),
+            (
+                "model.layers.0.post_attention_layernorm.weight",
+                &[8],
+                &ones,
+            ),
+            ("model.layers.0.mlp.gate_proj.weight", &[12, 8], &zeros96),
+            ("model.layers.0.mlp.up_proj.weight", &[12, 8], &zeros96),
+            ("model.layers.0.mlp.down_proj.weight", &[8, 12], &zeros96),
+            ("model.norm.weight", &[8], &ones),
+            ("lm_head.weight", &[16, 8], &lm_head),
+        ]);
+        std::fs::write(dir.join("model.safetensors"), st).unwrap();
+    }
+
+    fn call_once(
+        state: &Arc<ServerState>,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = Arc::clone(state);
+        let srv = thread::spawn(move || {
+            let _ = serve_on_listener(&listener, st, Some(1));
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        client.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        srv.join().unwrap();
+        let code = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let b = resp
+            .split_once("\r\n\r\n")
+            .map_or("", |(_, x)| x)
+            .to_string();
+        (code, b)
+    }
+
+    #[test]
+    fn f12_2_quant_activate_and_rollback_bind_real_candidate_weights_and_propagate_tamper_errors() {
+        let root = std::env::temp_dir().join(format!("tv_d15_f12_2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pkg_a = root.join("pkg_a");
+        let pkg_b = root.join("pkg_b");
+        write_tiny_hf_1m_variant(&pkg_a, 12); // token 12 -> "A"
+        write_tiny_hf_1m_variant(&pkg_b, 13); // token 13 -> "B"
+
+        let eng_a = load_local_model_engine(&pkg_a).unwrap();
+        let rcpt_a =
+            compute_model_identity_receipt(Some(&pkg_a), "tiny-ab", "tier0-cpu", None, None)
+                .unwrap();
+        let state = Arc::new(ServerState::new_state(
+            "tiny-ab".to_string(),
+            Some(pkg_a.clone()),
+            ServeBackend::Tier0(Box::new(eng_a)),
+            rcpt_a,
+            ext::PdRuntimeTracker::disabled(),
+        ));
+
+        let out_a = state
+            .generate_batched_or_single("SEC", &[], &Qwen4GenerateOptions::new(3, 0.0), 1)
+            .unwrap()
+            .text;
+        assert!(
+            out_a.contains('A'),
+            "expected pkg_a to emit A, got {out_a:?}"
+        );
+        let plan_a_id = state.active_sd_load_plan().unwrap().plan_id;
+
+        let sk_stage = SigningKey::from_bytes(&[0x41; 32]);
+        let sk_act = SigningKey::from_bytes(&[0x42; 32]);
+        let sk_rb = SigningKey::from_bytes(&[0x43; 32]);
+        let now = 1_800_000_000_u64;
+        state
+            .quant_control
+            .verifier
+            .register_trusted_pubkey(
+                QuantTicketDomain::Stage,
+                "k-stg",
+                "ed25519",
+                sk_stage.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        state
+            .quant_control
+            .verifier
+            .register_trusted_pubkey(
+                QuantTicketDomain::Activate,
+                "k-act",
+                "ed25519",
+                sk_act.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        state
+            .quant_control
+            .verifier
+            .register_trusted_pubkey(
+                QuantTicketDomain::Rollback,
+                "k-rb",
+                "ed25519",
+                sk_rb.verifying_key().to_bytes(),
+            )
+            .unwrap();
+        state
+            .quant_control
+            .verifier
+            .set_clock_override_unix(Some(now));
+
+        let graph = Digest::hash_domain("f12_2_graph", b"tiny-ab");
+        let bind_a = Digest::hash_domain("f12_2_bind", b"pkg-a");
+        let bind_b = Digest::hash_domain("f12_2_bind", b"pkg-b");
+        let init_plan = Digest::hash_domain("f12_2_plan", b"plan-a");
+
+        let mgr = state
+            .quant_control
+            .register_tenant_domain_with_package_dir(
+                "tenant-real",
+                QuantTenantArtifact {
+                    artifact_id: "art-a".to_string(),
+                    model_id: "tiny-ab".to_string(),
+                    variant_id: "v0".to_string(),
+                    format_label: "tv.sym_int4_v1".to_string(),
+                    backend_label: "tier0-cpu".to_string(),
+                    graph_id: graph,
+                    binding_id: bind_a,
+                    receipt_digest: Digest::hash_domain("rcpt", b"a"),
+                    weights_bytes: 16 * 1024,
+                    kv_bytes_per_token: 64,
+                },
+                init_plan,
+                BadPageCircuitBreakerConfig::default(),
+                Some(pkg_a.clone()),
+            )
+            .unwrap();
+        state
+            .quant_control
+            .register_tenant_artifact_with_package_dir(
+                "tenant-real",
+                QuantTenantArtifact {
+                    artifact_id: "art-b".to_string(),
+                    model_id: "tiny-ab".to_string(),
+                    variant_id: "v1".to_string(),
+                    format_label: "tv.sym_int4_v1".to_string(),
+                    backend_label: "tier0-cpu".to_string(),
+                    graph_id: graph,
+                    binding_id: bind_b,
+                    receipt_digest: Digest::hash_domain("rcpt", b"b"),
+                    weights_bytes: 16 * 1024,
+                    kv_bytes_per_token: 64,
+                },
+                pkg_b.clone(),
+            )
+            .unwrap();
+
+        let hdrs = &[
+            ("X-Tensvode-Isolation-Domain", "tenant-real"),
+            ("X-Tensvode-Role", "ops"),
+        ];
+
+        // 1. Stage `art-b` -> pre-opens pkg_b and sets staged_load_plan WITHOUT altering active_load_plan or active output!
+        let stg_t = sign_quant_control_ticket(
+            &sk_stage,
+            QuantTicketDomain::Stage,
+            "k-stg",
+            "ops",
+            "tenant-real",
+            "art-b",
+            "n-stg-1",
+            now - 5,
+            now + 300,
+        );
+        let (c_stg, b_stg) = call_once(
+            &state,
+            "POST",
+            "/v1/quant/stages",
+            hdrs,
+            &format!(
+                r#"{{"artifact_id":"art-b","active_bytes":16384,"staged_bytes":16384,"shared_bytes":0,"scratch_bytes":4096,"reserve_bytes":4096,"ceiling_bytes":1048576,"warmup_probe_ok":true,"ticket":{}}}"#,
+                stg_t.to_json_string().unwrap()
+            ),
+        );
+        assert_eq!(c_stg, 200, "{b_stg}");
+        let tok = parse_json(&b_stg)
+            .unwrap()
+            .get("stage_token")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(state.active_sd_load_plan().unwrap().plan_id, plan_a_id);
+        assert!(state.staged_sd_load_plan().is_some());
+        assert_eq!(
+            state
+                .generate_batched_or_single("SEC", &[], &Qwen4GenerateOptions::new(3, 0.0), 2)
+                .unwrap()
+                .text,
+            out_a
+        );
+
+        // 2. Negative control: tamper `pkg_b` on disk BEFORE activate -> activate MUST fail closed (422)
+        //    AND leave BOTH control-plane `mgr.current_generation()` (0) and data-plane active weights untouched!
+        let b_st_path = pkg_b.join("model.safetensors");
+        let clean_b = std::fs::read(&b_st_path).unwrap();
+        let mut bad_b = clean_b.clone();
+        let b_last = bad_b.len() - 1;
+        bad_b[b_last] ^= 0x3F;
+        std::fs::write(&b_st_path, &bad_b).unwrap();
+
+        let act_t_bad = sign_quant_control_ticket(
+            &sk_act,
+            QuantTicketDomain::Activate,
+            "k-act",
+            "ops",
+            "tenant-real",
+            &tok,
+            "n-act-tampered",
+            now - 5,
+            now + 300,
+        );
+        let (c_act_bad, resp_act_bad) = call_once(
+            &state,
+            "POST",
+            "/v1/quant/activate",
+            hdrs,
+            &format!(
+                r#"{{"expected_generation":0,"stage_token":"{tok}","idempotency_key":"idem-bad-b","ticket":{}}}"#,
+                act_t_bad.to_json_string().unwrap()
+            ),
+        );
+        assert_eq!(c_act_bad, 422, "{resp_act_bad}");
+        assert_eq!(
+            mgr.current_generation(),
+            0,
+            "control-plane generation MUST NOT advance when data-plane candidate verification fails"
+        );
+        assert_eq!(state.active_sd_load_plan().unwrap().plan_id, plan_a_id);
+        assert_eq!(
+            state
+                .generate_batched_or_single("SEC", &[], &Qwen4GenerateOptions::new(3, 0.0), 3)
+                .unwrap()
+                .text,
+            out_a
+        );
+        std::fs::write(&b_st_path, &clean_b).unwrap();
+
+        // 3. Clean activate -> control plane advances to gen 1 AND data plane switches to real `pkg_b` weights!
+        let act_t_ok = sign_quant_control_ticket(
+            &sk_act,
+            QuantTicketDomain::Activate,
+            "k-act",
+            "ops",
+            "tenant-real",
+            &tok,
+            "n-act-ok",
+            now - 5,
+            now + 300,
+        );
+        let (c_act_ok, resp_act_ok) = call_once(
+            &state,
+            "POST",
+            "/v1/quant/activate",
+            hdrs,
+            &format!(
+                r#"{{"expected_generation":0,"stage_token":"{tok}","idempotency_key":"idem-ok-b","ticket":{}}}"#,
+                act_t_ok.to_json_string().unwrap()
+            ),
+        );
+        assert_eq!(c_act_ok, 200, "{resp_act_ok}");
+        assert_eq!(mgr.current_generation(), 1);
+        let out_b = state
+            .generate_batched_or_single("SEC", &[], &Qwen4GenerateOptions::new(3, 0.0), 4)
+            .unwrap()
+            .text;
+        assert_ne!(out_b, out_a, "activated pkg_b MUST run real pkg_b weights");
+        assert!(
+            out_b.contains('B'),
+            "expected pkg_b to emit B, got {out_b:?}"
+        );
+        assert_eq!(state.active_sd_load_plan().unwrap().source, "tv.hot_swap");
+        assert!(state.staged_sd_load_plan().is_none());
+
+        // 4. Negative control: tamper `pkg_a` on disk BEFORE rollback -> rollback MUST propagate error (422)
+        //    instead of silently discarding it, keeping control plane at gen 1 and data plane on `pkg_b`!
+        let a_st_path = pkg_a.join("model.safetensors");
+        let clean_a = std::fs::read(&a_st_path).unwrap();
+        let mut bad_a = clean_a.clone();
+        let a_last = bad_a.len() - 1;
+        bad_a[a_last] ^= 0x7A;
+        std::fs::write(&a_st_path, &bad_a).unwrap();
+
+        let rb_t_bad = sign_quant_control_ticket(
+            &sk_rb,
+            QuantTicketDomain::Rollback,
+            "k-rb",
+            "ops",
+            "tenant-real",
+            "gen:1",
+            "n-rb-tampered",
+            now - 5,
+            now + 300,
+        );
+        let (c_rb_bad, resp_rb_bad) = call_once(
+            &state,
+            "POST",
+            "/v1/quant/rollback",
+            hdrs,
+            &format!(
+                r#"{{"expected_generation":1,"idempotency_key":"idem-rb-bad","ticket":{}}}"#,
+                rb_t_bad.to_json_string().unwrap()
+            ),
+        );
+        assert_eq!(c_rb_bad, 422, "{resp_rb_bad}");
+        assert_eq!(mgr.current_generation(), 1);
+        assert_eq!(
+            state
+                .generate_batched_or_single("SEC", &[], &Qwen4GenerateOptions::new(3, 0.0), 5)
+                .unwrap()
+                .text,
+            out_b
+        );
+        std::fs::write(&a_st_path, &clean_a).unwrap();
+
+        // 5. Clean rollback -> HTTP 200, control plane at gen 2, data plane restored to `pkg_a` + `tv.rollback`!
+        let rb_t_ok = sign_quant_control_ticket(
+            &sk_rb,
+            QuantTicketDomain::Rollback,
+            "k-rb",
+            "ops",
+            "tenant-real",
+            "gen:1",
+            "n-rb-ok",
+            now - 5,
+            now + 300,
+        );
+        let (c_rb_ok, resp_rb_ok) = call_once(
+            &state,
+            "POST",
+            "/v1/quant/rollback",
+            hdrs,
+            &format!(
+                r#"{{"expected_generation":1,"idempotency_key":"idem-rb-ok","ticket":{}}}"#,
+                rb_t_ok.to_json_string().unwrap()
+            ),
+        );
+        assert_eq!(c_rb_ok, 200, "{resp_rb_ok}");
+        assert_eq!(mgr.current_generation(), 2);
+        assert_eq!(
+            state
+                .generate_batched_or_single("SEC", &[], &Qwen4GenerateOptions::new(3, 0.0), 6)
+                .unwrap()
+                .text,
+            out_a
+        );
+        assert_eq!(state.active_sd_load_plan().unwrap().source, "tv.rollback");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

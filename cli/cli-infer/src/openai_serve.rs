@@ -725,6 +725,7 @@ pub mod continuous_batch;
 pub(crate) mod ext;
 #[path = "serve_hotswap_http.rs"]
 mod hotswap_http;
+pub(crate) use hotswap_http::LiveSnapshotPayload;
 #[path = "serve_identity.rs"]
 mod identity;
 #[path = "serve_route_admission.rs"]
@@ -749,6 +750,7 @@ mod serve_voice_ext;
 pub(crate) struct ServerState {
     model_id: String,
     model_path: Option<PathBuf>,
+    pub(crate) execution_config: tensvode_engine_sdk::RequestedExecutionConfig,
     hotswap: hotswap_http::LiveHotSwapRuntime,
     compose_hotswap: compose_http::LiveComposeHotSwap,
     component_jobs: component_http::ComponentJobStore,
@@ -1115,7 +1117,43 @@ fn handle_connection(
             let body = state.active_payload().receipt.to_json_string();
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
-        ("GET", "/v1/tensvode/load-plan") => match state.active_sd_load_plan() {
+        ("GET", "/v1/tensvode/load-plan") => {
+            let selected = match req.query.as_deref() {
+                Some(q) if q.split('&').any(|kv| kv == "scope=active") => {
+                    state.active_sd_load_plan()
+                }
+                Some(q) if q.split('&').any(|kv| kv == "scope=staged") => {
+                    state.staged_sd_load_plan()
+                }
+                _ => state.last_emitted_sd_load_plan(),
+            };
+            match selected {
+                Some(plan) => match plan.to_json_string() {
+                    Ok(body) => write_http_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                    ),
+                    Err(e) => write_json_error(
+                        &mut stream,
+                        500,
+                        "Internal Server Error",
+                        &e.to_string(),
+                        "load_plan_error",
+                    ),
+                },
+                None => write_json_error(
+                    &mut stream,
+                    422,
+                    "Unprocessable Entity",
+                    "built-in demo model has no on-disk model load plan; start `tv serve --model <path>`",
+                    "load_plan_unavailable",
+                ),
+            }
+        }
+        ("GET", "/v1/tensvode/load-plan/active") => match state.active_sd_load_plan() {
             Some(plan) => match plan.to_json_string() {
                 Ok(body) => {
                     write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())
@@ -1132,8 +1170,29 @@ fn handle_connection(
                 &mut stream,
                 422,
                 "Unprocessable Entity",
-                "built-in demo model has no on-disk model load plan; start `tv serve --model <path>`",
+                "no active on-disk model load plan available",
                 "load_plan_unavailable",
+            ),
+        },
+        ("GET", "/v1/tensvode/load-plan/staged") => match state.staged_sd_load_plan() {
+            Some(plan) => match plan.to_json_string() {
+                Ok(body) => {
+                    write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes())
+                }
+                Err(e) => write_json_error(
+                    &mut stream,
+                    500,
+                    "Internal Server Error",
+                    &e.to_string(),
+                    "load_plan_error",
+                ),
+            },
+            None => write_json_error(
+                &mut stream,
+                404,
+                "Not Found",
+                "no candidate model load plan currently staged",
+                "staged_load_plan_unavailable",
             ),
         },
         ("POST", "/v1/chat/completions") => {
@@ -1234,6 +1293,48 @@ pub use serve_security::{
     ServeAccessMode, ServeSecurityConfig, constant_time_eq, generate_api_key,
 };
 
+std::thread_local! {
+    static SCOPED_EXECUTION_CONFIG: std::cell::Cell<tensvode_engine_sdk::RequestedExecutionConfig> =
+        std::cell::Cell::new(tensvode_engine_sdk::RequestedExecutionConfig::default());
+}
+
+/// Returns the thread-scoped [`tensvode_engine_sdk::RequestedExecutionConfig`] (defaulting to
+/// `Auto` / ordinal `0` / `Resident`).
+#[must_use]
+pub fn current_scoped_execution_config() -> tensvode_engine_sdk::RequestedExecutionConfig {
+    SCOPED_EXECUTION_CONFIG.with(std::cell::Cell::get)
+}
+
+/// Executes `f` under an explicit scoped [`tensvode_engine_sdk::RequestedExecutionConfig`],
+/// restoring the prior thread-local value even on early error return.
+pub fn with_scoped_execution_config<T>(
+    cfg: tensvode_engine_sdk::RequestedExecutionConfig,
+    f: impl FnOnce() -> CoreResult<T>,
+) -> CoreResult<T> {
+    struct RestoreGuard(tensvode_engine_sdk::RequestedExecutionConfig);
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            SCOPED_EXECUTION_CONFIG.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SCOPED_EXECUTION_CONFIG.with(|c| c.replace(cfg));
+    let _guard = RestoreGuard(prev);
+    f()
+}
+
+impl ServeRuntimeOptions {
+    /// Starts `tv serve` enforcing an explicit [`tensvode_engine_sdk::RequestedExecutionConfig`] (`D14`).
+    pub fn run_with_execution(
+        self,
+        model_dir: Option<&Path>,
+        host: &str,
+        port: u16,
+        execution_config: tensvode_engine_sdk::RequestedExecutionConfig,
+    ) -> CoreResult<String> {
+        run_cli_serve_with_runtime_and_execution(model_dir, host, port, self, execution_config)
+    }
+}
+
 /// Starts the OpenAI-compatible HTTP/1.1 server on `http://{host}:{port}` with one resident
 /// model engine across all requests for automatic multi-turn prefix cache reuse.
 pub fn run_cli_serve_with_options(
@@ -1270,9 +1371,24 @@ pub fn run_cli_serve_with_runtime(
     port: u16,
     opts: ServeRuntimeOptions,
 ) -> CoreResult<String> {
+    let cfg = current_scoped_execution_config();
+    run_cli_serve_with_runtime_and_execution(model_dir, host, port, opts, cfg)
+}
+
+/// Starts the OpenAI-compatible HTTP/1.1 server enforcing an explicit
+/// [`tensvode_engine_sdk::RequestedExecutionConfig`] (`--backend`, `--device`, `--execution`)
+/// fail-closed without silent CPU fallback (`D14`).
+pub fn run_cli_serve_with_runtime_and_execution(
+    model_dir: Option<&Path>,
+    host: &str,
+    port: u16,
+    opts: ServeRuntimeOptions,
+    execution_config: tensvode_engine_sdk::RequestedExecutionConfig,
+) -> CoreResult<String> {
     if host.trim().is_empty() {
         return Err(CoreError::Config("expected non-empty --host value"));
     }
+    crate::validate_requested_execution_config(&execution_config)?;
     opts.realtime.validate()?;
     #[cfg(not(feature = "quic"))]
     if opts.realtime.enable_quic || opts.realtime.enable_webtransport {
@@ -1282,64 +1398,73 @@ pub fn run_cli_serve_with_runtime(
             "QUIC/WebTransport requested but binary was compiled without `--features quic`",
         ));
     }
-    let t_load = Instant::now();
-    let (model_id, backend, receipt) = identity::load_serve_backend_and_receipt(model_dir, &opts)?;
-    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    with_scoped_execution_config(execution_config, || {
+        let t_load = Instant::now();
+        let (model_id, backend, receipt) =
+            identity::load_serve_backend_and_receipt(model_dir, &opts)?;
+        if model_dir.is_some() {
+            crate::verify_loaded_backend_matches_policy(
+                backend.backend_label(),
+                &execution_config,
+            )?;
+        }
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
-    let listener = TcpListener::bind((host, port))
-        .map_err(|e| CoreError::IoError(format!("failed to bind {host}:{port}: {e}")))?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|e| CoreError::IoError(e.to_string()))?;
-    let security = Arc::new(serve_security::ServeSecurityConfig::from_runtime_options(
-        host,
-        local_addr.port(),
-        &opts,
-    )?);
-    eprintln!(
-        "{}",
-        identity::format_startup_banner(local_addr, &receipt, load_ms)
-    );
-    if security.api_key_auto_generated {
-        if let Some(ref key) = security.api_key {
+        let listener = TcpListener::bind((host, port))
+            .map_err(|e| CoreError::IoError(format!("failed to bind {host}:{port}: {e}")))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| CoreError::IoError(e.to_string()))?;
+        let security = Arc::new(serve_security::ServeSecurityConfig::from_runtime_options(
+            host,
+            local_addr.port(),
+            &opts,
+        )?);
+        eprintln!(
+            "{}",
+            identity::format_startup_banner(local_addr, &receipt, load_ms)
+        );
+        if security.api_key_auto_generated {
+            if let Some(ref key) = security.api_key {
+                eprintln!(
+                    "tensvode LAN access enabled | generated 128-bit API key (Authorization: Bearer / x-api-key): {key}"
+                );
+            }
+        }
+
+        let pd = ext::PdRuntimeTracker::from_options(&opts.pd)?;
+        let state = Arc::new(ServerState::try_new_state_with_jev(
+            model_id,
+            model_dir.map(Path::to_path_buf),
+            backend,
+            receipt,
+            pd,
+            opts.jev_head_path.as_deref(),
+            opts.effective_allow_builtin_jev(),
+        )?);
+        state
+            .realtime
+            .configure(local_addr.port(), &opts.realtime)?;
+        #[cfg(feature = "quic")]
+        let _quic_handle = serve_realtime_bridge::start_quic_if_enabled(
+            host,
+            local_addr.port(),
+            &opts,
+            &security,
+            Arc::clone(&state),
+        )?;
+        #[cfg(feature = "quic")]
+        if let Some(ref qh) = _quic_handle {
             eprintln!(
-                "tensvode LAN access enabled | generated 128-bit API key (Authorization: Bearer / x-api-key): {key}"
+                "tensvode QUIC/WebTransport listening on udp://{} | webtransport={} | cert_der_sha256={}",
+                qh.local_addr(),
+                opts.realtime.enable_webtransport,
+                qh.cert_der_sha256()
             );
         }
-    }
-
-    let pd = ext::PdRuntimeTracker::from_options(&opts.pd)?;
-    let state = Arc::new(ServerState::try_new_state_with_jev(
-        model_id,
-        model_dir.map(Path::to_path_buf),
-        backend,
-        receipt,
-        pd,
-        opts.jev_head_path.as_deref(),
-        opts.effective_allow_builtin_jev(),
-    )?);
-    state
-        .realtime
-        .configure(local_addr.port(), &opts.realtime)?;
-    #[cfg(feature = "quic")]
-    let _quic_handle = serve_realtime_bridge::start_quic_if_enabled(
-        host,
-        local_addr.port(),
-        &opts,
-        &security,
-        Arc::clone(&state),
-    )?;
-    #[cfg(feature = "quic")]
-    if let Some(ref qh) = _quic_handle {
-        eprintln!(
-            "tensvode QUIC/WebTransport listening on udp://{} | webtransport={} | cert_der_sha256={}",
-            qh.local_addr(),
-            opts.realtime.enable_webtransport,
-            qh.cert_der_sha256()
-        );
-    }
-    let served = serve_on_listener_with_security(&listener, state, security, None)?;
-    Ok(format!("served_requests={served}"))
+        let served = serve_on_listener_with_security(&listener, state, security, None)?;
+        Ok(format!("served_requests={served}"))
+    })
 }
 
 /// Serves an exact number of HTTP requests on a pre-bound loopback `TcpListener` backed by an
@@ -1380,27 +1505,49 @@ pub fn serve_model_dir_on_listener_bounded(
     opts: ServeRuntimeOptions,
     max_requests: usize,
 ) -> CoreResult<usize> {
-    let bind_port = listener.local_addr().ok().map(|a| a.port());
-    let security = Arc::new(serve_security::ServeSecurityConfig {
-        bind_port,
-        access: opts.access,
-        api_key: opts.api_key.clone(),
-        cors_origin: opts.cors_origin.clone(),
-        ..serve_security::ServeSecurityConfig::default()
-    });
-    let (model_id, backend, receipt) =
-        identity::load_serve_backend_and_receipt(Some(model_dir), &opts)?;
-    let pd = ext::PdRuntimeTracker::from_options(&opts.pd)?;
-    let state = Arc::new(ServerState::try_new_state_with_jev(
-        model_id,
-        Some(model_dir.to_path_buf()),
-        backend,
-        receipt,
-        pd,
-        opts.jev_head_path.as_deref(),
-        opts.effective_allow_builtin_jev(),
-    )?);
-    serve_on_listener_with_security(listener, state, security, Some(max_requests))
+    serve_model_dir_on_listener_bounded_with_execution(
+        listener,
+        model_dir,
+        opts,
+        current_scoped_execution_config(),
+        max_requests,
+    )
+}
+
+/// Same as [`serve_model_dir_on_listener_bounded`] with an explicit
+/// [`tensvode_engine_sdk::RequestedExecutionConfig`] (`D14`).
+pub fn serve_model_dir_on_listener_bounded_with_execution(
+    listener: &TcpListener,
+    model_dir: &Path,
+    opts: ServeRuntimeOptions,
+    execution_config: tensvode_engine_sdk::RequestedExecutionConfig,
+    max_requests: usize,
+) -> CoreResult<usize> {
+    crate::validate_requested_execution_config(&execution_config)?;
+    with_scoped_execution_config(execution_config, || {
+        let bind_port = listener.local_addr().ok().map(|a| a.port());
+        let security = Arc::new(serve_security::ServeSecurityConfig {
+            bind_port,
+            access: opts.access,
+            api_key: opts.api_key.clone(),
+            cors_origin: opts.cors_origin.clone(),
+            ..serve_security::ServeSecurityConfig::default()
+        });
+        let (model_id, backend, receipt) =
+            identity::load_serve_backend_and_receipt(Some(model_dir), &opts)?;
+        crate::verify_loaded_backend_matches_policy(backend.backend_label(), &execution_config)?;
+        let pd = ext::PdRuntimeTracker::from_options(&opts.pd)?;
+        let state = Arc::new(ServerState::try_new_state_with_jev(
+            model_id,
+            Some(model_dir.to_path_buf()),
+            backend,
+            receipt,
+            pd,
+            opts.jev_head_path.as_deref(),
+            opts.effective_allow_builtin_jev(),
+        )?);
+        serve_on_listener_with_security(listener, state, security, Some(max_requests))
+    })
 }
 
 #[cfg(test)]

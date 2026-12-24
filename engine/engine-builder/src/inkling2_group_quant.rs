@@ -154,6 +154,17 @@ pub fn f16_to_f32(h: u16) -> f32 {
 }
 
 /// Quantizes a single expert tensor into per-group-32 packed bytes + IEEE-754 FP16 group scales.
+///
+/// Physical TVQPACK v5 codec contract (`F08`):
+/// - `Group32Q4` (tag `1`): unsigned 4-bit code `0..=15` (2 nibbles/byte, low nibble even index),
+///   decoded across CPU, CUDA, Metal, and ROCm HIP as `(code - 7.5) * f16_to_f32(scale_f16)`.
+/// - `Group32Q2` (tag `2`): unsigned 2-bit code `0..=3` (4 crumbs/byte, LSB-first),
+///   decoded across CPU, CUDA, Metal, and ROCm HIP as `(code - 1.5) * f16_to_f32(scale_f16)`.
+/// - Zero-group invariant: when all 32 weights in a group are `0.0` (`amax == 0.0`), the encoder
+///   stores `scale_f16 = 0x0000` (`0.0_f32`), so `(code - offset) * 0.0 == 0.0` decodes to exact
+///   `0.0_f32` without altering the v5 decoder formula or existing non-zero packages.
+/// - Distinct from `Q30` (`tv.sym_int4_v1` two's-complement `-7..=7`) and `tv.nf4_v1` (64-element
+///   16-entry non-linear codebook); kernels MUST dispatch strictly by slab tag, never by filename.
 #[must_use]
 pub fn quantize_group32_symmetric(
     weights: &[f32],
@@ -167,8 +178,12 @@ pub fn quantize_group32_symmetric(
         Inkling2ExpertQuantFormat::Group32Q4 => {
             for (g_idx, chunk) in weights.chunks(INKLING2_QUANT_GROUP_SIZE).enumerate() {
                 let amax = chunk.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
-                let raw_scale = if amax > 0.0 { amax / 7.5 } else { 1.0 };
-                let s16 = f32_to_f16_rne(raw_scale);
+                let raw_scale = if amax > 0.0 { amax / 7.5 } else { 0.0 };
+                let s16 = if amax > 0.0 {
+                    f32_to_f16_rne(raw_scale)
+                } else {
+                    0_u16
+                };
                 scales_f16.push(s16);
                 let s = f16_to_f32(s16);
                 let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
@@ -187,8 +202,12 @@ pub fn quantize_group32_symmetric(
         Inkling2ExpertQuantFormat::Group32Q2 => {
             for (g_idx, chunk) in weights.chunks(INKLING2_QUANT_GROUP_SIZE).enumerate() {
                 let amax = chunk.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
-                let raw_scale = if amax > 0.0 { amax / 1.5 } else { 1.0 };
-                let s16 = f32_to_f16_rne(raw_scale);
+                let raw_scale = if amax > 0.0 { amax / 1.5 } else { 0.0 };
+                let s16 = if amax > 0.0 {
+                    f32_to_f16_rne(raw_scale)
+                } else {
+                    0_u16
+                };
                 scales_f16.push(s16);
                 let s = f16_to_f32(s16);
                 let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
@@ -362,9 +381,19 @@ impl Inkling2PackedExpertSlab {
             .ok_or(CoreError::ArtifactCorrupted("expert slab dims overflow"))?;
         let expert_packed_bytes = format.packed_bytes_for_elems(each);
         let expert_groups = each.div_ceil(INKLING2_QUANT_GROUP_SIZE);
-        if packed.len() != n_experts * expert_packed_bytes
-            || scales_f16.len() != n_experts * expert_groups
-        {
+        let expected_packed =
+            n_experts
+                .checked_mul(expert_packed_bytes)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "packed group-32 expert byte count overflow",
+                ))?;
+        let expected_scales =
+            n_experts
+                .checked_mul(expert_groups)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "packed group-32 expert scale count overflow",
+                ))?;
+        if packed.len() != expected_packed || scales_f16.len() != expected_scales {
             return Err(CoreError::ArtifactCorrupted(
                 "packed group-32 expert slab length mismatch",
             ));
@@ -719,6 +748,57 @@ mod tests {
             assert_eq!(cur, bytes.len());
             assert_eq!(dec.packed, slab.packed);
             assert_eq!(dec.scales_f16, slab.scales_f16);
+        }
+    }
+
+    #[test]
+    fn f08_all_zero_groups_encode_zero_scale_and_decode_exact_zero_without_plus_half_drift() {
+        assert_eq!(f16_to_f32(0_u16), 0.0_f32);
+        assert_eq!(f32_to_f16_rne(0.0_f32), 0_u16);
+
+        // Two groups of 32: group 0 is all zeros, group 1 has non-zero weights.
+        let mut weights = vec![0.0_f32; 64];
+        for (i, slot) in weights[32..64].iter_mut().enumerate() {
+            *slot = ((i as f32) - 15.5) * 0.02;
+        }
+        let x: Vec<f32> = (0..64).map(|i| (i as f32) * 0.1 + 0.5).collect();
+
+        for fmt in [
+            Inkling2ExpertQuantFormat::Group32Q4,
+            Inkling2ExpertQuantFormat::Group32Q2,
+        ] {
+            let (packed, scales) = quantize_group32_symmetric(&weights, fmt);
+            assert_eq!(
+                scales[0], 0_u16,
+                "zero group must emit exact f16 zero scale"
+            );
+            assert_ne!(
+                scales[1], 0_u16,
+                "non-zero group negative control must emit non-zero f16 scale"
+            );
+            let deq = dequantize_group32_symmetric(&packed, &scales, 64, fmt);
+            for (idx, &v) in deq[..32].iter().enumerate() {
+                assert_eq!(
+                    v, 0.0_f32,
+                    "fmt={fmt:?} idx={idx} zero group leaked non-zero value {v}"
+                );
+            }
+            assert!(
+                deq[32..64].iter().any(|&v| v.abs() > 0.05),
+                "non-zero group must remain intact"
+            );
+
+            // Verify fast aligned 32-multiple dot_row produces exact 0.0 on the zero row.
+            let slab = Inkling2PackedExpertSlab::pack_from_f32_experts(
+                std::slice::from_ref(&weights),
+                2,
+                32,
+                fmt,
+                1,
+            )
+            .unwrap();
+            assert_eq!(slab.dot_row(0, 0, &x[..32]), 0.0_f32);
+            assert!(slab.dot_row(0, 1, &x[32..64]).abs() > 1e-3);
         }
     }
 }

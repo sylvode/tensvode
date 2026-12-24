@@ -25,12 +25,12 @@ use tensvode_cli_bench::{
 };
 use tensvode_cli_infer::openai_serve::ServeAccessMode;
 use tensvode_cli_infer::{
-    PdServeRole, RealtimeServeConfig, ServePdOptions, ServeRuntimeOptions, run_cli_chat,
-    run_cli_classify_with_model, run_cli_embed_with_model, run_cli_infer_with_images,
-    run_cli_infer_with_options, run_cli_redact_with_model, run_cli_rerank_with_model,
-    run_cli_serve_with_runtime,
+    PdServeRole, RealtimeServeConfig, ServePdOptions, ServeRuntimeOptions,
+    run_cli_chat_with_execution, run_cli_classify_with_execution, run_cli_embed_with_execution,
+    run_cli_infer_with_execution, run_cli_redact_with_execution, run_cli_rerank_with_execution,
+    run_cli_serve_with_runtime_and_execution, validate_requested_execution_config,
 };
-use tensvode_cli_inspect::run_cli_inspect;
+use tensvode_cli_inspect::{run_cli_inspect, run_cli_inspect_json};
 use tensvode_cli_model::{
     discover_default_ollama_models, format_connect_config, probe_model_dir_cli, resolve_model_path,
     resolve_ollama_manifest_gguf, run_cli_list, run_cli_model_info, run_cli_pull, run_cli_rm,
@@ -38,6 +38,7 @@ use tensvode_cli_model::{
 };
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_tracing::{AuditTraceSink, RedactedAuditEvent, TraceLevel};
+use tensvode_engine_sdk::{BackendSelectionPolicy, DeviceExecutionMode, RequestedExecutionConfig};
 
 #[derive(Default)]
 struct SubcommandOptions {
@@ -72,6 +73,8 @@ struct SubcommandOptions {
     realtime: RealtimeServeConfig,
     jev_head_path: Option<PathBuf>,
     allow_builtin_jev: bool,
+    execution_config: RequestedExecutionConfig,
+    json_output: bool,
     positionals: Vec<String>,
 }
 
@@ -647,10 +650,80 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
         if realtime_cli_opts::try_parse_realtime_serve_flag(raw_args, &mut i, &mut opts.realtime)? {
             continue;
         }
+        if arg == "--backend" {
+            let val = raw_args.get(i + 1).ok_or(CoreError::Config(
+                "expected auto|cpu|cuda|metal|cann|rocm after --backend",
+            ))?;
+            opts.execution_config.backend = parse_backend_cli_flag(val)?;
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--backend=") {
+            opts.execution_config.backend = parse_backend_cli_flag(val)?;
+            i += 1;
+            continue;
+        }
+        if arg == "--device" {
+            let val = raw_args.get(i + 1).ok_or(CoreError::Config(
+                "expected integer device ordinal after --device",
+            ))?;
+            let ord = val.trim().parse::<u16>().map_err(|_| {
+                CoreError::Config("invalid --device ordinal integer value (expected 0..=65535)")
+            })?;
+            opts.execution_config.device_ordinal = ord;
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--device=") {
+            let ord = val.trim().parse::<u16>().map_err(|_| {
+                CoreError::Config("invalid --device ordinal integer value (expected 0..=65535)")
+            })?;
+            opts.execution_config.device_ordinal = ord;
+            i += 1;
+            continue;
+        }
+        if arg == "--execution" {
+            let val = raw_args.get(i + 1).ok_or(CoreError::Config(
+                "expected resident|streamed|hybrid after --execution",
+            ))?;
+            opts.execution_config.execution_mode = DeviceExecutionMode::parse_strict(val)?;
+            opts.execution_config.execution_mode_explicit = true;
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--execution=") {
+            opts.execution_config.execution_mode = DeviceExecutionMode::parse_strict(val)?;
+            opts.execution_config.execution_mode_explicit = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--json" {
+            opts.json_output = true;
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            return Err(CoreError::Config(
+                "unknown CLI option flag; use `--` before positional prompt text starting with `--`",
+            ));
+        }
         opts.positionals.push(arg.clone());
         i += 1;
     }
     Ok(opts)
+}
+
+fn parse_backend_cli_flag(raw: &str) -> CoreResult<BackendSelectionPolicy> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if !matches!(
+        norm.as_str(),
+        "auto" | "cpu" | "cuda" | "metal" | "cann" | "rocm"
+    ) {
+        return Err(CoreError::Config(
+            "invalid --backend value; expected `auto`, `cpu`, `cuda`, `metal`, `cann`, or `rocm`",
+        ));
+    }
+    BackendSelectionPolicy::parse_strict(&norm)
 }
 
 fn parse_token_targets(raw: &str) -> CoreResult<Vec<usize>> {
@@ -883,11 +956,12 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 ));
             };
             let max_tokens = opts.max_tokens.unwrap_or(512);
-            run_cli_chat(
+            run_cli_chat_with_execution(
                 &model_path,
                 max_tokens,
                 opts.effort.as_deref(),
                 opts.think_budget,
+                opts.execution_config,
             )
         }
         "infer" => {
@@ -910,7 +984,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                     .unwrap_or(0)
             });
             let temperature = opts.temperature.unwrap_or(0.0);
-            run_cli_infer_with_images(
+            run_cli_infer_with_execution(
                 opts.model_dir.as_deref(),
                 opts.draft_model_dir.as_deref(),
                 &opts.images,
@@ -919,6 +993,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 max_tokens,
                 draft_k,
                 temperature,
+                opts.execution_config,
             )
         }
         "classify" => {
@@ -927,7 +1002,11 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 .positionals
                 .first()
                 .map_or("SELECT * FROM users WHERE 1=1", String::as_str);
-            run_cli_classify_with_model(opts.model_dir.as_deref(), payload)
+            run_cli_classify_with_execution(
+                opts.model_dir.as_deref(),
+                payload,
+                opts.execution_config,
+            )
         }
         "redact" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
@@ -935,7 +1014,11 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 .positionals
                 .first()
                 .map_or("token=tv_secret_1234", String::as_str);
-            run_cli_redact_with_model(opts.model_dir.as_deref(), payload)
+            run_cli_redact_with_execution(
+                opts.model_dir.as_deref(),
+                payload,
+                opts.execution_config,
+            )
         }
         "embed" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
@@ -943,7 +1026,11 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 .positionals
                 .first()
                 .map_or("CVE-2026 privilege escalation", String::as_str);
-            run_cli_embed_with_model(opts.model_dir.as_deref(), payload)
+            run_cli_embed_with_execution(
+                opts.model_dir.as_deref(),
+                payload,
+                opts.execution_config,
+            )
         }
         "rerank" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
@@ -957,7 +1044,12 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 .skip(1)
                 .map(String::as_str)
                 .collect();
-            run_cli_rerank_with_model(opts.model_dir.as_deref(), query, &candidates)
+            run_cli_rerank_with_execution(
+                opts.model_dir.as_deref(),
+                query,
+                &candidates,
+                opts.execution_config,
+            )
         }
         "model" | "info" => match args.get(2).map(String::as_str) {
             Some("verify-safetensors") => {
@@ -974,7 +1066,14 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
             }
             _ => Ok(run_cli_model_info()),
         },
-        "inspect" => Ok(run_cli_inspect()),
+        "inspect" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            if opts.json_output {
+                Ok(run_cli_inspect_json(&opts.execution_config))
+            } else {
+                Ok(run_cli_inspect())
+            }
+        }
         "probe" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
             let target = opts
@@ -1053,12 +1152,16 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                         } else {
                             scenario.prompt
                         };
-                        let raw = run_cli_infer_with_options(
+                        let raw = run_cli_infer_with_execution(
                             model_dir,
+                            None,
+                            &[],
+                            None,
                             effective_prompt,
                             max_tok,
                             0,
                             temp,
+                            opts.execution_config,
                         )?;
                         Ok(parse_infer_metrics_for_p1p6(
                             scenario.id,
@@ -1070,6 +1173,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
             }
             Some("prefill") => {
                 let opts = parse_subcommand_options(args.get(3..).unwrap_or(&[]))?;
+                validate_requested_execution_config(&opts.execution_config)?;
                 let model_dir = opts.model_dir.as_deref().ok_or(CoreError::Config(
                     "expected --model <dir> for `tv bench prefill`",
                 ))?;
@@ -1109,7 +1213,13 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 jev_head_path: opts.jev_head_path,
                 allow_builtin_jev: opts.allow_builtin_jev,
             };
-            run_cli_serve_with_runtime(opts.model_dir.as_deref(), host, port, runtime_opts)
+            run_cli_serve_with_runtime_and_execution(
+                opts.model_dir.as_deref(),
+                host,
+                port,
+                runtime_opts,
+                opts.execution_config,
+            )
         }
         "--version" | "-V" | "version" => {
             Ok(concat!("tv ", env!("CARGO_PKG_VERSION")).to_string())
@@ -1117,7 +1227,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
         "--help" | "-h" | "help" => Ok(concat!(
             "tv (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") -- subcommands: infer | chat | serve | connect | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench | component | compose | quant [--model <hf-dir>] [--alias <name>] [--url <addr>] [--adapter <lora-dir>] [--jev-head <dir>] [--allow-builtin-jev] [--require-real-model] [--run-id <id>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--access local|lan] [--api-key <key>] [--cors-origin <origin>] [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
+            ") -- subcommands: infer | chat | serve | connect | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench | component | compose | quant [--model <hf-dir>] [--backend auto|cpu|cuda|metal|cann|rocm] [--device <ordinal>] [--execution resident|streamed|hybrid] [--alias <name>] [--url <addr>] [--adapter <lora-dir>] [--jev-head <dir>] [--allow-builtin-jev] [--require-real-model] [--run-id <id>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--access local|lan] [--api-key <key>] [--cors-origin <origin>] [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
         )
         .to_string()),
         _ => Err(CoreError::Config("unknown tv subcommand; run `tv --help`")),
@@ -1137,3 +1247,126 @@ fn resolve_model_or_ollama_manifest(spec: &str) -> PathBuf {
 #[cfg(test)]
 #[path = "cli_core_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod d14_execution_cli_tests {
+    use super::*;
+    use tensvode_engine_sdk::BackendKind;
+
+    #[test]
+    fn d14_parses_backend_device_execution_and_rejects_unknown_flags_before_double_dash() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+
+        let parsed = parse_subcommand_options(&s(&[
+            "--backend",
+            "rocm",
+            "--device",
+            "0",
+            "--execution",
+            "resident",
+            "--max-tokens",
+            "8",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed.execution_config.backend,
+            BackendSelectionPolicy::Explicit(BackendKind::Rocm)
+        );
+        assert_eq!(parsed.execution_config.device_ordinal, 0);
+        assert_eq!(
+            parsed.execution_config.execution_mode,
+            DeviceExecutionMode::Resident
+        );
+        assert!(parsed.execution_config.execution_mode_explicit);
+
+        let parsed_eq = parse_subcommand_options(&s(&[
+            "--backend=rocm",
+            "--device=1",
+            "--execution=streamed",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed_eq.execution_config.backend,
+            BackendSelectionPolicy::Explicit(BackendKind::Rocm)
+        );
+        assert_eq!(parsed_eq.execution_config.device_ordinal, 1);
+        assert_eq!(
+            parsed_eq.execution_config.execution_mode,
+            DeviceExecutionMode::Streamed
+        );
+        assert!(parsed_eq.execution_config.execution_mode_explicit);
+
+        // Negative control 1: unknown `--*` flags BEFORE `--` MUST fail closed with exit code 2!
+        for bad in [
+            vec!["tv", "infer", "--bogus-flag", "ALERT"],
+            vec!["tv", "infer", "--rocm-magic=1", "ALERT"],
+            vec!["tv", "serve", "--bogus-serve-opt"],
+            vec!["tv", "infer", "--backend=rocm-magic", "ALERT"],
+            vec!["tv", "infer", "--execution=magic", "ALERT"],
+            vec!["tv", "infer", "--device=abc", "ALERT"],
+            vec!["tv", "inspect", "--bogus-inspect"],
+        ] {
+            let err = execute_tv_cli(&s(&bad)).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Config(_)),
+                "expected Config error for {bad:?}, got {err:?}"
+            );
+            assert_eq!(map_error_to_exit_code(&err), 2);
+        }
+
+        // Positive control: `-- --bogus-positional` succeeds verbatim as positional prompt text!
+        let pos_opts =
+            parse_subcommand_options(&s(&["--max-tokens", "2", "--", "--bogus-positional"]))
+                .unwrap();
+        assert_eq!(pos_opts.positionals, vec!["--bogus-positional".to_string()]);
+        let out = execute_tv_cli(&s(&[
+            "tv",
+            "infer",
+            "--max-tokens",
+            "2",
+            "--",
+            "--bogus-positional",
+        ]))
+        .unwrap();
+        assert!(out.contains("generated_tokens="));
+
+        // JSON inspect supports `--backend rocm --device 0 --json`.
+        let insp_json = execute_tv_cli(&s(&[
+            "tv",
+            "inspect",
+            "--backend",
+            "rocm",
+            "--device",
+            "0",
+            "--json",
+        ]))
+        .unwrap();
+        assert!(insp_json.contains("\"requested_backend\":\"rocm\""));
+        assert!(insp_json.contains("\"requested_device_ordinal\":0"));
+    }
+
+    #[test]
+    fn d14_explicit_rocm_backend_never_silently_falls_back_to_cpu_on_non_rocm_host() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+        if cfg!(not(feature = "rocm"))
+            || !cfg!(target_os = "linux")
+            || !Path::new("/dev/kfd").exists()
+        {
+            let err = execute_tv_cli(&s(&[
+                "tv",
+                "infer",
+                "--backend",
+                "rocm",
+                "--device",
+                "0",
+                "--execution",
+                "resident",
+                "ALERT",
+            ]))
+            .unwrap_err();
+            assert!(matches!(err, CoreError::Unsupported(_)), "got {err:?}");
+            assert_ne!(map_error_to_exit_code(&err), 0);
+        }
+    }
+}

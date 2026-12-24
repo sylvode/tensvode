@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_engine_sdk::{
     LoadedLoraAdapter, ModelIdentityReceipt, Qwen4GenerateOptions, ReleaseApprovalManifest,
     SdLoadPlanLifecycle, SdModelLoadPlan, build_sd_model_load_plan,
@@ -33,14 +33,26 @@ use super::{
     write_json_string,
 };
 
-pub(super) struct LiveSnapshotPayload {
-    pub(super) backend: Arc<ServeBackend>,
-    pub(super) receipt: ModelIdentityReceipt,
-    pub(super) schema_version: String,
-    pub(super) target_count: usize,
+pub(crate) struct LiveSnapshotPayload {
+    pub(crate) backend: Arc<ServeBackend>,
+    pub(crate) receipt: ModelIdentityReceipt,
+    pub(crate) schema_version: String,
+    pub(crate) target_count: usize,
     pub(super) decision_lease: Arc<super::serve_forecasts_http::GenerationDecisionLease>,
-    pub(super) adapter_dir: Option<PathBuf>,
-    pub(super) load_plan: Option<SdModelLoadPlan>,
+    pub(crate) adapter_dir: Option<PathBuf>,
+    load_plan: RwLock<Option<SdModelLoadPlan>>,
+}
+
+impl LiveSnapshotPayload {
+    pub(crate) fn current_load_plan(&self) -> Option<SdModelLoadPlan> {
+        self.load_plan.read().ok().and_then(|g| g.clone())
+    }
+
+    pub(super) fn set_load_plan(&self, plan: Option<SdModelLoadPlan>) {
+        if let Ok(mut guard) = self.load_plan.write() {
+            *guard = plan;
+        }
+    }
 }
 
 pub(super) struct LiveHotSwapRuntime {
@@ -50,6 +62,7 @@ pub(super) struct LiveHotSwapRuntime {
     pub(super) cli_head_path: Option<PathBuf>,
     pub(super) allow_builtin_jev: bool,
     pub(super) compose_semantic_digest: String,
+    pub(super) staged_load_plan: RwLock<Option<SdModelLoadPlan>>,
     pub(super) last_emitted_load_plan: RwLock<Option<SdModelLoadPlan>>,
     key_seq: AtomicU64,
 }
@@ -212,8 +225,9 @@ impl ServerState {
             target_count: init_targets,
             decision_lease: Arc::clone(&init_lease),
             adapter_dir: None,
-            load_plan: init_load_plan.clone(),
+            load_plan: RwLock::new(init_load_plan.clone()),
         });
+        quant_control.seed_default_active_payload(model_path.clone(), Arc::clone(&payload));
         let manager =
             HotSwapSnapshotManager::new_base(&init_snap_id, &art_id, id, Arc::clone(&payload));
         let decisions =
@@ -228,6 +242,7 @@ impl ServerState {
         Ok(Self {
             model_id,
             model_path,
+            execution_config: super::current_scoped_execution_config(),
             hotswap: LiveHotSwapRuntime {
                 manager,
                 fallback_base: payload,
@@ -235,6 +250,7 @@ impl ServerState {
                 cli_head_path: jev_head_path.map(Path::to_path_buf),
                 allow_builtin_jev,
                 compose_semantic_digest: sem_for_compose,
+                staged_load_plan: RwLock::new(None),
                 last_emitted_load_plan: RwLock::new(init_load_plan),
                 key_seq: AtomicU64::new(1),
             },
@@ -249,26 +265,59 @@ impl ServerState {
         })
     }
 
-    pub(super) fn active_payload(&self) -> Arc<LiveSnapshotPayload> {
+    pub(crate) fn active_payload(&self) -> Arc<LiveSnapshotPayload> {
         match self.hotswap.manager.acquire_request_snapshot() {
             Ok(snap) => snap.payload.clone(),
             Err(_) => Arc::clone(&self.hotswap.fallback_base),
         }
     }
 
-    pub(super) fn active_sd_load_plan(&self) -> Option<SdModelLoadPlan> {
+    /// Returns ONLY the genuinely active generation's [`SdModelLoadPlan`] (`F12-1`).
+    /// Never returns an unactivated staged candidate plan or `last_emitted_load_plan`.
+    pub(crate) fn active_sd_load_plan(&self) -> Option<SdModelLoadPlan> {
+        self.active_payload().current_load_plan()
+    }
+
+    /// Returns the currently staged (unactivated) candidate [`SdModelLoadPlan`], if any (`F12-1`).
+    pub(crate) fn staged_sd_load_plan(&self) -> Option<SdModelLoadPlan> {
+        self.hotswap
+            .staged_load_plan
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    /// Returns the most recently emitted lifecycle [`SdModelLoadPlan`] (`tv.import`, `tv.cache_hit`,
+    /// `tv.hot_swap`, or `tv.rollback`), falling back to [`Self::active_sd_load_plan`].
+    pub(crate) fn last_emitted_sd_load_plan(&self) -> Option<SdModelLoadPlan> {
         if let Ok(guard) = self.hotswap.last_emitted_load_plan.read()
             && let Some(ref p) = *guard
         {
             return Some(p.clone());
         }
-        self.active_payload().load_plan.clone()
+        self.active_sd_load_plan()
     }
 
-    pub(super) fn record_emitted_load_plan(&self, plan: SdModelLoadPlan) {
+    pub(crate) fn set_staged_load_plan(&self, plan: Option<SdModelLoadPlan>) {
+        if let Ok(mut guard) = self.hotswap.staged_load_plan.write() {
+            *guard = plan;
+        }
+    }
+
+    pub(crate) fn clear_staged_load_plan(&self) {
+        self.set_staged_load_plan(None);
+    }
+
+    pub(crate) fn record_emitted_load_plan(&self, plan: SdModelLoadPlan) {
         if let Ok(mut guard) = self.hotswap.last_emitted_load_plan.write() {
             *guard = Some(plan);
         }
+    }
+
+    pub(crate) fn is_strict_tvqpack_serving(&self) -> bool {
+        self.model_path
+            .as_deref()
+            .is_some_and(tensvode_engine_sdk::is_tvqpack_dir)
     }
 
     #[cfg(test)]
@@ -277,36 +326,158 @@ impl ServerState {
         (p.receipt.artifact_id.clone(), p.schema_version.clone())
     }
 
-    /// Atomically publishes an activated `/v1/quant/activate` snapshot onto `self.hotswap.manager`,
-    /// switching all new inference arrivals while preserving in-flight request leases (`A5-C4`).
-    pub(crate) fn sync_quant_activated_snapshot(
+    fn map_quant_pkg_err(where_ctx: &'static str, err: CoreError) -> CoreError {
+        match err {
+            q @ CoreError::Quant(_) => q,
+            CoreError::ArtifactVerify(m) | CoreError::ArtifactCorrupted(m) => {
+                CoreError::quant(QuantErrorCode::MerkleVerifyFailed, where_ctx, m)
+            }
+            other => CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                where_ctx,
+                other.to_string(),
+            ),
+        }
+    }
+
+    /// Pre-opens and cryptographically verifies a registered candidate package directory during
+    /// `POST /v1/quant/stages` (`D15` / `F12-2`) before issuing a `StageToken`.
+    pub(crate) fn open_candidate_package_for_quant_stage(
+        &self,
+        model_id: &str,
+        pkg_dir: &Path,
+    ) -> CoreResult<(
+        Arc<ServeBackend>,
+        ModelIdentityReceipt,
+        Option<SdModelLoadPlan>,
+    )> {
+        if !pkg_dir.exists() {
+            return Err(CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "open_candidate_package_for_quant_stage",
+                format!(
+                    "registered candidate package directory does not exist: {}",
+                    pkg_dir.display()
+                ),
+            ));
+        }
+        let cur = self.active_payload();
+        if tensvode_engine_sdk::is_tvqpack_dir(pkg_dir) {
+            let rt = tensvode_engine_sdk::TvqPackRuntimeEngine::open(pkg_dir).map_err(|e| {
+                Self::map_quant_pkg_err("open_candidate_package_for_quant_stage", e)
+            })?;
+            crate::verify_loaded_backend_matches_policy(rt.backend_label(), &self.execution_config)
+                .map_err(|e| {
+                    Self::map_quant_pkg_err("open_candidate_package_for_quant_stage", e)
+                })?;
+            let rcpt = rt.identity_receipt(model_id, Some(&cur.receipt.run_id));
+            let plan = build_sd_model_load_plan(pkg_dir, None, SdLoadPlanLifecycle::HotSwap, None)
+                .map_err(|e| {
+                    Self::map_quant_pkg_err("open_candidate_package_for_quant_stage", e)
+                })?;
+            return Ok((
+                Arc::new(ServeBackend::TvqPack(Box::new(rt))),
+                rcpt,
+                Some(plan),
+            ));
+        }
+        if pkg_dir.is_dir() && pkg_dir.join("config.json").is_file() {
+            let eng = load_local_model_engine(pkg_dir).map_err(|e| {
+                Self::map_quant_pkg_err("open_candidate_package_for_quant_stage", e)
+            })?;
+            let backend = ServeBackend::Tier0(Box::new(eng));
+            crate::verify_loaded_backend_matches_policy(
+                backend.backend_label(),
+                &self.execution_config,
+            )
+            .map_err(|e| Self::map_quant_pkg_err("open_candidate_package_for_quant_stage", e))?;
+            let rcpt = compute_model_identity_receipt(
+                Some(pkg_dir),
+                model_id,
+                backend.backend_label(),
+                None,
+                Some(&cur.receipt.run_id),
+            )
+            .map_err(|e| Self::map_quant_pkg_err("open_candidate_package_for_quant_stage", e))?;
+            let plan = build_sd_model_load_plan(pkg_dir, None, SdLoadPlanLifecycle::HotSwap, None)
+                .map_err(|e| {
+                    Self::map_quant_pkg_err("open_candidate_package_for_quant_stage", e)
+                })?;
+            return Ok((Arc::new(backend), rcpt, Some(plan)));
+        }
+        Err(CoreError::quant(
+            QuantErrorCode::ClosureIncomplete,
+            "open_candidate_package_for_quant_stage",
+            "candidate package directory must be a sealed TVQPACK v1.0 or HF SafeTensors directory",
+        ))
+    }
+
+    /// Validates on-disk load-plan integrity, binds the real candidate [`ServeBackend`], and builds
+    /// the complete [`LiveSnapshotPayload`] BEFORE committing `activate_with_token` so control-plane
+    /// generation and data-plane `hotswap.manager` never diverge (`D15` / `F12-2`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_quant_activated_payload(
         &self,
         snapshot_id_hex: &str,
         binding_id_hex: &str,
         plan_id_hex: &str,
         generation: u64,
-        tvqpack_path: Option<&Path>,
-    ) -> CoreResult<()> {
+        candidate_pkg_path: Option<&Path>,
+        pre_staged: Option<(
+            Arc<ServeBackend>,
+            ModelIdentityReceipt,
+            Option<SdModelLoadPlan>,
+        )>,
+        binding_differs_from_active: bool,
+    ) -> CoreResult<Arc<LiveSnapshotPayload>> {
         let cur = self.active_payload();
-        let (backend, mut receipt) = if let Some(pkg_dir) = tvqpack_path
-            && tensvode_engine_sdk::is_tvqpack_dir(pkg_dir)
+        let (backend, mut receipt, next_plan) = if let Some((staged_be, staged_rcpt, staged_plan)) =
+            pre_staged
         {
-            let rt = tensvode_engine_sdk::TvqPackRuntimeEngine::open(pkg_dir)?;
-            let rcpt = rt.identity_receipt(&self.model_id, Some(&cur.receipt.run_id));
-            (Arc::new(ServeBackend::TvqPack(Box::new(rt))), rcpt)
+            let verified_plan = if let Some(pkg_dir) = candidate_pkg_path {
+                let fresh =
+                    build_sd_model_load_plan(pkg_dir, None, SdLoadPlanLifecycle::HotSwap, None)
+                        .map_err(|e| {
+                            Self::map_quant_pkg_err("prepare_quant_activated_payload", e)
+                        })?;
+                if let Some(ref sp) = staged_plan {
+                    let cmp = verify_regenerated_against_approved_plan(sp, &fresh);
+                    if !cmp.is_eligible() {
+                        return Err(CoreError::quant(
+                            QuantErrorCode::MerkleVerifyFailed,
+                            "prepare_quant_activated_payload",
+                            format!(
+                                "candidate package drifted on disk before activate ({}/{})",
+                                cmp.decision, cmp.reason
+                            ),
+                        ));
+                    }
+                }
+                Some(fresh)
+            } else {
+                staged_plan
+            };
+            (staged_be, staged_rcpt, verified_plan)
+        } else if let Some(pkg_dir) = candidate_pkg_path {
+            self.open_candidate_package_for_quant_stage(&self.model_id, pkg_dir)?
+        } else if self.is_strict_tvqpack_serving() && binding_differs_from_active {
+            return Err(CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "prepare_quant_activated_payload",
+                "cannot activate a distinct candidate binding_id in strict TVQPACK serving without a verified candidate package directory",
+            ));
         } else {
-            (Arc::clone(&cur.backend), cur.receipt.clone())
+            let plan = self.model_path.as_deref().and_then(|p| {
+                build_sd_model_load_plan(p, None, SdLoadPlanLifecycle::HotSwap, None).ok()
+            });
+            (Arc::clone(&cur.backend), cur.receipt.clone(), plan)
         };
+
         receipt.artifact_id = binding_id_hex.to_string();
         receipt.base_sha256 = snapshot_id_hex.to_string();
         receipt.quantization = format!(
             "tvqpack-gen-{generation}:plan={}",
             &plan_id_hex[..plan_id_hex.len().min(12)]
-        );
-        let identity = identity_from_receipt(&receipt);
-        let snap_label = format!(
-            "quant-gen-{generation}-{}",
-            &snapshot_id_hex[..snapshot_id_hex.len().min(12)]
         );
         let cache_ns = format!(
             "quant-gen-{generation}:{}",
@@ -320,35 +491,188 @@ impl ServerState {
                 backend.as_ref(),
                 generation,
                 cache_ns,
-            )?,
+            )
+            .map_err(|e| Self::map_quant_pkg_err("prepare_quant_activated_payload", e))?,
         );
-        let next_plan = tvqpack_path.or(self.model_path.as_deref()).and_then(|p| {
-            build_sd_model_load_plan(p, None, SdLoadPlanLifecycle::HotSwap, None).ok()
-        });
-        if let Some(ref lp) = next_plan {
-            self.record_emitted_load_plan(lp.clone());
-        }
-        let payload = Arc::new(LiveSnapshotPayload {
+        Ok(Arc::new(LiveSnapshotPayload {
             backend,
             receipt,
             schema_version: format!("quant-gen-{generation}"),
             target_count: cur.target_count,
             decision_lease: next_lease,
             adapter_dir: None,
-            load_plan: next_plan,
-        });
+            load_plan: RwLock::new(next_plan),
+        }))
+    }
+
+    /// Commits a pre-verified [`LiveSnapshotPayload`] onto `self.hotswap.manager` after
+    /// `activate_with_token` succeeds (`D15`).
+    pub(crate) fn commit_quant_activated_payload(
+        &self,
+        snapshot_id_hex: &str,
+        binding_id_hex: &str,
+        generation: u64,
+        payload: Arc<LiveSnapshotPayload>,
+    ) -> CoreResult<()> {
+        let identity = identity_from_receipt(&payload.receipt);
+        let snap_label = format!(
+            "quant-gen-{generation}-{}",
+            &snapshot_id_hex[..snapshot_id_hex.len().min(12)]
+        );
+        let committed_plan = payload.current_load_plan();
         let _ = self.hotswap.manager.publish_quant_generation(
             &snap_label,
             binding_id_hex,
             identity,
             payload,
         )?;
+        self.clear_staged_load_plan();
+        if let Some(lp) = committed_plan {
+            self.record_emitted_load_plan(lp);
+        }
         self.realtime
             .publish_hotswap_generation(binding_id_hex, generation);
         Ok(())
     }
 
+    /// Atomically publishes an activated `/v1/quant/activate` snapshot onto `self.hotswap.manager`,
+    /// switching all new inference arrivals while preserving in-flight request leases (`A5-C4`).
+    #[allow(dead_code)]
+    pub(crate) fn sync_quant_activated_snapshot(
+        &self,
+        snapshot_id_hex: &str,
+        binding_id_hex: &str,
+        plan_id_hex: &str,
+        generation: u64,
+        tvqpack_path: Option<&Path>,
+    ) -> CoreResult<()> {
+        let binding_differs = self.active_payload().receipt.artifact_id != binding_id_hex;
+        let effective_path = if tvqpack_path.is_some() {
+            tvqpack_path
+        } else if !binding_differs {
+            self.model_path.as_deref()
+        } else {
+            None
+        };
+        let payload = self.prepare_quant_activated_payload(
+            snapshot_id_hex,
+            binding_id_hex,
+            plan_id_hex,
+            generation,
+            effective_path,
+            None,
+            binding_differs && tvqpack_path.is_some(),
+        )?;
+        self.commit_quant_activated_payload(snapshot_id_hex, binding_id_hex, generation, payload)
+    }
+
+    /// Pre-verifies that a rollback target's on-disk package files have not drifted from its
+    /// recorded [`SdModelLoadPlan`] BEFORE mutating `tenant.manager` (`D15` / `F12-2`).
+    pub(crate) fn preverify_quant_rollback_target(
+        &self,
+        target_payload: Option<&Arc<LiveSnapshotPayload>>,
+        target_pkg_dir: Option<&Path>,
+    ) -> CoreResult<Option<SdModelLoadPlan>> {
+        let Some(pkg_dir) = target_pkg_dir else {
+            return Ok(None);
+        };
+        if !pkg_dir.exists() {
+            return Err(CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "preverify_quant_rollback_target",
+                format!(
+                    "rollback target package directory is missing on disk: {}",
+                    pkg_dir.display()
+                ),
+            ));
+        }
+        let adp_dir = target_payload.and_then(|p| p.adapter_dir.as_deref());
+        let rb_plan =
+            build_sd_model_load_plan(pkg_dir, adp_dir, SdLoadPlanLifecycle::Rollback, None)
+                .map_err(|e| Self::map_quant_pkg_err("preverify_quant_rollback_target", e))?;
+        if let Some(tp) = target_payload
+            && let Some(ref expected_plan) = tp.current_load_plan()
+        {
+            let cmp = verify_regenerated_against_approved_plan(expected_plan, &rb_plan);
+            if !cmp.is_eligible() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::MerkleVerifyFailed,
+                    "preverify_quant_rollback_target",
+                    format!(
+                        "rollback target drifted on disk ({}/{}) — aborting rollback to preserve state integrity",
+                        cmp.decision, cmp.reason
+                    ),
+                ));
+            }
+        }
+        Ok(Some(rb_plan))
+    }
+
+    /// Restores the target generation's actual [`LiveSnapshotPayload`] (including its real
+    /// `Arc<ServeBackend>`, `receipt`, `decision_lease`, and verified `Rollback` `SdModelLoadPlan`)
+    /// onto `self.hotswap.manager` (`D15` / `F12-2`).
+    pub(crate) fn prepare_and_sync_quant_rollback(
+        &self,
+        snapshot_id_hex: &str,
+        binding_id_hex: &str,
+        _plan_id_hex: &str,
+        generation: u64,
+        target_payload: Option<Arc<LiveSnapshotPayload>>,
+        target_pkg_dir: Option<&Path>,
+    ) -> CoreResult<Arc<LiveSnapshotPayload>> {
+        let effective_dir = target_pkg_dir.or(self.model_path.as_deref());
+        let rb_plan =
+            self.preverify_quant_rollback_target(target_payload.as_ref(), effective_dir)?;
+
+        if let Some(base_target) = target_payload {
+            let final_plan = rb_plan.clone().or_else(|| base_target.current_load_plan());
+            let restored = Arc::new(LiveSnapshotPayload {
+                backend: Arc::clone(&base_target.backend),
+                receipt: base_target.receipt.clone(),
+                schema_version: base_target.schema_version.clone(),
+                target_count: base_target.target_count,
+                decision_lease: Arc::clone(&base_target.decision_lease),
+                adapter_dir: base_target.adapter_dir.clone(),
+                load_plan: RwLock::new(final_plan),
+            });
+            let identity = identity_from_receipt(&restored.receipt);
+            let snap_label = format!(
+                "quant-rollback-{generation}-{}",
+                &snapshot_id_hex[..snapshot_id_hex.len().min(12)]
+            );
+            let _ = self.hotswap.manager.publish_quant_generation(
+                &snap_label,
+                binding_id_hex,
+                identity,
+                Arc::clone(&restored),
+            )?;
+            self.clear_staged_load_plan();
+            if let Some(lp) = rb_plan {
+                self.record_emitted_load_plan(lp);
+            }
+            self.realtime
+                .publish_hotswap_generation(binding_id_hex, generation);
+            return Ok(restored);
+        }
+
+        let _ = self
+            .hotswap
+            .manager
+            .rollback_previous_quant_generation()
+            .map_err(|e| Self::map_quant_pkg_err("prepare_and_sync_quant_rollback", e))?;
+        let restored = self.active_payload();
+        self.clear_staged_load_plan();
+        if let Some(lp) = rb_plan {
+            restored.set_load_plan(Some(lp.clone()));
+            self.record_emitted_load_plan(lp);
+        }
+        self.realtime
+            .publish_hotswap_generation(binding_id_hex, generation);
+        Ok(restored)
+    }
+
     /// Atomically restores the previous live serving backend snapshot after `/v1/quant/rollback` (`A5-C4`).
+    #[allow(dead_code)]
     pub(crate) fn sync_quant_rolled_back_snapshot(
         &self,
         snapshot_id_hex: &str,
@@ -356,27 +680,15 @@ impl ServerState {
         plan_id_hex: &str,
         generation: u64,
     ) -> CoreResult<()> {
-        if self
-            .hotswap
-            .manager
-            .rollback_previous_quant_generation()
-            .is_ok()
-        {
-            if let Some(ref mp) = self.model_path
-                && let Ok(rb_plan) =
-                    build_sd_model_load_plan(mp, None, SdLoadPlanLifecycle::Rollback, None)
-            {
-                self.record_emitted_load_plan(rb_plan);
-            }
-            return Ok(());
-        }
-        self.sync_quant_activated_snapshot(
+        let _ = self.prepare_and_sync_quant_rollback(
             snapshot_id_hex,
             binding_id_hex,
             plan_id_hex,
             generation,
             None,
-        )
+            None,
+        )?;
+        Ok(())
     }
 
     pub(super) fn qwen4_cache_context_digest(
@@ -397,7 +709,7 @@ impl ServerState {
     }
 
     #[allow(dead_code)]
-    pub(super) fn generate_batched_or_single(
+    pub(crate) fn generate_batched_or_single(
         &self,
         prompt: &str,
         images: &[String],
@@ -605,13 +917,45 @@ fn format_status_json(state: &ServerState) -> String {
     write_json_string(&mut out, &r.adapter_sha256);
     out.push_str(",\"run_id\":");
     write_json_string(&mut out, &r.run_id);
-    if let Some(plan) = state.active_sd_load_plan()
+    let active_plan = state.active_sd_load_plan();
+    if let Some(ref plan) = active_plan
         && let Ok(plan_json) = plan.to_json_string()
     {
         out.push_str(",\"load_plan_id\":");
         write_json_string(&mut out, &plan.plan_id);
         out.push_str(",\"load_plan\":");
         out.push_str(&plan_json);
+        out.push_str(",\"active_load_plan_id\":");
+        write_json_string(&mut out, &plan.plan_id);
+        out.push_str(",\"active_load_plan\":");
+        out.push_str(&plan_json);
+    } else {
+        out.push_str(",\"active_load_plan_id\":null,\"active_load_plan\":null");
+    }
+    let staged_plan = if st.staged_snapshot_id.is_some() {
+        state.staged_sd_load_plan()
+    } else {
+        None
+    };
+    if let Some(ref splan) = staged_plan
+        && let Ok(splan_json) = splan.to_json_string()
+    {
+        out.push_str(",\"staged_load_plan_id\":");
+        write_json_string(&mut out, &splan.plan_id);
+        out.push_str(",\"staged_load_plan\":");
+        out.push_str(&splan_json);
+    } else {
+        out.push_str(",\"staged_load_plan_id\":null,\"staged_load_plan\":null");
+    }
+    if let Some(ref eplan) = state.last_emitted_sd_load_plan()
+        && let Ok(eplan_json) = eplan.to_json_string()
+    {
+        out.push_str(",\"last_emitted_load_plan_id\":");
+        write_json_string(&mut out, &eplan.plan_id);
+        out.push_str(",\"last_emitted_load_plan\":");
+        out.push_str(&eplan_json);
+    } else {
+        out.push_str(",\"last_emitted_load_plan_id\":null,\"last_emitted_load_plan\":null");
     }
     out.push('}');
     out
@@ -640,7 +984,7 @@ fn stage_adapter_internal(
     run_id: Option<&str>,
     idem_key: Option<&str>,
     state: &ServerState,
-) -> Result<(String, u64), (u16, String)> {
+) -> Result<(String, u64, SdModelLoadPlan), (u16, String)> {
     let model_path = require_hf_model_dir(state)?;
     let cur = state
         .hotswap
@@ -668,7 +1012,7 @@ fn stage_adapter_internal(
                 None,
             )
             .map_err(|e| (422, e.to_string()))?;
-            if let Some(ref prev_plan) = existing.load_plan {
+            if let Some(ref prev_plan) = existing.current_load_plan() {
                 let cmp = verify_regenerated_against_approved_plan(prev_plan, &warm_plan);
                 if !cmp.is_eligible() {
                     let cmp_json = cmp.to_json_string().unwrap_or_default();
@@ -687,6 +1031,15 @@ fn stage_adapter_internal(
                 let n = state.hotswap.key_seq.fetch_add(1, Ordering::Relaxed);
                 format!("stage-warm-{n}-{snap_id}")
             });
+            let warm_payload = Arc::new(LiveSnapshotPayload {
+                backend: Arc::clone(&existing.backend),
+                receipt: existing.receipt.clone(),
+                schema_version: existing.schema_version.clone(),
+                target_count: existing.target_count,
+                decision_lease: Arc::clone(&existing.decision_lease),
+                adapter_dir: existing.adapter_dir.clone(),
+                load_plan: RwLock::new(Some(warm_plan.clone())),
+            });
             let gen_id = state
                 .hotswap
                 .manager
@@ -696,11 +1049,12 @@ fn stage_adapter_internal(
                     &cur.active_snapshot_id,
                     &key,
                     identity,
-                    || Ok(Arc::clone(&existing)),
+                    || Ok(warm_payload),
                 )
                 .map_err(|e| (422, e.to_string()))?;
-            state.record_emitted_load_plan(warm_plan);
-            return Ok((snap_id, gen_id));
+            state.set_staged_load_plan(Some(warm_plan.clone()));
+            state.record_emitted_load_plan(warm_plan.clone());
+            return Ok((snap_id, gen_id, warm_plan));
         }
     }
 
@@ -782,7 +1136,7 @@ fn stage_adapter_internal(
         target_count: target_cnt,
         decision_lease: next_lease,
         adapter_dir: Some(adapter_dir.to_path_buf()),
-        load_plan: Some(stage_plan.clone()),
+        load_plan: RwLock::new(Some(stage_plan.clone())),
     });
     let gen_id = state
         .hotswap
@@ -796,8 +1150,9 @@ fn stage_adapter_internal(
             || Ok(payload),
         )
         .map_err(|e| (422, e.to_string()))?;
-    state.record_emitted_load_plan(stage_plan);
-    Ok((snap_id, gen_id))
+    state.set_staged_load_plan(Some(stage_plan.clone()));
+    state.record_emitted_load_plan(stage_plan.clone());
+    Ok((snap_id, gen_id, stage_plan))
 }
 
 fn handle_stage(body: &[u8], state: &ServerState) -> Result<String, (u16, String)> {
@@ -811,7 +1166,7 @@ fn handle_stage(body: &[u8], state: &ServerState) -> Result<String, (u16, String
     })?;
     let run_id = extract_json_str_field(raw, "run_id");
     let idem_key = extract_json_str_field(raw, "idempotency_key");
-    let (snap_id, gen_id) = stage_adapter_internal(
+    let (snap_id, gen_id, staged_plan) = stage_adapter_internal(
         Path::new(&adapter_dir),
         run_id.as_deref(),
         idem_key.as_deref(),
@@ -820,13 +1175,25 @@ fn handle_stage(body: &[u8], state: &ServerState) -> Result<String, (u16, String
     let mut out = String::from("{\"status\":\"staged\",\"snapshot_id\":");
     write_json_string(&mut out, &snap_id);
     out.push_str(&format!(",\"generation\":{gen_id}"));
-    if let Some(plan) = state.active_sd_load_plan()
-        && let Ok(plan_json) = plan.to_json_string()
-    {
+    if let Ok(plan_json) = staged_plan.to_json_string() {
         out.push_str(",\"load_plan_id\":");
-        write_json_string(&mut out, &plan.plan_id);
+        write_json_string(&mut out, &staged_plan.plan_id);
         out.push_str(",\"load_plan\":");
         out.push_str(&plan_json);
+        out.push_str(",\"staged_load_plan_id\":");
+        write_json_string(&mut out, &staged_plan.plan_id);
+        out.push_str(",\"staged_load_plan\":");
+        out.push_str(&plan_json);
+    }
+    if let Some(active_plan) = state.active_sd_load_plan()
+        && let Ok(active_json) = active_plan.to_json_string()
+    {
+        out.push_str(",\"active_load_plan_id\":");
+        write_json_string(&mut out, &active_plan.plan_id);
+        out.push_str(",\"active_load_plan\":");
+        out.push_str(&active_json);
+    } else {
+        out.push_str(",\"active_load_plan_id\":null,\"active_load_plan\":null");
     }
     out.push('}');
     Ok(out)
@@ -922,7 +1289,7 @@ fn handle_activate(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
         None,
     )
     .map_err(|e| (422, e.to_string()))?;
-    if let Some(ref staged_plan) = staged_for_plan.load_plan {
+    if let Some(ref staged_plan) = staged_for_plan.current_load_plan() {
         let cmp = verify_regenerated_against_approved_plan(staged_plan, &regenerated_hot_plan);
         if !cmp.is_eligible() {
             let cmp_json = cmp.to_json_string().unwrap_or_default();
@@ -948,6 +1315,10 @@ fn handle_activate(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
         .manager
         .activate(&snap_id, &cur.active_snapshot_id)
         .map_err(|e| (422, e.to_string()))?;
+    state
+        .active_payload()
+        .set_load_plan(Some(regenerated_hot_plan.clone()));
+    state.clear_staged_load_plan();
     state.record_emitted_load_plan(regenerated_hot_plan);
     let mut status_json = format_status_json(state);
     if status_json.ends_with('}') {
@@ -977,7 +1348,7 @@ fn handle_rollback(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
     )
     .map_err(|e| (422, e.to_string()))?;
     if let Some(ref snap) = target_snap
-        && let Some(ref expected_plan) = snap.load_plan
+        && let Some(ref expected_plan) = snap.current_load_plan()
     {
         let cmp = verify_regenerated_against_approved_plan(expected_plan, &regenerated_rb_plan);
         if !cmp.is_eligible() {
@@ -1042,7 +1413,7 @@ fn handle_rollback(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
             target_count: 0,
             decision_lease: base_lease,
             adapter_dir: None,
-            load_plan: Some(regenerated_rb_plan.clone()),
+            load_plan: RwLock::new(Some(regenerated_rb_plan.clone())),
         });
         state
             .hotswap
@@ -1062,42 +1433,259 @@ fn handle_rollback(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
             .activate("base-g0", &cur.active_snapshot_id)
             .map_err(|e| (500, e.to_string()))?;
     }
+    state
+        .active_payload()
+        .set_load_plan(Some(regenerated_rb_plan.clone()));
+    state.clear_staged_load_plan();
     state.record_emitted_load_plan(regenerated_rb_plan);
     Ok(format_status_json(state))
 }
 
 fn extract_json_str_field(raw: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\"");
-    let idx = raw.find(&pat)?;
-    let rest = &raw[idx + pat.len()..];
-    let colon = rest.find(':')?;
-    let after_colon = rest[colon + 1..].trim_start();
-    if !after_colon.starts_with('"') {
-        return None;
-    }
-    let bytes = after_colon.as_bytes();
-    let mut i = 1_usize;
-    let mut out = String::new();
-    while i < bytes.len() {
-        let c = bytes[i];
-        i += 1;
-        if c == b'"' {
-            return if out.is_empty() { None } else { Some(out) };
-        }
-        if c == b'\\' && i < bytes.len() {
-            let esc = bytes[i];
-            i += 1;
-            match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'n' => out.push('\n'),
-                b't' => out.push('\t'),
-                _ => return None,
+    super::parse_json(raw)
+        .ok()?
+        .get(key)?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod d15_f12_1_tests {
+    use super::*;
+    use tensvode_engine_sdk::{
+        MultiLoraAdapterBundle, MultiLoraTargetEntry, TV_LORA_V2_SCHEMA_VERSION,
+    };
+
+    fn write_tiny_hf_1m_and_lora(base_dir: &Path, adapter_dir: &Path) {
+        std::fs::create_dir_all(base_dir).unwrap();
+        std::fs::write(
+            base_dir.join("config.json"),
+            r#"{"model_type":"qwen2","num_hidden_layers":1,"hidden_size":8,"num_attention_heads":2,"num_key_value_heads":1,"intermediate_size":12,"vocab_size":16,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"max_position_embeddings":1048576}"#,
+        ).unwrap();
+        std::fs::write(
+            base_dir.join("tokenizer.json"),
+            r#"{"version":"1.0","added_tokens":[{"id":14,"content":"<|im_start|>","special":true},{"id":15,"content":"<|im_end|>","special":true}],"model":{"type":"BPE","vocab":{"S":0,"E":1,"C":2,"\u0120":3,"k":4,"e":5,"y":6,"SE":7,"SEC":8,"\u0120k":9,"\u0120ke":10,"\u0120key":11,"A":12,"B":13},"merges":["S E","SE C","\u0120 k","\u0120k e","\u0120ke y"]}}"#,
+        ).unwrap();
+        let fill = |n: usize, s: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| (((i * 7 + 3) % 13) as f32 - 6.0) * s)
+                .collect()
+        };
+        let ones = vec![1.0_f32; 8];
+        let specs: [(&str, &[usize], Vec<f32>); 15] = [
+            ("model.embed_tokens.weight", &[16, 8], fill(128, 0.05)),
+            ("model.layers.0.input_layernorm.weight", &[8], ones.clone()),
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                &[8, 8],
+                fill(64, 0.03),
+            ),
+            (
+                "model.layers.0.self_attn.k_proj.weight",
+                &[4, 8],
+                fill(32, 0.03),
+            ),
+            (
+                "model.layers.0.self_attn.v_proj.weight",
+                &[4, 8],
+                fill(32, 0.03),
+            ),
+            ("model.layers.0.self_attn.q_proj.bias", &[8], fill(8, 0.01)),
+            ("model.layers.0.self_attn.k_proj.bias", &[4], fill(4, 0.01)),
+            ("model.layers.0.self_attn.v_proj.bias", &[4], fill(4, 0.01)),
+            (
+                "model.layers.0.self_attn.o_proj.weight",
+                &[8, 8],
+                fill(64, 0.03),
+            ),
+            (
+                "model.layers.0.post_attention_layernorm.weight",
+                &[8],
+                ones.clone(),
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.weight",
+                &[12, 8],
+                fill(96, 0.03),
+            ),
+            (
+                "model.layers.0.mlp.up_proj.weight",
+                &[12, 8],
+                fill(96, 0.03),
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                &[8, 12],
+                fill(96, 0.03),
+            ),
+            ("model.norm.weight", &[8], ones),
+            ("lm_head.weight", &[16, 8], fill(128, 0.04)),
+        ];
+        let (mut hdr, mut body) = (Vec::with_capacity(15), Vec::new());
+        for (name, shape, data) in &specs {
+            let start = body.len();
+            for &v in data {
+                body.extend_from_slice(&v.to_le_bytes());
             }
-        } else {
-            out.push(c as char);
+            let dims = shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            hdr.push(format!(
+                r#""{name}":{{"dtype":"F32","shape":[{dims}],"data_offsets":[{start},{}]}}"#,
+                body.len()
+            ));
         }
+        let h = format!("{{{}}}", hdr.join(","));
+        let mut st = Vec::with_capacity(8 + h.len() + body.len());
+        st.extend_from_slice(&(h.len() as u64).to_le_bytes());
+        st.extend_from_slice(h.as_bytes());
+        st.extend_from_slice(&body);
+        std::fs::write(base_dir.join("model.safetensors"), st).unwrap();
+
+        let rcpt =
+            compute_model_identity_receipt(Some(base_dir), "tiny-f12-1", "tier0-cpu", None, None)
+                .unwrap();
+        let mut lora = MultiLoraAdapterBundle {
+            schema_version: TV_LORA_V2_SCHEMA_VERSION.to_string(),
+            artifact_id: "lora-f12-1".to_string(),
+            run_id: "run-f12-1".to_string(),
+            magnitude_mode: "plain_lora".to_string(),
+            base_model_id: "tiny-f12-1".to_string(),
+            base_sha256: rcpt.base_sha256,
+            tokenizer_sha256: rcpt.tokenizer_sha256,
+            registry_sha256: "c".repeat(64),
+            weights_sha256: String::new(),
+            bundle_sha256: String::new(),
+            targets: vec![MultiLoraTargetEntry {
+                canonical_key: "gqa_blocks.0.o_proj".to_string(),
+                layer_idx: 0,
+                in_features: 8,
+                out_features: 8,
+                rank: 2,
+                alpha: 8.0,
+                scaling: 4.0,
+                lora_a_sha256: String::new(),
+                lora_b_sha256: String::new(),
+                lora_a: vec![0.45_f32; 16],
+                lora_b: vec![0.65_f32; 16],
+            }],
+        };
+        lora.save_to_dir(adapter_dir).unwrap();
     }
-    None
+
+    #[test]
+    fn f12_1_stage_never_pollutes_active_load_plan_and_failed_activate_preserves_gen0() {
+        let root = std::env::temp_dir().join(format!("tv_d15_f12_1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (base_dir, adapter_dir) = (root.join("base_1m"), root.join("lora_v2"));
+        write_tiny_hf_1m_and_lora(&base_dir, &adapter_dir);
+
+        let eng = load_local_model_engine(&base_dir).unwrap();
+        let rcpt =
+            compute_model_identity_receipt(Some(&base_dir), "tiny-f12-1", "tier0-cpu", None, None)
+                .unwrap();
+        let state = ServerState::new_state(
+            "tiny-f12-1".to_string(),
+            Some(base_dir.clone()),
+            ServeBackend::Tier0(Box::new(eng)),
+            rcpt,
+            ext::PdRuntimeTracker::disabled(),
+        );
+
+        let gen0_plan = state.active_sd_load_plan().unwrap();
+        assert_eq!(gen0_plan.source, "tv.import");
+        assert!(state.staged_sd_load_plan().is_none());
+        let opts = Qwen4GenerateOptions::new(4, 0.0);
+        let gen0_out = state
+            .generate_batched_or_single("SEC key", &[], &opts, 1)
+            .unwrap()
+            .text;
+
+        let stage_req = format!(r#"{{"adapter_dir":"{}"}}"#, adapter_dir.to_string_lossy());
+        let stage_resp: serde_json::Value =
+            serde_json::from_str(&handle_stage(stage_req.as_bytes(), &state).unwrap()).unwrap();
+        let snap_id = stage_resp["snapshot_id"].as_str().unwrap().to_string();
+        let staged_plan_id = stage_resp["staged_load_plan_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(staged_plan_id, gen0_plan.plan_id);
+        assert_eq!(
+            stage_resp["active_load_plan_id"].as_str(),
+            Some(gen0_plan.plan_id.as_str())
+        );
+        assert_eq!(
+            state.active_sd_load_plan().unwrap().plan_id,
+            gen0_plan.plan_id
+        );
+        assert_eq!(state.staged_sd_load_plan().unwrap().plan_id, staged_plan_id);
+        assert_eq!(
+            state.last_emitted_sd_load_plan().unwrap().plan_id,
+            staged_plan_id
+        );
+
+        let st_staged: serde_json::Value =
+            serde_json::from_str(&format_status_json(&state)).unwrap();
+        assert_eq!(
+            st_staged["load_plan_id"].as_str(),
+            Some(gen0_plan.plan_id.as_str())
+        );
+        assert_eq!(
+            st_staged["active_load_plan_id"].as_str(),
+            Some(gen0_plan.plan_id.as_str())
+        );
+        assert_eq!(
+            st_staged["staged_load_plan_id"].as_str(),
+            Some(staged_plan_id.as_str())
+        );
+
+        // Negative control: tamper shard byte before activate -> activate fails (409), preserving gen 0!
+        let st_path = base_dir.join("model.safetensors");
+        let clean_bytes = std::fs::read(&st_path).unwrap();
+        let mut tampered = clean_bytes.clone();
+        if let Some(last_b) = tampered.last_mut() {
+            *last_b ^= 0x55;
+        }
+        std::fs::write(&st_path, &tampered).unwrap();
+        let act_req = format!(r#"{{"snapshot_id":"{snap_id}"}}"#);
+        assert_eq!(
+            handle_activate(act_req.as_bytes(), &state).unwrap_err().0,
+            409
+        );
+        assert_eq!(
+            state.active_sd_load_plan().unwrap().plan_id,
+            gen0_plan.plan_id
+        );
+        assert_eq!(
+            state
+                .generate_batched_or_single("SEC key", &[], &opts, 2)
+                .unwrap()
+                .text,
+            gen0_out
+        );
+        std::fs::write(&st_path, &clean_bytes).unwrap();
+
+        let act_ok: serde_json::Value =
+            serde_json::from_str(&handle_activate(act_req.as_bytes(), &state).unwrap()).unwrap();
+        assert_eq!(act_ok["load_plan"]["source"].as_str(), Some("tv.hot_swap"));
+        assert!(act_ok["staged_load_plan"].is_null() && state.staged_sd_load_plan().is_none());
+        assert_eq!(state.active_sd_load_plan().unwrap().source, "tv.hot_swap");
+
+        let rb_ok: serde_json::Value =
+            serde_json::from_str(&handle_rollback(b"{}", &state).unwrap()).unwrap();
+        assert_eq!(rb_ok["load_plan"]["source"].as_str(), Some("tv.rollback"));
+        assert_eq!(state.active_sd_load_plan().unwrap().source, "tv.rollback");
+        assert_eq!(
+            state
+                .generate_batched_or_single("SEC key", &[], &opts, 3)
+                .unwrap()
+                .text,
+            gen0_out
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

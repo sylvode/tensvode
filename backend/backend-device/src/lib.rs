@@ -1,8 +1,13 @@
 //! `tensvode-backend-device` — Hardware topology, 4-state orthogonal capability matrix, and capability maturity tuples.
 
+pub mod execution_contract;
 pub mod quant_caps;
 pub mod quant_subset_common;
 
+pub use execution_contract::{
+    BackendSelectionPolicy, DeviceExecutionMode, DeviceReadinessStage, ExecutionChannel,
+    ExecutionContractAudit, RequestedExecutionConfig, StageDeviceProvenance, VerifiedHardwareToken,
+};
 pub use quant_caps::{
     FallbackPolicy, QuantKernelAuditEntry, QuantKernelQuery, QuantKernelRegistration,
     QuantKernelRegistry, QuantKernelTier, QuantMathKind, QuantPhase,

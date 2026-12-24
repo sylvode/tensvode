@@ -1,24 +1,71 @@
-//! AMD ROCm / HIP kernel templates and launch planners covering Wave32 WMMA (RDNA 3 / Strix Halo
-//! RDNA 3.5 / RDNA 4) and Wave64 MFMA (CDNA 2 / CDNA 3 / CDNA 4), including Q4/NVFP4 GEMV,
-//! Fused RMSNorm+SwiGLU, Gated DeltaNet, Paged FlashAttention + 1024-token SWA Ring, and
-//! Strix Halo zero-copy unified-memory dispatch.
+//! Self-contained header-free AMD ROCm / HIP C++ kernel catalog and workgroup launch planners
+//! covering Wave32 WMMA (RDNA 3 / Strix Halo RDNA 3.5 / RDNA 4) and Wave64 MFMA (CDNA 2 / 3 / 4).
+//!
+//! All kernel sources avoid external `/opt/rocm/include` headers so `libhiprtc` compiles them
+//! cleanly on minimal container and workstation deployments. Legacy broken templates (such as
+//! elementwise DeltaNet approximations or single-head SWA stubs) are excluded from registration.
 
-use crate::RocmArchProfile;
 use tensvode_core_error::{CoreError, CoreResult};
 
-/// Sliding Window Attention ring capacity (tokens) for paged FlashAttention kernels.
+use crate::hip_probe::RocmArchProfile;
+
+/// Sliding Window Attention ring capacity (tokens) for SWA layers.
 pub const ROCM_SWA_RING_WINDOW: u32 = 1024;
 
 /// Default Local Data Share (LDS) tile budget per workgroup (bytes).
 pub const ROCM_DEFAULT_LDS_BYTES: u32 = 32 * 1024;
 
-/// High-level HIP kernel families compiled or JIT-dispatched for AMD GPUs and APUs.
+/// Self-contained IEEE-754 bitwise `FP16 -> FP32` and `BF16 -> FP32` device helpers requiring zero
+/// external `#include` headers in HIPRTC.
+pub const ROCM_DEVICE_PRELUDE_CPP: &str = r#"
+__device__ inline float tv_bits_to_f32(unsigned int u) {
+    union { unsigned int u; float f; } cvt;
+    cvt.u = u;
+    return cvt.f;
+}
+
+__device__ inline unsigned int tv_f32_to_bits(float f) {
+    union { unsigned int u; float f; } cvt;
+    cvt.f = f;
+    return cvt.u;
+}
+
+__device__ inline float tv_bf16_to_f32(unsigned short b) {
+    return tv_bits_to_f32(((unsigned int)b) << 16);
+}
+
+__device__ inline float tv_f16_to_f32(unsigned short h) {
+    unsigned int sign = ((unsigned int)(h & 0x8000u)) << 16;
+    unsigned int exp = (unsigned int)((h >> 10) & 0x1fu);
+    unsigned int mant = (unsigned int)(h & 0x03ffu);
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return tv_bits_to_f32(sign);
+        }
+        int e = -14;
+        while ((mant & 0x0400u) == 0u) {
+            mant <<= 1;
+            e -= 1;
+        }
+        mant &= 0x03ffu;
+        return tv_bits_to_f32(sign | ((unsigned int)(e + 127) << 23) | (mant << 13));
+    }
+    if (exp == 31u) {
+        return tv_bits_to_f32(sign | (0xffu << 23) | (mant << 13));
+    }
+    return tv_bits_to_f32(sign | ((exp + 112u) << 23) | (mant << 13));
+}
+"#;
+
+/// Verified HIP kernel families compiled via `libhiprtc` for AMD GPUs and unified-memory APUs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RocmKernelKind {
-    Q4Nvfp4Gemv,
+    DenseMatMulF32,
+    DenseGemvBf16F32,
     FusedRmsNormSwiGlu,
-    GatedDeltaNet,
-    PagedFlashAttentionSwa1024,
+    CausalGroupedQueryAttention,
+    SymInt4G32GemvW4A16,
+    Nf4BlockGemvF32,
     StrixHaloZeroCopyUnifiedDispatch,
 }
 
@@ -40,9 +87,11 @@ impl RocmMatrixInstruction {
             RocmArchProfile::Cdna4Gfx950 => Self::MfmaFp4Fp6Wave64,
             RocmArchProfile::Cdna3Gfx942 => Self::MfmaFp8Wave64,
             RocmArchProfile::Cdna2Gfx90a => Self::MfmaWave64,
-            RocmArchProfile::Rdna4Gfx1201 => Self::WmmaFp8Wave32,
+            RocmArchProfile::RadeonAiProR9700Gfx1201 | RocmArchProfile::Rdna4Gfx1201 => {
+                Self::WmmaFp8Wave32
+            }
             RocmArchProfile::StrixHaloGfx1151 | RocmArchProfile::Rdna3Gfx1100 => Self::WmmaWave32,
-            RocmArchProfile::Unprobed => Self::ScalarFallback,
+            RocmArchProfile::UnknownGfx => Self::ScalarFallback,
         }
     }
 }
@@ -60,7 +109,7 @@ pub struct RocmLaunchPlan {
     pub swa_ring_window: Option<u32>,
 }
 
-/// Descriptor for a HIP kernel source template and its hardware contract.
+/// Descriptor for a self-contained HIP kernel source template and its hardware contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RocmKernelDescriptor {
     pub kind: RocmKernelKind,
@@ -81,159 +130,290 @@ pub enum StrixHaloDispatchDecision {
     HybridUnifiedSplit,
 }
 
-/// HIP Wave32 WMMA / Wave64 MFMA Q4 & NVFP4 GEMV kernel template.
-pub const HIP_Q4_NVFP4_GEMV_KERNEL: &str = r#"#include <hip/hip_runtime.h>
-extern "C" __global__ void tv_hip_q4_nvfp4_gemv(
-    const uint8_t* __restrict__ w_packed, const float* __restrict__ scales,
-    const float* __restrict__ x, float* __restrict__ y, uint32_t m, uint32_t k
+/// Self-contained header-free HIP Fused RMSNorm + SwiGLU kernel (Wave32 & Wave64 safe LDS tree).
+pub const HIP_FUSED_RMSNORM_SWIGLU_KERNEL: &str = r#"
+extern "C" __global__ void tv_rocm_fused_rmsnorm_swiglu(
+    const float* __restrict__ x,
+    const float* __restrict__ norm_w,
+    const float* __restrict__ up_proj,
+    float* __restrict__ out,
+    unsigned int rows,
+    unsigned int hidden,
+    float eps
 ) {
-    const uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
-    if (row >= m) { return; }
-    float acc = 0.0f;
-    for (uint32_t col = threadIdx.x * 2u; col < k; col += blockDim.x * 2u) {
-        const uint8_t b = w_packed[(row * k + col) >> 1];
-        const float s = scales[(row * k + col) >> 5];
-        acc = fmaf((float)((int)(b & 0x0Fu) - 8) * s, x[col], acc);
-        if (col + 1u < k) { acc = fmaf((float)((int)(b >> 4) - 8) * s, x[col + 1u], acc); }
-    }
-    for (int off = warpSize / 2; off > 0; off >>= 1) { acc += __shfl_down(acc, off); }
-    if (threadIdx.x == 0) { y[row] = acc; }
-}"#;
-
-/// HIP Fused RMSNorm + SwiGLU activation kernel template.
-pub const HIP_FUSED_RMSNORM_SWIGLU_KERNEL: &str = r#"#include <hip/hip_runtime.h>
-extern "C" __global__ void tv_hip_fused_rmsnorm_swiglu(
-    const float* __restrict__ x, const float* __restrict__ norm_w,
-    const float* __restrict__ up_proj, float* __restrict__ out,
-    uint32_t rows, uint32_t hidden, float eps
-) {
-    const uint32_t row = blockIdx.x;
+    unsigned int row = blockIdx.x;
     if (row >= rows) { return; }
-    float sq_sum = 0.0f;
-    for (uint32_t c = threadIdx.x; c < hidden; c += blockDim.x) {
-        const float v = x[row * hidden + c]; sq_sum += v * v;
+    unsigned int tid = threadIdx.x;
+    __shared__ double s_sq[256];
+    double sq = 0.0;
+    for (unsigned int c = tid; c < hidden; c += blockDim.x) {
+        double v = (double)x[(unsigned long long)row * hidden + c];
+        sq += v * v;
     }
-    __shared__ float shared_sq[64];
-    for (int off = warpSize / 2; off > 0; off >>= 1) { sq_sum += __shfl_down(sq_sum, off); }
-    if (threadIdx.x % warpSize == 0) { shared_sq[threadIdx.x / warpSize] = sq_sum; }
+    s_sq[tid] = sq;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float tot = 0.0f;
-        const uint32_t nw = (blockDim.x + warpSize - 1u) / warpSize;
-        for (uint32_t i = 0; i < nw; ++i) { tot += shared_sq[i]; }
-        shared_sq[0] = rsqrtf(tot / (float)hidden + eps);
+    for (unsigned int s = blockDim.x >> 1; s > 0u; s >>= 1) {
+        if (tid < s) {
+            s_sq[tid] += s_sq[tid + s];
+        }
+        __syncthreads();
     }
+    float inv_rms = rsqrtf((float)(s_sq[0] / (double)hidden) + eps);
+    for (unsigned int c = tid; c < hidden; c += blockDim.x) {
+        unsigned long long idx = (unsigned long long)row * hidden + c;
+        float g = x[idx] * inv_rms * norm_w[c];
+        out[idx] = (g / (1.0f + expf(-g))) * up_proj[idx];
+    }
+}
+"#;
+
+/// Self-contained header-free HIP multi-head / grouped-query causal GQA kernel supporting
+/// arbitrary `head_dim` (`128`, `256`, `257`, ...), batch/head KV addressing, SWA windowing,
+/// virtual zero-logit sink, relative bias, and sigmoid output gate.
+pub const HIP_CAUSAL_GQA_SWA_KERNEL: &str = r#"
+extern "C" __global__ void tv_rocm_causal_gqa_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    const float* __restrict__ sink_bias,
+    const float* __restrict__ rel_q,
+    const float* __restrict__ rel_bias,
+    const float* __restrict__ gate_logits,
+    float* __restrict__ out,
+    unsigned int batch_size,
+    unsigned int seq_len,
+    unsigned int query_pos,
+    unsigned int num_q_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    unsigned int window_size,
+    unsigned int d_rel,
+    unsigned int rel_extent,
+    unsigned int flags,
+    float qk_scale
+) {
+    unsigned int bh = blockIdx.x;
+    unsigned int total_bh = batch_size * num_q_heads;
+    if (bh >= total_bh) { return; }
+    unsigned int b = bh / num_q_heads;
+    unsigned int h = bh % num_q_heads;
+    unsigned int group_size = (num_q_heads / num_kv_heads) > 0u ? (num_q_heads / num_kv_heads) : 1u;
+    unsigned int kh = h / group_size;
+    if (kh >= num_kv_heads) { kh = num_kv_heads - 1u; }
+
+    unsigned int valid_end = (query_pos + 1u < seq_len) ? (query_pos + 1u) : seq_len;
+    unsigned int win_start = (window_size > 0u && valid_end > window_size) ? (valid_end - window_size) : 0u;
+    unsigned int use_zero_sink = (flags & 1u);
+    unsigned int has_sink_bias = (flags & 2u);
+    unsigned int has_rel = (flags & 4u);
+    unsigned int has_gate = (flags & 8u);
+
+    const float* q_bh = q + (unsigned long long)bh * head_dim;
+    float sink_h = (has_sink_bias != 0u && sink_bias != 0) ? sink_bias[bh] : 0.0f;
+
+    __shared__ float s_dot[256];
+    __shared__ float s_score;
+    unsigned int tid = threadIdx.x;
+
+    for (unsigned int d_base = 0u; d_base < head_dim; d_base += blockDim.x) {
+        unsigned int d = d_base + tid;
+        float m = (use_zero_sink != 0u) ? 0.0f : -1.0e30f;
+        float l = (use_zero_sink != 0u) ? 1.0f : 0.0f;
+        float acc = 0.0f;
+
+        for (unsigned int pos = win_start; pos < valid_end; ++pos) {
+            unsigned long long kv_off =
+                (((unsigned long long)b * seq_len + pos) * num_kv_heads + kh) * head_dim;
+            float partial = 0.0f;
+            for (unsigned int i = tid; i < head_dim; i += blockDim.x) {
+                partial += q_bh[i] * k_cache[kv_off + i];
+            }
+            s_dot[tid] = partial;
+            __syncthreads();
+            for (unsigned int s = blockDim.x >> 1; s > 0u; s >>= 1) {
+                if (tid < s) {
+                    s_dot[tid] += s_dot[tid + s];
+                }
+                __syncthreads();
+            }
+            if (tid == 0u) {
+                float rel_term = 0.0f;
+                unsigned int dist = (query_pos >= pos) ? (query_pos - pos) : 0u;
+                if (has_rel != 0u && rel_q != 0 && rel_bias != 0 && dist < rel_extent) {
+                    const float* rq = rel_q + (unsigned long long)bh * d_rel;
+                    const float* rb = rel_bias + (unsigned long long)dist * d_rel;
+                    for (unsigned int r = 0u; r < d_rel; ++r) {
+                        rel_term += rq[r] * rb[r];
+                    }
+                }
+                s_score = s_dot[0] * qk_scale + rel_term - sink_h;
+            }
+            __syncthreads();
+            float sc = s_score;
+            float m_new = (sc > m) ? sc : m;
+            float alpha = expf(m - m_new);
+            float beta = expf(sc - m_new);
+            l = l * alpha + beta;
+            if (d < head_dim) {
+                acc = acc * alpha + beta * v_cache[kv_off + d];
+            }
+            m = m_new;
+            __syncthreads();
+        }
+
+        if (d < head_dim) {
+            float val = (l > 0.0f) ? (acc / l) : 0.0f;
+            if (has_gate != 0u && gate_logits != 0) {
+                float g = gate_logits[(unsigned long long)bh * head_dim + d];
+                val *= 1.0f / (1.0f + expf(-g));
+            }
+            out[(unsigned long long)bh * head_dim + d] = val;
+        }
+        __syncthreads();
+    }
+}
+"#;
+
+/// Self-contained header-free HIP Strix Halo (`gfx1151`) zero-copy coherent unified-memory kernel.
+pub const HIP_STRIX_HALO_ZERO_COPY_UNIFIED_KERNEL: &str = r#"
+extern "C" __global__ void tv_rocm_strix_halo_unified_axpy(
+    const float* __restrict__ unified_src,
+    float* __restrict__ unified_dst,
+    float scale,
+    unsigned int count
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < count) {
+        unified_dst[idx] = scale * unified_src[idx] + unified_dst[idx];
+    }
+}
+"#;
+
+/// Self-contained header-free `tv.sym_int4_v1` `G=32` W4A16 GEMV kernel descriptor source.
+pub const HIP_SYM_INT4_G32_GEMV_W4A16_KERNEL: &str = r#"
+extern "C" __global__ void tv_rocm_sym_int4_g32_gemv_w4a16_tpl(
+    const unsigned char* __restrict__ packed_codes,
+    const unsigned short* __restrict__ scales_f16,
+    const unsigned short* __restrict__ x_f16,
+    const float* __restrict__ bias_f32,
+    float* __restrict__ y_f32,
+    unsigned int out_rows,
+    unsigned int in_cols,
+    unsigned int groups_per_row,
+    unsigned int has_bias
+) {
+    unsigned int row = blockIdx.x;
+    if (row >= out_rows) { return; }
+    unsigned int tid = threadIdx.x;
+    __shared__ double s_acc[256];
+    double acc = 0.0;
+    for (unsigned int g = tid; g < groups_per_row; g += blockDim.x) {
+        unsigned long long g_idx = (unsigned long long)row * groups_per_row + g;
+        unsigned short sb = scales_f16[g_idx];
+        unsigned int sign = ((unsigned int)(sb & 0x8000u)) << 16;
+        unsigned int exp = (unsigned int)((sb >> 10) & 0x1fu);
+        unsigned int mant = (unsigned int)(sb & 0x03ffu);
+        union { unsigned int u; float f; } sc_cvt;
+        if (exp == 0u) {
+            if (mant == 0u) { sc_cvt.u = sign; }
+            else {
+                int e = -14;
+                while ((mant & 0x0400u) == 0u) { mant <<= 1; e -= 1; }
+                mant &= 0x03ffu;
+                sc_cvt.u = sign | ((unsigned int)(e + 127) << 23) | (mant << 13);
+            }
+        } else if (exp == 31u) {
+            sc_cvt.u = sign | (0xffu << 23) | (mant << 13);
+        } else {
+            sc_cvt.u = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        const unsigned char* raw = packed_codes + g_idx * 16ull;
+        unsigned int base_col = g * 32u;
+        unsigned int valid_len = (in_cols - base_col) < 32u ? (in_cols - base_col) : 32u;
+        double g_sum = 0.0;
+        for (unsigned int pos = 0u; pos < valid_len; ++pos) {
+            unsigned char byte = raw[pos >> 1];
+            unsigned int nib = ((pos & 1u) == 0u) ? (byte & 0x0fu) : ((byte >> 4) & 0x0fu);
+            int q = ((nib & 0x08u) != 0u) ? ((int)nib - 16) : (int)nib;
+            unsigned short xb = x_f16[base_col + pos];
+            unsigned int xs = ((unsigned int)(xb & 0x8000u)) << 16;
+            unsigned int xe = (unsigned int)((xb >> 10) & 0x1fu);
+            unsigned int xm = (unsigned int)(xb & 0x03ffu);
+            union { unsigned int u; float f; } x_cvt;
+            if (xe == 0u) {
+                if (xm == 0u) { x_cvt.u = xs; }
+                else {
+                    int e = -14;
+                    while ((xm & 0x0400u) == 0u) { xm <<= 1; e -= 1; }
+                    xm &= 0x03ffu;
+                    x_cvt.u = xs | ((unsigned int)(e + 127) << 23) | (xm << 13);
+                }
+            } else if (xe == 31u) {
+                x_cvt.u = xs | (0xffu << 23) | (xm << 13);
+            } else {
+                x_cvt.u = xs | ((xe + 112u) << 23) | (xm << 13);
+            }
+            g_sum += (double)q * (double)x_cvt.f;
+        }
+        acc += g_sum * (double)sc_cvt.f;
+    }
+    s_acc[tid] = acc;
     __syncthreads();
-    const float inv_rms = shared_sq[0];
-    for (uint32_t c = threadIdx.x; c < hidden; c += blockDim.x) {
-        const float g = x[row * hidden + c] * inv_rms * norm_w[c];
-        out[row * hidden + c] = (g / (1.0f + expf(-g))) * up_proj[row * hidden + c];
+    for (unsigned int s = blockDim.x >> 1; s > 0u; s >>= 1) {
+        if (tid < s) { s_acc[tid] += s_acc[tid + s]; }
+        __syncthreads();
     }
-}"#;
-
-/// HIP Gated DeltaNet linear recurrent state update kernel template.
-pub const HIP_GATED_DELTANET_KERNEL: &str = r#"#include <hip/hip_runtime.h>
-extern "C" __global__ void tv_hip_gated_deltanet_step(
-    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-    const float* __restrict__ alpha, const float* __restrict__ beta,
-    float* __restrict__ state, float* __restrict__ out, uint32_t head_dim
-) {
-    const uint32_t bh = blockIdx.x, d = threadIdx.x;
-    if (d >= head_dim) { return; }
-    float y_d = 0.0f;
-    for (uint32_t j = 0; j < head_dim; ++j) {
-        const uint32_t idx = (bh * head_dim + d) * head_dim + j;
-        const float s_prev = state[idx] * alpha[bh];
-        const float delta = (v[bh * head_dim + d] - s_prev * k[bh * head_dim + j]) * beta[bh];
-        const float s_new = s_prev + delta * k[bh * head_dim + j];
-        state[idx] = s_new;
-        y_d += s_new * q[bh * head_dim + j];
+    if (tid == 0u) {
+        double tot = s_acc[0];
+        if (has_bias != 0u && bias_f32 != 0) { tot += (double)bias_f32[row]; }
+        y_f32[row] = (float)tot;
     }
-    out[bh * head_dim + d] = y_d;
-}"#;
+}
+"#;
 
-/// HIP Paged FlashAttention + 1024-token Sliding Window Attention (SWA) ring kernel template.
-pub const HIP_PAGED_FLASH_ATTENTION_SWA1024_KERNEL: &str = r#"#include <hip/hip_runtime.h>
-#define TV_ROCM_SWA_RING_WINDOW 1024u
-extern "C" __global__ void tv_hip_paged_flash_attn_swa1024(
-    const float* __restrict__ q, const float* __restrict__ k_pages,
-    const float* __restrict__ v_pages, const uint32_t* __restrict__ page_table,
-    float* __restrict__ out, uint32_t seq_len, uint32_t head_dim, uint32_t page_size, float inv_sqrt_d
-) {
-    const uint32_t bh = blockIdx.x, d = threadIdx.x;
-    if (d >= head_dim) { return; }
-    const uint32_t win_start = (seq_len > TV_ROCM_SWA_RING_WINDOW) ? (seq_len - TV_ROCM_SWA_RING_WINDOW) : 0u;
-    float r_max = -1.0e30f, r_sum = 0.0f, acc = 0.0f;
-    for (uint32_t pos = win_start; pos < seq_len; ++pos) {
-        const uint32_t rp = pos % TV_ROCM_SWA_RING_WINDOW;
-        const uint32_t kv_base = (page_table[rp / page_size] * page_size + (rp % page_size)) * head_dim;
-        float dot = 0.0f;
-        for (uint32_t i = 0; i < head_dim; ++i) { dot += q[bh * head_dim + i] * k_pages[kv_base + i]; }
-        const float s = dot * inv_sqrt_d, nm = fmaxf(r_max, s);
-        const float ep = expf(r_max - nm), ec = expf(s - nm);
-        r_sum = r_sum * ep + ec; acc = acc * ep + ec * v_pages[kv_base + d]; r_max = nm;
-    }
-    out[bh * head_dim + d] = (r_sum > 0.0f) ? (acc / r_sum) : 0.0f;
-}"#;
-
-/// HIP Strix Halo (`gfx1151`) zero-copy coherent unified-memory dispatch kernel template.
-pub const HIP_STRIX_HALO_ZERO_COPY_UNIFIED_KERNEL: &str = r#"#include <hip/hip_runtime.h>
-extern "C" __global__ void tv_hip_strix_halo_unified_axpy(
-    const float* __restrict__ unified_src, float* __restrict__ unified_dst, float scale, uint32_t count
-) {
-    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < count) { unified_dst[idx] = fmaf(scale, unified_src[idx], unified_dst[idx]); }
-}"#;
-
-static ALL_ROCM_KERNELS: [RocmKernelDescriptor; 5] = [
+static ALL_ROCM_KERNELS: [RocmKernelDescriptor; 4] = [
     RocmKernelDescriptor {
-        kind: RocmKernelKind::Q4Nvfp4Gemv,
-        entry_name: "tv_hip_q4_nvfp4_gemv",
-        hip_source: HIP_Q4_NVFP4_GEMV_KERNEL,
-        min_lds_bytes: 4096,
+        kind: RocmKernelKind::SymInt4G32GemvW4A16,
+        entry_name: "tv_rocm_sym_int4_g32_gemv_w4a16_tpl",
+        hip_source: HIP_SYM_INT4_G32_GEMV_W4A16_KERNEL,
+        min_lds_bytes: 2048,
         supports_unified_zero_copy: true,
     },
     RocmKernelDescriptor {
         kind: RocmKernelKind::FusedRmsNormSwiGlu,
-        entry_name: "tv_hip_fused_rmsnorm_swiglu",
+        entry_name: "tv_rocm_fused_rmsnorm_swiglu",
         hip_source: HIP_FUSED_RMSNORM_SWIGLU_KERNEL,
-        min_lds_bytes: 256,
+        min_lds_bytes: 2048,
         supports_unified_zero_copy: true,
     },
     RocmKernelDescriptor {
-        kind: RocmKernelKind::GatedDeltaNet,
-        entry_name: "tv_hip_gated_deltanet_step",
-        hip_source: HIP_GATED_DELTANET_KERNEL,
-        min_lds_bytes: 8192,
-        supports_unified_zero_copy: true,
-    },
-    RocmKernelDescriptor {
-        kind: RocmKernelKind::PagedFlashAttentionSwa1024,
-        entry_name: "tv_hip_paged_flash_attn_swa1024",
-        hip_source: HIP_PAGED_FLASH_ATTENTION_SWA1024_KERNEL,
-        min_lds_bytes: 16384,
+        kind: RocmKernelKind::CausalGroupedQueryAttention,
+        entry_name: "tv_rocm_causal_gqa_f32",
+        hip_source: HIP_CAUSAL_GQA_SWA_KERNEL,
+        min_lds_bytes: 2048,
         supports_unified_zero_copy: true,
     },
     RocmKernelDescriptor {
         kind: RocmKernelKind::StrixHaloZeroCopyUnifiedDispatch,
-        entry_name: "tv_hip_strix_halo_unified_axpy",
+        entry_name: "tv_rocm_strix_halo_unified_axpy",
         hip_source: HIP_STRIX_HALO_ZERO_COPY_UNIFIED_KERNEL,
         min_lds_bytes: 0,
         supports_unified_zero_copy: true,
     },
 ];
 
-/// Returns all built-in AMD ROCm/HIP kernel descriptors.
+/// Returns all verified header-free AMD ROCm/HIP kernel descriptors.
 #[must_use]
 pub fn all_rocm_kernels() -> &'static [RocmKernelDescriptor] {
     &ALL_ROCM_KERNELS
 }
 
-/// Performs static source integrity validation on a HIP kernel template.
+/// Performs static source integrity validation on a self-contained HIP kernel template
+/// (ensuring zero external `#include` headers, valid `__global__` entry point, and balanced braces).
 #[must_use]
 pub fn validate_hip_kernel_source(desc: &RocmKernelDescriptor) -> bool {
     let src = desc.hip_source;
-    if !src.contains("__global__") || !src.contains(desc.entry_name) {
+    if src.contains("#include") || !src.contains("__global__") || !src.contains(desc.entry_name) {
         return false;
     }
     let mut depth: i32 = 0;
@@ -250,41 +430,33 @@ pub fn validate_hip_kernel_source(desc: &RocmKernelDescriptor) -> bool {
     depth == 0
 }
 
-fn checked_ceil_div_u32(num: usize, den: usize) -> CoreResult<u32> {
-    if num == 0 || den == 0 {
-        return Err(CoreError::InvalidLayout(
-            "launch dimensions must be non-zero",
-        ));
-    }
-    u32::try_from(num.div_ceil(den)).map_err(|_| CoreError::InvalidLayout("grid dim exceeds u32"))
-}
-
 fn effective_wavefront(profile: RocmArchProfile) -> u32 {
     let w = profile.wavefront_width();
     if w == 0 { 32 } else { w }
 }
 
-/// Plans HIP workgroup geometry for Q4 / NVFP4 GEMV (`Wave32 WMMA` on RDNA, `Wave64 MFMA` on CDNA).
-pub fn plan_q4_nvfp4_gemv(
+/// Plans HIP workgroup geometry for `tv.sym_int4_v1` `G=32` W4A16 GEMV/GEMM.
+pub fn plan_sym_int4_g32_gemv(
     profile: RocmArchProfile,
-    m: usize,
-    k: usize,
-    n: usize,
+    out_rows: usize,
+    in_cols: usize,
+    batch_m: usize,
 ) -> CoreResult<RocmLaunchPlan> {
-    if m == 0 || k == 0 || n == 0 {
+    if out_rows == 0 || in_cols == 0 || batch_m == 0 {
         return Err(CoreError::InvalidLayout(
-            "Q4/NVFP4 GEMV dims must be non-zero",
+            "sym_int4_g32 GEMV/GEMM dims must be non-zero",
         ));
     }
     let wave = effective_wavefront(profile);
-    let rows_per_block = if wave == 64 { 4_u32 } else { 8_u32 };
-    let grid_x = checked_ceil_div_u32(m, rows_per_block as usize)?;
-    let grid_y = u32::try_from(n).map_err(|_| CoreError::InvalidLayout("n exceeds u32"))?;
+    let grid_x =
+        u32::try_from(out_rows).map_err(|_| CoreError::InvalidLayout("out_rows exceeds u32"))?;
+    let grid_y =
+        u32::try_from(batch_m).map_err(|_| CoreError::InvalidLayout("batch_m exceeds u32"))?;
     Ok(RocmLaunchPlan {
-        kind: RocmKernelKind::Q4Nvfp4Gemv,
+        kind: RocmKernelKind::SymInt4G32GemvW4A16,
         grid_dim: [grid_x, grid_y, 1],
-        block_dim: [wave, rows_per_block, 1],
-        lds_bytes: 4096,
+        block_dim: [256, 1, 1],
+        lds_bytes: 2048,
         wavefront_width: wave,
         matrix_isa: RocmMatrixInstruction::for_profile(profile),
         zero_copy_unified: profile.is_unified_memory_apu(),
@@ -308,8 +480,8 @@ pub fn plan_fused_rmsnorm_swiglu(
     Ok(RocmLaunchPlan {
         kind: RocmKernelKind::FusedRmsNormSwiGlu,
         grid_dim: [grid_x, 1, 1],
-        block_dim: [(wave * 4).min(256), 1, 1],
-        lds_bytes: 256,
+        block_dim: [256, 1, 1],
+        lds_bytes: 2048,
         wavefront_width: wave,
         matrix_isa: RocmMatrixInstruction::for_profile(profile),
         zero_copy_unified: profile.is_unified_memory_apu(),
@@ -317,38 +489,7 @@ pub fn plan_fused_rmsnorm_swiglu(
     })
 }
 
-/// Plans HIP workgroup geometry for Gated DeltaNet recurrent state updates.
-pub fn plan_gated_deltanet(
-    profile: RocmArchProfile,
-    batch: usize,
-    num_heads: usize,
-    head_dim: usize,
-) -> CoreResult<RocmLaunchPlan> {
-    if batch == 0 || num_heads == 0 || head_dim == 0 {
-        return Err(CoreError::InvalidLayout(
-            "Gated DeltaNet dims must be non-zero",
-        ));
-    }
-    let bh = batch
-        .checked_mul(num_heads)
-        .ok_or(CoreError::InvalidLayout("bh overflow"))?;
-    let wave = effective_wavefront(profile);
-    let block_x = u32::try_from(head_dim.clamp(wave as usize, 256))
-        .map_err(|_| CoreError::InvalidLayout("head_dim exceeds u32"))?;
-    let grid_x = u32::try_from(bh).map_err(|_| CoreError::InvalidLayout("bh exceeds u32"))?;
-    Ok(RocmLaunchPlan {
-        kind: RocmKernelKind::GatedDeltaNet,
-        grid_dim: [grid_x, 1, 1],
-        block_dim: [block_x, 1, 1],
-        lds_bytes: 8192,
-        wavefront_width: wave,
-        matrix_isa: RocmMatrixInstruction::for_profile(profile),
-        zero_copy_unified: profile.is_unified_memory_apu(),
-        swa_ring_window: None,
-    })
-}
-
-/// Plans HIP workgroup geometry for Paged FlashAttention with a 1024-token SWA Ring buffer.
+/// Plans HIP workgroup geometry for multi-head / grouped-query causal GQA with arbitrary `head_dim`.
 pub fn plan_paged_flash_attention_swa(
     profile: RocmArchProfile,
     batch_heads: usize,
@@ -358,19 +499,17 @@ pub fn plan_paged_flash_attention_swa(
 ) -> CoreResult<RocmLaunchPlan> {
     if batch_heads == 0 || seq_len == 0 || head_dim == 0 || page_size == 0 {
         return Err(CoreError::InvalidLayout(
-            "Paged FlashAttention dims must be non-zero",
+            "Causal GQA attention dims must be non-zero",
         ));
     }
     let wave = effective_wavefront(profile);
-    let block_x = u32::try_from(head_dim.clamp(wave as usize, 256))
-        .map_err(|_| CoreError::InvalidLayout("head_dim exceeds u32"))?;
     let grid_x = u32::try_from(batch_heads)
         .map_err(|_| CoreError::InvalidLayout("batch_heads exceeds u32"))?;
     Ok(RocmLaunchPlan {
-        kind: RocmKernelKind::PagedFlashAttentionSwa1024,
+        kind: RocmKernelKind::CausalGroupedQueryAttention,
         grid_dim: [grid_x, 1, 1],
-        block_dim: [block_x, 1, 1],
-        lds_bytes: ROCM_DEFAULT_LDS_BYTES,
+        block_dim: [256, 1, 1],
+        lds_bytes: 2048,
         wavefront_width: wave,
         matrix_isa: RocmMatrixInstruction::for_profile(profile),
         zero_copy_unified: profile.is_unified_memory_apu(),
@@ -378,7 +517,7 @@ pub fn plan_paged_flash_attention_swa(
     })
 }
 
-/// Selects optimal Strix Halo (`gfx1151`) zero-copy unified-memory routing between the 40-CU
+/// Selects Strix Halo (`gfx1151`) zero-copy unified-memory routing between the 40-CU
 /// RDNA 3.5 GPU and Zen 5 AVX-512 VNNI/BF16 CPU cores.
 #[must_use]
 pub const fn plan_strix_halo_unified_dispatch(

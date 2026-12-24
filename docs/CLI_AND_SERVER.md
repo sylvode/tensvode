@@ -11,9 +11,10 @@ Complete command-line, OpenAI HTTP API, Structured Outputs, environment variable
 | `tv pull` | `tv pull <alias\|org/repo[:quant]> [--with-extras]` | Resumable download into `$TV_MODELS_DIR` (`~/.cache/tensvode/models/`) with `HF_ENDPOINT` mirror support. |
 | `tv list` | `tv list` (`tv ls`) | Lists cached local models with disk size/format and curated aliases. |
 | `tv rm` | `tv rm <name>` (`tv remove`) | Removes a cached model directory from the local cache. |
-| `tv chat` | `tv chat <alias\|--model path> [--max-tokens N] [--effort none\|low\|medium\|high] [--think-budget N]` | Interactive multi-turn terminal chat with live streaming, stateful KV prefix reuse, and slash commands (`/help`, `/clear`, `/stats`, `/max`, `/effort`, `/think`, `/exit`). |
-| `tv infer` | `tv infer --model <alias\|path> [--prompt <text>] [--max-tokens N] [--temperature T] [--draft-k K] [--draft-model <dir>]` | Single-turn local inference with TTFT, ITL, and decode throughput metrics. |
-| `tv serve` | `tv serve --model <alias\|path> [--adapter <dir>] [--require-real-model] [--enable-ws] [--enable-quic [--quic-port P]] [--enable-webtransport] [--max-realtime-sessions N] [--kv-cache-dir <dir> --kv-cache-max-mib M] [--jev-head <dir> \| --allow-builtin-jev] [--run-id <id>] [--host 127.0.0.1] [--port 8080]` | Multi-threaded OpenAI & Anthropic HTTP/1.1 + SSE, WebSocket `/v1/realtime`, binary TCP `tv-tcp/v1`, UDP QUIC & WebTransport server with lease-aware SSD KV paging, Structured Outputs, `/v1/decisions`, live adapter/compose hot-swap, and cryptographic model receipts. |
+| `tv chat` | `tv chat <alias\|--model path> [--backend auto\|cpu\|metal\|cuda\|rocm] [--device <ordinal>] [--execution resident\|streamed\|hybrid] [--max-tokens N] [--effort none\|low\|medium\|high] [--think-budget N]` | Interactive multi-turn terminal chat with live streaming, stateful KV prefix reuse, and slash commands (`/help`, `/clear`, `/stats`, `/max`, `/effort`, `/think`, `/exit`). |
+| `tv infer` | `tv infer --model <alias\|path> [--backend auto\|cpu\|metal\|cuda\|rocm] [--device <ordinal>] [--execution resident\|streamed\|hybrid] [--prompt <text>] [--max-tokens N] [--temperature T] [--draft-k K] [--draft-model <dir>]` | Single-turn local inference with TTFT, ITL, and decode throughput metrics. |
+| `tv serve` | `tv serve --model <alias\|path> [--backend auto\|cpu\|metal\|cuda\|rocm] [--device <ordinal>] [--execution resident\|streamed\|hybrid] [--adapter <dir>] [--require-real-model] [--enable-ws] [--enable-quic [--quic-port P]] [--enable-webtransport] [--max-realtime-sessions N] [--kv-cache-dir <dir> --kv-cache-max-mib M] [--jev-head <dir> \| --allow-builtin-jev] [--run-id <id>] [--host 127.0.0.1] [--port 8080]` | Multi-threaded OpenAI & Anthropic HTTP/1.1 + SSE, WebSocket `/v1/realtime`, binary TCP `tv-tcp/v1`, UDP QUIC & WebTransport server with lease-aware SSD KV paging, Structured Outputs, `/v1/decisions`, live adapter/compose hot-swap, and cryptographic model receipts. |
+| `tv model` | `tv model <load-plan\|check-load-plan> <model-dir> [--stage import\|cache_hit\|hot_swap\|rollback] [--approved-plan <file> \| --sd-report <file>] [--enforce] [--out <file>]` | Emits and enforces `sd.model-load-plan/1` artifact inventories (covering `payload.tvq`, `merkle.mrkl`, `quant.manifest.json`, and `tokenizer.json` on `TVQPACK` v5 bundles). |
 | `tv quant` | `tv quant <inspect\|decompose\|inventory\|compose\|build\|verify\|extract\|edit\|calibrate\|plan\|materialize\|import\|compile\|migrate\|rollback\|bench>` | Unified quantization, transactional single-expert editing, Merkle-verified `TVQPACK` packaging, and offline import. |
 | `tv compose` | `tv compose <inspect\|validate\|diff\|compile\|compare\|verify\|adapt>` | Declarative model decomposition, graph overlay compilation, and parent-isolation verification. |
 | `tv component` | `tv component <profile\|select\|extract\|reconstruct>` | Physical MoE expert pruning and lossless inverse-delta reconstruction. |
@@ -23,7 +24,7 @@ Complete command-line, OpenAI HTTP API, Structured Outputs, environment variable
 | `tv bench realtime` | `tv bench realtime ...` | Real-time streaming and barge-in latency benchmark harness. |
 | `tv bench prefill` | `tv bench prefill --model <path> --tokens 2048,4096,20441` | Long-context prefill and decode scaling benchmark. |
 | `tv bench kv` | `tv bench kv` | Local NVMe SSD 4 KiB KV slab read/write benchmark. |
-| `tv inspect` | `tv inspect` | Probes detected accelerators (Metal, CUDA, CPU SIMD, plus optional CANN/ROCm/Level Zero loaders) and memory budgets. |
+| `tv inspect` | `tv inspect [--backend <name>] [--device <ordinal>] [--json]` | Probes detected accelerators (Metal, CUDA, ROCm/HIP, CPU SIMD, plus optional CANN/Level Zero loaders), ISA/wavefront capabilities, and memory budgets. |
 | `tv classify` | `tv classify [--model <path>] <payload>` | Classification inference task. |
 | `tv redact` | `tv redact [--model <path>] <payload>` | Sequence tagging and sensitive-data redaction task. |
 | `tv embed` | `tv embed [--model <path>] <payload>` | Dense vector embedding generation. |
@@ -95,6 +96,21 @@ Responses report `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total_
 | `TV_CUDA_TP_CHUNK_SIZE` | `2048` | Token chunk size for multi-GPU TP prefill. |
 | `TV_CUDA_DRIVER_LIB` / `TV_NVRTC_LIB` | auto | Optional explicit paths to `libcuda.so.1` and `libnvrtc.so` (falls back to `nvcc --ptx` if needed). |
 | `TV_CUDA_CACHE_DIR` | `~/.cache/tensvode/cuda-ptx` | Content-addressed disk cache for compiled PTX modules. |
+
+### AMD ROCm / HIP (`--features "cpu rocm"`)
+
+| Variable | Default | Description |
+| :--- | :---: | :--- |
+| `TV_ROCM_HIP_LIB` / `TV_ROCM_HIPRTC_LIB` | auto | Optional explicit paths to `libamdhip64.so` and `libhiprtc.so` (invalid explicit paths fail closed without silent CPU fallback). |
+| `ROCM_PATH` | `/opt/rocm` | Root ROCm installation prefix searched for `lib/libamdhip64.so` and `lib/libhiprtc.so` when explicit library paths are unset. |
+| `TV_ROCM_CACHE_DIR` | `~/.cache/tensvode/rocm-hsaco` | Atomic content-addressed cache for HIPRTC-compiled code objects keyed by kernel source, ISA, wavefront width, and runtime version. |
+| `TV_SD_APPROVED_LOAD_PLAN` | unset | Optional path to an externally approved `sd.model-load-plan/1` JSON manifest enforced before `tv serve` startup and hot-swap activation. |
+
+Execution modes with `--backend rocm --device <ordinal> --execution <mode>` (live GPU execution requires Linux `/dev/kfd` and AMD ROCm user-space libraries):
+
+- `resident`: Keeps backbone weights, `1,048,576`-token baseline paged KV slots (`8` global + `40` sliding-window slots on `Inkling-2-Mini`), and causal compute on the target GPU (`gfx942` MI300X 192 GB, `gfx1201` Radeon AI PRO R9700 32 GB, or `gfx1151` Strix Halo unified memory within available physical RAM). Over-budget loads (such as an `18.81 GiB` `Group32Q4` bundle on a 16 GB card or dual-generation hot-swap exceeding 32 GB) fail closed with exit code `61` (`BudgetInfeasible`).
+- `streamed`: Double-buffers MoE expert slabs layer-by-layer over host-to-device DMA while executing compute on the GPU, allowing `18.81 GiB` `Group32Q4` packages to run on 16 GB discrete GPUs (`gfx1201` Radeon RX 9070 XT) with explicit DMA byte accounting.
+- `hybrid`: Permits mixed GPU/CPU stage execution and reports exact per-stage and per-window device attribution in serving telemetry.
 
 ### Apple Silicon Metal & Large MoE Tuning
 

@@ -670,6 +670,7 @@ pub(crate) fn prefill_with_l1_and_ssd_kv(
 )> {
     let mut lease = None;
     let mut restored_prefix = 0_usize;
+    let ssd_domain = epoch.ssd_isolation_domain(domain, context_digest);
     let mut session_opt = if prompt_ids.len() >= 2 {
         l1_cache
             .lock()
@@ -687,7 +688,7 @@ pub(crate) fn prefill_with_l1_and_ssd_kv(
         && let Some(cache) = ssd_kv
         && prompt_ids.len() >= 2
         && let Some((matched, restored, guard)) =
-            cache.restore_and_lease(domain, prompt_ids, weights, ctx_limit)?
+            cache.restore_and_lease(ssd_domain, prompt_ids, weights, ctx_limit)?
     {
         restored_prefix = matched;
         lease = Some(guard);
@@ -745,10 +746,12 @@ pub(crate) fn prefill_with_l1_and_ssd_kv(
             );
         }
         if let Some(cache) = ssd_kv
-            && cache.persist_session(domain, sp_slice, &session).is_ok()
+            && cache
+                .persist_session(ssd_domain, sp_slice, &session)
+                .is_ok()
             && lease.is_none()
         {
-            lease = cache.acquire_lease(domain, sp_slice).ok();
+            lease = cache.acquire_lease(ssd_domain, sp_slice).ok();
         }
     }
 
@@ -778,10 +781,12 @@ pub(crate) fn prefill_with_l1_and_ssd_kv(
             );
         }
         if let Some(cache) = ssd_kv
-            && cache.persist_session(domain, tail_slice, &session).is_ok()
+            && cache
+                .persist_session(ssd_domain, tail_slice, &session)
+                .is_ok()
             && lease.is_none()
         {
-            lease = cache.acquire_lease(domain, tail_slice).ok();
+            lease = cache.acquire_lease(ssd_domain, tail_slice).ok();
         }
     }
 

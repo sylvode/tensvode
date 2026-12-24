@@ -67,6 +67,18 @@ pub struct SdLoadPlanObject {
     pub role: Option<String>,
 }
 
+/// Cryptographic digest record for a runtime-compiled or prebuilt GPU kernel module
+/// (e.g., HIPRTC code object or locked HSACO), tracked separately from model weight objects
+/// so `sd.model-load-plan/1` object comparisons remain 100% compatible with `sd model compare`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdKernelModuleDigest {
+    pub module_id: String,
+    pub backend: String,
+    pub arch_tag: String,
+    pub code_object_sha256: String,
+    pub source_or_hsaco_sha256: String,
+}
+
 /// Runtime model load plan emitted before import, cache hit, hot swap, or rollback (`sd.model-load-plan/1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SdModelLoadPlan {
@@ -75,9 +87,18 @@ pub struct SdModelLoadPlan {
     pub source: String,
     pub digest_mode: String,
     pub objects: Vec<SdLoadPlanObject>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernel_modules: Vec<SdKernelModuleDigest>,
 }
 
 impl SdModelLoadPlan {
+    /// Attaches verified GPU kernel module digests (e.g., HIPRTC / HSACO) without altering model object comparison.
+    #[must_use]
+    pub fn with_kernel_modules(mut self, modules: Vec<SdKernelModuleDigest>) -> Self {
+        self.kernel_modules = modules;
+        self
+    }
+
     /// Parses an `sd.model-load-plan/1` JSON string fail-closed.
     pub fn from_json_str(raw: &str) -> CoreResult<Self> {
         let parsed: Self = serde_json::from_str(raw)
@@ -377,6 +398,9 @@ fn classify_unindexed_dir_role(file_name: &str) -> Option<&'static str> {
     ) {
         return Some("manifest");
     }
+    if lower == "merkle.mrkl" || lower.ends_with(".mrkl") || lower.ends_with(".qidx") {
+        return Some("integrity_sidecar");
+    }
     None
 }
 
@@ -632,6 +656,64 @@ pub fn build_sd_model_load_plan(
                     objects.push(build_file_object(name.clone(), p, role, tensors)?);
                 }
             }
+            // For sharded TVQPACK v1.0 packages (`quant.manifest.json` + `shards/*.tvq`, `engram/*.tvq`,
+            // `index/*.qidx`, `assets/*`), enumerate regular files in canonical TVQPACK subdirectories.
+            if regular_files.contains_key("quant.manifest.json") {
+                for (subdir, ext_filter, forced_role) in [
+                    ("shards", Some("tvq"), Some("weights")),
+                    ("engram", Some("tvq"), Some("weights")),
+                    ("index", Some("qidx"), Some("integrity_sidecar")),
+                    ("assets", None, None),
+                ] {
+                    let sub_path = target_path.join(subdir);
+                    if !sub_path.is_dir() {
+                        continue;
+                    }
+                    let sub_rd = std::fs::read_dir(&sub_path).map_err(|e| {
+                        CoreError::IoError(format!(
+                            "failed to read TVQPACK subdirectory {}: {e}",
+                            sub_path.display()
+                        ))
+                    })?;
+                    let mut sub_files: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+                    for ent_res in sub_rd {
+                        let ent = ent_res.map_err(|e| CoreError::IoError(e.to_string()))?;
+                        let ft = ent
+                            .file_type()
+                            .map_err(|e| CoreError::IoError(e.to_string()))?;
+                        if ft.is_file()
+                            && let Some(fname) = ent.file_name().to_str()
+                        {
+                            sub_files.insert(fname.to_string(), ent.path());
+                        }
+                    }
+                    for (fname, fpath) in sub_files {
+                        if let Some(req_ext) = ext_filter {
+                            let ok_ext = fpath
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case(req_ext));
+                            if !ok_ext {
+                                continue;
+                            }
+                        }
+                        let Some(role) =
+                            forced_role.or_else(|| classify_unindexed_dir_role(&fname))
+                        else {
+                            continue;
+                        };
+                        if role == "weights" {
+                            weight_count += 1;
+                        }
+                        objects.push(build_file_object(
+                            format!("{subdir}/{fname}"),
+                            &fpath,
+                            role,
+                            Vec::new(),
+                        )?);
+                    }
+                }
+            }
             if weight_count == 0 {
                 return Err(CoreError::ArtifactCorrupted(
                     "model directory contains no verifiable weight files (.safetensors, .gguf, or payload.tvq)",
@@ -661,6 +743,7 @@ pub fn build_sd_model_load_plan(
         source,
         digest_mode,
         objects,
+        kernel_modules: Vec::new(),
     };
     maybe_emit_sd_load_plan_sink(&plan);
     Ok(plan)
@@ -1055,6 +1138,86 @@ mod tests {
             cmp_tampered.digest_mismatches,
             vec!["part2.safetensors".to_string()]
         );
+
+        // 3. D08/F10/F11: TVQPACK directory load plan includes `merkle.mrkl` (`integrity_sidecar`),
+        //    mutating or deleting `merkle.mrkl` alters `plan_id` and fails approved-plan verification,
+        //    and `kernel_modules` omits cleanly on empty while round-tripping HIPRTC/HSACO digests.
+        let tvq_dir = tmp.join("tvq_v5_sidecar");
+        std::fs::create_dir_all(&tvq_dir).unwrap();
+        std::fs::write(tvq_dir.join("payload.tvq"), b"TVQINK2F\x05\x00\x00\x00stub").unwrap();
+        std::fs::write(
+            tvq_dir.join("quant.manifest.json"),
+            br#"{"schema":"tv-tvqpack-inkling2/v1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tvq_dir.join("merkle.mrkl"),
+            format!("[\"{}\"]", "ab".repeat(32)),
+        )
+        .unwrap();
+        std::fs::write(tvq_dir.join("tokenizer.json"), br#"{"version":"1.0"}"#).unwrap();
+
+        let tvq_approved =
+            build_sd_model_load_plan(&tvq_dir, None, SdLoadPlanLifecycle::Import, None).unwrap();
+        assert_eq!(tvq_approved.objects.len(), 4);
+        assert!(
+            !tvq_approved
+                .to_json_string()
+                .unwrap()
+                .contains("kernel_modules"),
+            "empty kernel_modules must skip serialization for wire parity"
+        );
+        let merkle_obj = tvq_approved
+            .objects
+            .iter()
+            .find(|o| o.relative_path == "merkle.mrkl")
+            .unwrap();
+        assert_eq!(merkle_obj.role.as_deref(), Some("integrity_sidecar"));
+        assert!(merkle_obj.sha256.as_ref().is_some_and(|s| s.len() == 64));
+
+        // Mutate 1 byte in `merkle.mrkl` -> changes `plan_id` and fails `digest_mismatch`!
+        std::fs::write(
+            tvq_dir.join("merkle.mrkl"),
+            format!("[\"{}\"]", "cd".repeat(32)),
+        )
+        .unwrap();
+        let tvq_mutated =
+            build_sd_model_load_plan(&tvq_dir, None, SdLoadPlanLifecycle::HotSwap, None).unwrap();
+        assert_ne!(tvq_mutated.plan_id, tvq_approved.plan_id);
+        let cmp_merkle_mut = verify_regenerated_against_approved_plan(&tvq_approved, &tvq_mutated);
+        assert_eq!(cmp_merkle_mut.decision, "review");
+        assert_eq!(cmp_merkle_mut.reason, "digest_mismatch");
+        assert_eq!(
+            cmp_merkle_mut.digest_mismatches,
+            vec!["merkle.mrkl".to_string()]
+        );
+
+        // Delete `merkle.mrkl` -> fails `object_set`!
+        std::fs::remove_file(tvq_dir.join("merkle.mrkl")).unwrap();
+        let tvq_deleted =
+            build_sd_model_load_plan(&tvq_dir, None, SdLoadPlanLifecycle::HotSwap, None).unwrap();
+        let cmp_merkle_del = verify_regenerated_against_approved_plan(&tvq_approved, &tvq_deleted);
+        assert_eq!(cmp_merkle_del.decision, "review");
+        assert_eq!(cmp_merkle_del.reason, "object_set");
+        assert_eq!(
+            cmp_merkle_del.missing_from_plan,
+            vec!["merkle.mrkl".to_string()]
+        );
+
+        // Separate HIPRTC/HSACO kernel module digest tracking preserves `is_eligible()` object comparison.
+        let with_hip_mod = tvq_approved
+            .clone()
+            .with_kernel_modules(vec![SdKernelModuleDigest {
+                module_id: "ink2_g32_q4_situ_v1".to_string(),
+                backend: "rocm".to_string(),
+                arch_tag: "gfx942".to_string(),
+                code_object_sha256: "11".repeat(32),
+                source_or_hsaco_sha256: "22".repeat(32),
+            }]);
+        let roundtrip =
+            SdModelLoadPlan::from_json_str(&with_hip_mod.to_json_string().unwrap()).unwrap();
+        assert_eq!(roundtrip.kernel_modules.len(), 1);
+        assert!(verify_regenerated_against_approved_plan(&tvq_approved, &roundtrip).is_eligible());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

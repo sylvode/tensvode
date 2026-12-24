@@ -15,6 +15,7 @@ cpu = ["dep:tensvode-cpu-core"]
 metal = ["dep:tensvode-metal-core", "tensvode-metal-core/metal"]
 cuda = ["dep:tensvode-cuda-core"]
 cann = ["dep:tensvode-cann-core"]
+rocm = ["dep:tensvode-backend-rocm"]
 
 [dependencies]
 tensvode-core-types.workspace = true
@@ -49,6 +50,7 @@ tensvode-cpu-core = { workspace = true, optional = true }
 tensvode-metal-core = { workspace = true, optional = true }
 tensvode-cuda-core = { workspace = true, optional = true }
 tensvode-cann-core = { workspace = true, optional = true }
+tensvode-backend-rocm = { workspace = true, optional = true }
 tensvode-backend-core.workspace = true
 tensvode-kv-core.workspace = true
 tensvode-quant-pack.workspace = true

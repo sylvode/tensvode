@@ -79,6 +79,7 @@ pub mod inkling2_fused_cuda;
 pub mod inkling2_fused_decode;
 pub mod inkling2_fused_math;
 pub mod inkling2_fused_metal;
+pub mod inkling2_fused_rocm;
 pub mod inkling2_fused_tvqpack;
 pub mod inkling2_gguf;
 pub mod inkling2_gguf_to_tvqpack;
@@ -91,6 +92,7 @@ pub mod inkling2_native_bridge;
     clippy::chunks_exact_to_as_chunks
 )]
 pub(crate) mod inkling2_resident_wire;
+pub mod inkling2_rocm_kv;
 pub mod inkling2_ssd_kv;
 pub mod inkling2_stage0_surgery;
 #[allow(
@@ -105,6 +107,7 @@ pub mod inkling2_strict;
     clippy::chunks_exact_to_as_chunks
 )]
 pub mod inkling2_tap;
+pub mod inkling2_v5_verify;
 #[allow(
     clippy::collapsible_if,
     clippy::manual_is_multiple_of,
@@ -317,6 +320,7 @@ pub(crate) mod qwen4_suffix_draft;
 pub mod qwen4_surgery;
 pub mod realtime_scheduler;
 pub mod realtime_session;
+pub mod rocm_budget;
 pub mod sd_load_plan;
 pub mod segmented_engram_kv_pools;
 pub mod segmented_quant_pool;
@@ -346,6 +350,12 @@ pub mod vision_image;
     clippy::chunks_exact_to_as_chunks
 )]
 pub mod vision_mmproj;
+
+pub use tensvode_backend_core::{
+    BackendKind, BackendSelectionPolicy, DeviceDescriptor, DeviceExecutionMode,
+    DeviceReadinessStage, ExecutionChannel, ExecutionContractAudit, RequestedExecutionConfig,
+    StageDeviceProvenance, VerifiedHardwareToken,
+};
 
 #[cfg(test)]
 mod quant_builder_ds41_tests;

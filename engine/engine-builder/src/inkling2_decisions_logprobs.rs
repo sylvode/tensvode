@@ -3,12 +3,47 @@
 //! over `Inkling-2` `TVQPACK` logits, and online `writeback_gate` (`alpha`) ablation controls.
 
 use serde::{Deserialize, Serialize};
+use tensvode_backend_core::{BackendKind, DeviceExecutionMode};
 use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_core_types::TokenId;
+use tensvode_core_traits::Tokenizer;
+use tensvode_core_types::{IsolationDomainId, TokenId};
+use tensvode_engine_core::realtime::CancellationToken;
 
 #[cfg(feature = "cuda")]
 use crate::inkling2_fused_decode::Inkling2CausalComputeAccel;
+use crate::inkling2_fused_math::{Utf8StreamByteBuffer, sample_token_from_logits};
 use crate::inkling2_fused_tvqpack::{Inkling2FusedRuntime, Inkling2WritebackEvalMode};
+use crate::inkling2_gguf::format_inkling2_turn_prompt;
+use crate::inkling2_ssd_kv::{prefill_with_l1_and_ssd_kv, resolve_inkling2_static_prefix_len};
+use crate::tvqpack_runtime::TvqPackGenerateReport;
+
+/// 3-way writeback ablation report proving that both `writeback_gate` (`alpha != 0`) and the
+/// embedded `JevMoRDecisionHead` weights materially steer Loop-2/3 outputs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Inkling2WritebackAblationReport {
+    pub trained_gate_alpha: f32,
+    pub l2_diff_trained_vs_alpha0: f64,
+    pub max_logit_diff_trained_vs_alpha0: f64,
+    pub l2_diff_trained_vs_perturbed_head: f64,
+    pub max_logit_diff_trained_vs_perturbed_head: f64,
+    pub ablation_passed: bool,
+}
+
+fn vec_l2_and_max_diff(a: &[f32], b: &[f32]) -> (f64, f64) {
+    let mut sq = 0.0_f64;
+    let mut mx = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if x == f32::NEG_INFINITY && y == f32::NEG_INFINITY {
+            continue;
+        }
+        let d = (f64::from(x) - f64::from(y)).abs();
+        sq += d * d;
+        if d.is_nan() || d > mx {
+            mx = d;
+        }
+    }
+    (sq.sqrt(), mx)
+}
 
 /// Default causal window token span for long-context `/v1/decisions` Loop-1 extraction.
 /// Kept compact (`192` tokens, `~6-8` log lines) so local causal frontiers stay aligned with
@@ -235,7 +270,9 @@ pub struct Inkling2Loop1WindowProbe {
     pub is_full_terminal: bool,
 }
 
-/// Batch of causal Loop-1 hidden-state probes covering a short or long (`2K` / `8K`+) prompt.
+/// Batch of causal Loop-1 hidden-state probes covering a short or long (`2K` / `8K`+) prompt,
+/// with honest per-window device provenance (`D12` — `used_resident_gpu` is `true` ONLY when
+/// every window ran on a resident hardware accelerator with `windows_on_cpu == 0`).
 #[derive(Clone, Debug)]
 pub struct Inkling2Loop1WindowBatch {
     pub prompt_tokens: usize,
@@ -243,7 +280,80 @@ pub struct Inkling2Loop1WindowBatch {
     pub window_stride: usize,
     pub windows_evaluated: usize,
     pub used_resident_gpu: bool,
+    pub window_devices: Vec<String>,
+    pub windows_on_accelerator: usize,
+    pub windows_on_cpu: usize,
+    pub decision_head_device: &'static str,
     pub probes: Vec<Inkling2Loop1WindowProbe>,
+}
+
+/// Validates and summarizes per-window execution devices against `(primary_backend, execution_mode)`
+/// fail-closed (`D12`).
+///
+/// In `DeviceExecutionMode::Resident` on a hardware accelerator (`Rocm`, `Cuda`, `Metal`), ANY
+/// single window executing on `"cpu"` returns `Err(CoreError::Unsupported)` immediately rather
+/// than emitting a half-CPU / half-GPU batch.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_and_verify_window_batch(
+    prompt_tokens: usize,
+    window_tokens: usize,
+    window_stride: usize,
+    primary_backend: BackendKind,
+    execution_mode: DeviceExecutionMode,
+    window_devices: Vec<String>,
+    decision_head_device: &'static str,
+    probes: Vec<Inkling2Loop1WindowProbe>,
+) -> CoreResult<Inkling2Loop1WindowBatch> {
+    if window_devices.is_empty() {
+        return Err(CoreError::InvalidLayout(
+            "Inkling2Loop1WindowBatch requires at least one evaluated window",
+        ));
+    }
+    let windows_evaluated = window_devices.len();
+    let mut windows_on_accelerator = 0_usize;
+    let mut windows_on_cpu = 0_usize;
+    let mut all_strictly_resident_gpu = true;
+
+    for dev in &window_devices {
+        let label = dev.trim();
+        if label.is_empty() || label.eq_ignore_ascii_case("cpu") {
+            windows_on_cpu += 1;
+            all_strictly_resident_gpu = false;
+        } else {
+            windows_on_accelerator += 1;
+            if !matches!(label, "rocm-resident" | "cuda-resident" | "metal-resident") {
+                all_strictly_resident_gpu = false;
+            }
+        }
+    }
+
+    if primary_backend != BackendKind::Cpu
+        && execution_mode == DeviceExecutionMode::Resident
+        && (windows_on_cpu > 0 || windows_on_accelerator != windows_evaluated)
+    {
+        return Err(CoreError::Unsupported(
+            "resident accelerator execution detected one or more sliding windows falling back to CPU",
+        ));
+    }
+
+    let used_resident_gpu = windows_evaluated > 0
+        && windows_on_accelerator == windows_evaluated
+        && windows_on_cpu == 0
+        && execution_mode == DeviceExecutionMode::Resident
+        && all_strictly_resident_gpu;
+
+    Ok(Inkling2Loop1WindowBatch {
+        prompt_tokens,
+        window_tokens,
+        window_stride,
+        windows_evaluated,
+        used_resident_gpu,
+        window_devices,
+        windows_on_accelerator,
+        windows_on_cpu,
+        decision_head_device,
+        probes,
+    })
 }
 
 /// Computes overlapping `[start, end)` token spans of size `<= window_tokens` with step
@@ -398,19 +508,414 @@ impl Inkling2FusedRuntime {
         Ok(self.forward_fused_logits_with_mode(prompt, mode)?.logits)
     }
 
+    /// Executes the mandatory 3-way ablation harness (`TrainedEmbedded` vs `AblateAlphaZero` vs `PerturbedJevHead`).
+    pub fn run_writeback_ablation_harness(
+        &self,
+        prompt: &str,
+    ) -> CoreResult<Inkling2WritebackAblationReport> {
+        let trained = self
+            .forward_fused_logits_with_mode(prompt, Inkling2WritebackEvalMode::TrainedEmbedded)?;
+        let alpha0 = self
+            .forward_fused_logits_with_mode(prompt, Inkling2WritebackEvalMode::AblateAlphaZero)?;
+        let perturbed = self.forward_fused_logits_with_mode(
+            prompt,
+            Inkling2WritebackEvalMode::PerturbedJevHead { delta: 0.35 },
+        )?;
+        let unpadded = self.weights.spec.effective_unpadded_vocab();
+        let (l2_a0, max_a0) = vec_l2_and_max_diff(
+            &trained.logits[..unpadded.min(trained.logits.len())],
+            &alpha0.logits[..unpadded.min(alpha0.logits.len())],
+        );
+        let (l2_pert, max_pert) = vec_l2_and_max_diff(
+            &trained.logits[..unpadded.min(trained.logits.len())],
+            &perturbed.logits[..unpadded.min(perturbed.logits.len())],
+        );
+        let ablation_passed = trained.writeback_applied
+            && trained.writeback_gate_alpha.abs() > 1e-4
+            && l2_a0.is_finite()
+            && l2_pert.is_finite()
+            && l2_a0 > 1e-4
+            && l2_pert > 1e-4;
+        Ok(Inkling2WritebackAblationReport {
+            trained_gate_alpha: trained.writeback_gate_alpha,
+            l2_diff_trained_vs_alpha0: l2_a0,
+            max_logit_diff_trained_vs_alpha0: max_a0,
+            l2_diff_trained_vs_perturbed_head: l2_pert,
+            max_logit_diff_trained_vs_perturbed_head: max_pert,
+            ablation_passed,
+        })
+    }
+
+    /// Runs the 3-way writeback ablation harness across multiple distinct task prompts.
+    pub fn run_multi_task_writeback_ablation(
+        &self,
+        prompts: &[&str],
+    ) -> CoreResult<Vec<(String, Inkling2WritebackAblationReport)>> {
+        if prompts.is_empty() {
+            return Err(CoreError::Config(
+                "run_multi_task_writeback_ablation requires at least one prompt",
+            ));
+        }
+        let mut out = Vec::with_capacity(prompts.len());
+        for &p in prompts {
+            out.push((p.to_string(), self.run_writeback_ablation_harness(p)?));
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn generate_tokens_streaming(
+        &self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        cancel: Option<&CancellationToken>,
+        on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> CoreResult<TvqPackGenerateReport> {
+        self.generate_tokens_streaming_with_domain(
+            IsolationDomainId::authorized_public(),
+            prompt,
+            max_tokens,
+            temperature,
+            cancel,
+            on_delta,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn generate_tokens_streaming_with_domain(
+        &self,
+        domain: IsolationDomainId,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        cancel: Option<&CancellationToken>,
+        on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> CoreResult<TvqPackGenerateReport> {
+        self.generate_tokens_streaming_with_options(
+            domain,
+            prompt,
+            &TvqPackGenerateOptions {
+                max_tokens,
+                temperature,
+                ..TvqPackGenerateOptions::default()
+            },
+            cancel,
+            on_delta,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn generate_tokens_streaming_with_options(
+        &self,
+        domain: IsolationDomainId,
+        prompt: &str,
+        opts: &TvqPackGenerateOptions,
+        cancel: Option<&CancellationToken>,
+        mut on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> CoreResult<TvqPackGenerateReport> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CoreError::Cancelled("fused Inkling2 TVQPACK cancelled"));
+        }
+        if !opts.temperature.is_finite() || opts.temperature < 0.0 {
+            return Err(CoreError::Config("temperature must be finite >= 0.0"));
+        }
+        if opts.json_schema.is_some() || opts.json_grammar {
+            return Err(CoreError::Unsupported(
+                "json_schema/json_grammar constrained decoding is not supported on fused Inkling2 TVQPACK",
+            ));
+        }
+        let wb_mode = opts.effective_writeback_mode()?;
+        if opts.writeback_alpha_override.is_some_and(|a| a != 0.0_f32)
+            && self.embedded_writeback.is_none()
+        {
+            return Err(CoreError::Unsupported(
+                "fused Inkling2 TVQPACK has no embedded writeback module to apply non-zero writeback_alpha",
+            ));
+        }
+        let max_new = opts.max_tokens.max(1);
+        let t_start = std::time::Instant::now();
+        let formatted_prompt;
+        let effective_prompt = if self.tokenizer.is_some() && !prompt.contains("<|message_") {
+            formatted_prompt = format_inkling2_turn_prompt(prompt, "none", true);
+            formatted_prompt.as_str()
+        } else {
+            prompt
+        };
+        let prompt_ids = self.tokenize_text(effective_prompt)?;
+        let prompt_tokens = prompt_ids.len().max(1);
+        let ctx_limit = self.context_length();
+        if prompt_tokens > ctx_limit || prompt_tokens.saturating_add(max_new) > ctx_limit {
+            return Err(CoreError::ResourceExhausted(
+                "prompt_tokens + max_tokens exceeds Inkling2 TVQPACK context_length",
+            ));
+        }
+
+        let static_prefix_len = resolve_inkling2_static_prefix_len(
+            effective_prompt,
+            &prompt_ids,
+            opts.shared_prefix_hint.as_deref(),
+            |s| self.tokenize_text(s),
+        )?;
+        let epoch = self.current_cache_epoch_for_domain_and_mode(
+            self.weights.spec.num_passes.max(1),
+            domain,
+            wb_mode,
+        );
+        let ctx_digest = opts.cache_context_digest.as_deref().unwrap_or("");
+        let active_ssd_kv = wb_mode
+            .is_trained_default()
+            .then_some(self.ssd_kv.as_ref())
+            .flatten();
+        let mut obs_wb_applied = false;
+        let mut obs_wb_alpha = wb_mode.alpha_override().unwrap_or_else(|| {
+            self.embedded_writeback
+                .as_ref()
+                .map_or(0.0_f32, |w| w.gate_alpha)
+        });
+        let (mut session, mut cur_logits, restored_prefix, _ssd_lease) =
+            prefill_with_l1_and_ssd_kv(
+                &self.prefix_cache,
+                &epoch,
+                active_ssd_kv,
+                domain,
+                ctx_digest,
+                &prompt_ids,
+                static_prefix_len,
+                &self.weights,
+                ctx_limit,
+                cancel,
+                |sess, slice, compute_logits| {
+                    let out =
+                        self.prefill_causal_slice(sess, slice, wb_mode, compute_logits, cancel)?;
+                    obs_wb_applied |= out.writeback_applied;
+                    obs_wb_alpha = out.writeback_gate_alpha;
+                    Ok(out)
+                },
+            )?;
+
+        let eos_id = self.tokenizer.as_ref().map(|t| t.eos_token().0 as usize);
+        let has_hf_tok = self.tokenizer.is_some();
+        let unpadded_vocab = self.weights.spec.effective_unpadded_vocab();
+        let top_lp_k = opts.top_logprobs.max(1);
+        let mut token_logprobs: Vec<TvqPackTokenLogprob> = Vec::new();
+        let mut fallback_step0_lp: Option<TvqPackTokenLogprob> = None;
+        let mut rng_state = opts.seed.unwrap_or_else(|| {
+            let mut h = 0x517C_C1B7_2722_0A95_u64;
+            for &id in &prompt_ids {
+                h = h.wrapping_mul(0x1000_0000_01B3) ^ u64::from(id);
+            }
+            h | 1
+        });
+        let mut utf8_buf = Utf8StreamByteBuffer::default();
+        let mut emitted_text = String::new();
+        let mut emitted_byte_len = 0_usize;
+        let max_stop_len = opts
+            .stop_sequences
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(String::len)
+            .max()
+            .unwrap_or(0);
+        let mut generated_count = 0_usize;
+        let mut finish_reason: &'static str = "length";
+        let mut ttft_ms = 0.0_f64;
+        let mut first_visible_recorded = false;
+        let mut decode_start: Option<std::time::Instant> = None;
+
+        for step in 0..max_new {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                finish_reason = "cancelled";
+                break;
+            }
+            let best_tok = sample_token_from_logits(
+                &cur_logits,
+                unpadded_vocab,
+                opts.temperature,
+                opts.top_p,
+                &mut rng_state,
+            );
+            let step_lp = if opts.logprobs {
+                Some(compute_exact_vocab_token_logprob(
+                    &cur_logits,
+                    unpadded_vocab,
+                    best_tok,
+                    top_lp_k,
+                    |tid| self.decode_token_bytes(tid),
+                )?)
+            } else {
+                None
+            };
+            if step == 0 && fallback_step0_lp.is_none() {
+                fallback_step0_lp.clone_from(&step_lp);
+            }
+            let raw_bytes_opt = self
+                .tokenizer
+                .as_ref()
+                .and_then(|t| t.raw_token_bytes(TokenId(best_tok as u32)).ok());
+            let raw_lossy = raw_bytes_opt.map(|b| String::from_utf8_lossy(b).into_owned());
+            let is_eos = eos_id == Some(best_tok)
+                || raw_lossy.as_deref() == Some("<|end_message|>")
+                || raw_lossy.as_deref() == Some("<|endoftext|>")
+                || best_tok == 200_006;
+            if is_eos && generated_count > 0 {
+                finish_reason = "stop";
+                break;
+            }
+            if has_hf_tok
+                && raw_lossy
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("<|") && s.ends_with("|>"))
+            {
+                if step + 1 < max_new {
+                    let next =
+                        self.step_causal_session(&mut session, best_tok as u32, wb_mode, true)?;
+                    obs_wb_applied |= next.writeback_applied;
+                    obs_wb_alpha = next.writeback_gate_alpha;
+                    cur_logits = next.logits;
+                }
+                continue;
+            }
+
+            let chunk = if let Some(raw_bytes) = raw_bytes_opt {
+                utf8_buf.push_and_drain(raw_bytes)
+            } else if !has_hf_tok && generated_count > 0 {
+                format!(" tok_{best_tok}")
+            } else {
+                format!("tok_{best_tok}")
+            };
+
+            let prev_emitted_len = emitted_text.len();
+            generated_count += 1;
+            if !first_visible_recorded && (!chunk.is_empty() || generated_count == 1) {
+                ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                decode_start = Some(std::time::Instant::now());
+                first_visible_recorded = true;
+            }
+            emitted_text.push_str(&chunk);
+
+            let mut hit_stop = None;
+            for stop in &opts.stop_sequences {
+                if !stop.is_empty()
+                    && let Some(pos) = emitted_text.find(stop.as_str())
+                {
+                    hit_stop = Some(hit_stop.map_or(pos, |cur: usize| cur.min(pos)));
+                }
+            }
+            if let Some(cut) = hit_stop {
+                if cut > prev_emitted_len
+                    && let Some(lp) = step_lp
+                {
+                    token_logprobs.push(lp);
+                }
+                emitted_text.truncate(cut);
+                if let Some(cb) = on_delta.as_deref_mut()
+                    && emitted_text.len() > emitted_byte_len
+                {
+                    cb(&emitted_text[emitted_byte_len..])?;
+                    emitted_byte_len = emitted_text.len();
+                }
+                finish_reason = "stop";
+                break;
+            }
+            if let Some(lp) = step_lp {
+                token_logprobs.push(lp);
+            }
+            if let Some(cb) = on_delta.as_deref_mut() {
+                let safe_end = if max_stop_len == 0 {
+                    emitted_text.len()
+                } else {
+                    let mut idx = emitted_text.len().saturating_sub(max_stop_len);
+                    while idx > emitted_byte_len && !emitted_text.is_char_boundary(idx) {
+                        idx -= 1;
+                    }
+                    idx
+                };
+                if safe_end > emitted_byte_len {
+                    cb(&emitted_text[emitted_byte_len..safe_end])?;
+                    emitted_byte_len = safe_end;
+                }
+            }
+            if step + 1 < max_new {
+                let next =
+                    self.step_causal_session(&mut session, best_tok as u32, wb_mode, true)?;
+                obs_wb_applied |= next.writeback_applied;
+                obs_wb_alpha = next.writeback_gate_alpha;
+                cur_logits = next.logits;
+            }
+        }
+        if opts.logprobs
+            && token_logprobs.is_empty()
+            && let Some(lp0) = fallback_step0_lp
+        {
+            token_logprobs.push(lp0);
+        }
+        let tail = utf8_buf.flush_remaining();
+        if !tail.is_empty() && finish_reason != "stop" {
+            emitted_text.push_str(&tail);
+        }
+        if let Some(cb) = on_delta
+            && emitted_text.len() > emitted_byte_len
+        {
+            cb(&emitted_text[emitted_byte_len..])?;
+        }
+
+        let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        let pure_decode_ms = decode_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let itl_ms = if generated_count > 1 {
+            pure_decode_ms / ((generated_count - 1) as f64)
+        } else {
+            0.0
+        };
+        let decode_tok_s = if generated_count > 1 {
+            ((generated_count - 1) as f64) / (pure_decode_ms / 1000.0).max(1e-6)
+        } else if generated_count == 1 {
+            1.0 / (pure_decode_ms / 1000.0).max(1e-6)
+        } else {
+            0.0
+        };
+
+        Ok(TvqPackGenerateReport {
+            text: emitted_text,
+            prompt_tokens,
+            generated_token_count: generated_count,
+            restored_prefix,
+            finish_reason,
+            ttft_ms,
+            itl_ms,
+            decode_tok_s,
+            total_ms,
+            verified_weight_bytes_read: self.verified_payload_bytes,
+            verified_engram_rows_read: 0,
+            token_logprobs,
+            writeback_applied: obs_wb_applied && obs_wb_alpha != 0.0_f32,
+            writeback_gate_alpha: obs_wb_alpha,
+        })
+    }
+
     /// Executes a scratch causal Loop-1 pass over `tokens` from `pos = 0`, returning the flattened
-    /// per-position Loop-1 hidden states `[tokens.len(), hidden_size]` and `used_resident_gpu`.
+    /// per-position Loop-1 hidden states `[tokens.len(), hidden_size]` and the exact window device label.
     pub(crate) fn extract_loop1_window_sequence(
         &self,
         tokens: &[u32],
-    ) -> CoreResult<(Vec<f32>, bool)> {
+    ) -> CoreResult<(Vec<f32>, &'static str)> {
         let fallback = [1_u32];
         let seq = if tokens.is_empty() {
             &fallback[..]
         } else {
             tokens
         };
+        self.record_executed_context_tokens(seq.len());
         let h = self.weights.spec.hidden_size;
+        #[cfg(feature = "rocm")]
+        if let Some(ref rocm_mtx) = self.rocm_causal {
+            let mut rocm = rocm_mtx
+                .lock()
+                .map_err(|_| CoreError::Config("ROCm causal Loop-1 mutex poisoned"))?;
+            let dev_label = rocm.device_label();
+            let all = rocm.extract_loop1_window_sequence(&self.weights, seq)?;
+            return Ok((all, dev_label));
+        }
         #[cfg(feature = "cuda")]
         if let Some(ref gpu_mtx) = self.cuda_causal {
             let mut gpu = gpu_mtx
@@ -426,7 +931,7 @@ impl Inkling2FusedRuntime {
                 )?;
                 all.extend_from_slice(&step_h);
             }
-            return Ok((all, true));
+            return Ok((all, "cuda-resident"));
         }
         #[cfg(all(feature = "metal", target_os = "macos"))]
         if let Some(ref gpu_mtx) = self.metal_causal {
@@ -434,7 +939,14 @@ impl Inkling2FusedRuntime {
                 .lock()
                 .map_err(|_| CoreError::Config("Metal causal Loop-1 mutex poisoned"))?;
             let all = gpu.prefill_loop1_window_sequence(&self.weights, seq)?;
-            return Ok((all, true));
+            return Ok((all, "metal-resident"));
+        }
+        if self.actual_backend_kind() != BackendKind::Cpu
+            && self.actual_execution_mode() == DeviceExecutionMode::Resident
+        {
+            return Err(CoreError::Unsupported(
+                "resident hardware accelerator handle missing during Loop-1 sliding-window extraction",
+            ));
         }
         let mut sess = self.start_causal_session();
         let mut all = Vec::with_capacity(seq.len() * h);
@@ -442,7 +954,7 @@ impl Inkling2FusedRuntime {
             let step_h = sess.step_token_loop1_only(&self.weights, tok)?;
             all.extend_from_slice(&step_h);
         }
-        Ok((all, false))
+        Ok((all, "cpu"))
     }
 
     /// Extracts causal Loop-1 decision hidden-state probes across `prompt`:
@@ -450,7 +962,8 @@ impl Inkling2FusedRuntime {
     ///   (preserving sub-45ms System-1 reflex latency on normal short prompts).
     /// - Full terminal probe + overlapping `[window_tokens, window_stride]` windows with newline &
     ///   `32`-token causal-frontier sub-probes when `prompt_tokens > window_tokens || force_sliding`,
-    ///   defeating both preceding-log attention-sink dilution and trailing-token SWA dilution.
+    ///   recording exact per-window device provenance (`D12`) and failing closed if any window
+    ///   falls back to CPU in `Resident` accelerator mode.
     pub fn extract_loop1_decision_probes(
         &self,
         prompt: &str,
@@ -481,15 +994,18 @@ impl Inkling2FusedRuntime {
 
         if total <= window_tokens && !force_sliding {
             let mut sess = self.start_causal_session();
-            let (hidden, used_gpu) =
+            let (hidden, _used_res_gpu) =
                 self.step_loop1_batch_with_resident_device(&mut sess, &tokens)?;
-            return Ok(Inkling2Loop1WindowBatch {
-                prompt_tokens: total,
+            let win_dev = self.causal_decode_device().to_string();
+            return finalize_and_verify_window_batch(
+                total,
                 window_tokens,
                 window_stride,
-                windows_evaluated: 1,
-                used_resident_gpu: used_gpu,
-                probes: vec![Inkling2Loop1WindowProbe {
+                self.actual_backend_kind(),
+                self.actual_execution_mode(),
+                vec![win_dev],
+                "cpu",
+                vec![Inkling2Loop1WindowProbe {
                     window_index: 0,
                     token_start: 0,
                     token_end: total,
@@ -497,7 +1013,7 @@ impl Inkling2FusedRuntime {
                     hidden,
                     is_full_terminal: true,
                 }],
-            });
+            );
         }
 
         let h = self.weights.spec.hidden_size;
@@ -511,13 +1027,13 @@ impl Inkling2FusedRuntime {
             window_stride,
             Some(&newline_flags),
         )?;
-        let mut used_gpu = false;
+        let mut window_devices = Vec::with_capacity(spans.len());
         let mut probes = Vec::with_capacity(spans.len() * 12);
 
         for (w_idx, (w_start, w_end)) in spans.iter().copied().enumerate() {
             let win_slice = &tokens[w_start..w_end];
-            let (seq_h, win_gpu) = self.extract_loop1_window_sequence(win_slice)?;
-            used_gpu |= win_gpu;
+            let (seq_h, win_dev) = self.extract_loop1_window_sequence(win_slice)?;
+            window_devices.push(win_dev.to_string());
             let starts_on_clean_line =
                 w_start == 0 || newline_flags.get(w_start - 1).copied().unwrap_or(false);
             let min_off = if starts_on_clean_line {
@@ -545,13 +1061,121 @@ impl Inkling2FusedRuntime {
             }
         }
 
-        Ok(Inkling2Loop1WindowBatch {
-            prompt_tokens: total,
+        finalize_and_verify_window_batch(
+            total,
             window_tokens,
             window_stride,
-            windows_evaluated: spans.len(),
-            used_resident_gpu: used_gpu,
+            self.actual_backend_kind(),
+            self.actual_execution_mode(),
+            window_devices,
+            "cpu",
             probes,
-        })
+        )
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn dummy_probe(idx: usize) -> Inkling2Loop1WindowProbe {
+        Inkling2Loop1WindowProbe {
+            window_index: idx,
+            token_start: idx * 16,
+            token_end: (idx + 1) * 16,
+            probe_token_offset: (idx + 1) * 16 - 1,
+            hidden: vec![0.25_f32; 8],
+            is_full_terminal: idx == 2,
+        }
+    }
+
+    #[test]
+    fn d12_window_provenance_enforces_all_windows_on_accelerator_and_rejects_partial_cpu_fallback()
+    {
+        let probes = vec![dummy_probe(0), dummy_probe(1), dummy_probe(2)];
+
+        // 1. All 3 windows on `rocm-resident` -> `used_resident_gpu == true`, `3` accel, `0` cpu.
+        let batch_res = finalize_and_verify_window_batch(
+            48,
+            16,
+            16,
+            BackendKind::Rocm,
+            DeviceExecutionMode::Resident,
+            vec![
+                "rocm-resident".to_string(),
+                "rocm-resident".to_string(),
+                "rocm-resident".to_string(),
+            ],
+            "cpu",
+            probes.clone(),
+        )
+        .unwrap();
+        assert_eq!(batch_res.windows_evaluated, 3);
+        assert_eq!(batch_res.windows_on_accelerator, 3);
+        assert_eq!(batch_res.windows_on_cpu, 0);
+        assert!(batch_res.used_resident_gpu);
+        assert_eq!(batch_res.decision_head_device, "cpu");
+
+        // 2. Negative control: 1 of 3 windows falls back to `"cpu"` in `Resident` mode on `Rocm` -> FAIL CLOSED!
+        let partial_err = finalize_and_verify_window_batch(
+            48,
+            16,
+            16,
+            BackendKind::Rocm,
+            DeviceExecutionMode::Resident,
+            vec![
+                "rocm-resident".to_string(),
+                "cpu".to_string(),
+                "rocm-resident".to_string(),
+            ],
+            "cpu",
+            probes.clone(),
+        );
+        assert!(
+            partial_err.is_err(),
+            "Resident accelerator mode must reject single-window CPU fallback fail-closed"
+        );
+
+        // 3. `Streamed` mode on `Rocm`: `windows_on_accelerator == 3`, `windows_on_cpu == 0`,
+        //    AND `used_resident_gpu == false` (Streamed NEVER claims resident GPU!).
+        let batch_streamed = finalize_and_verify_window_batch(
+            48,
+            16,
+            16,
+            BackendKind::Rocm,
+            DeviceExecutionMode::Streamed,
+            vec![
+                "rocm-streamed".to_string(),
+                "rocm-streamed".to_string(),
+                "rocm-streamed".to_string(),
+            ],
+            "cpu",
+            probes.clone(),
+        )
+        .unwrap();
+        assert_eq!(batch_streamed.windows_on_accelerator, 3);
+        assert_eq!(batch_streamed.windows_on_cpu, 0);
+        assert!(!batch_streamed.used_resident_gpu);
+
+        // 4. `Hybrid` mode with mixed window devices: `used_resident_gpu == false` (never `|=`).
+        let batch_hybrid = finalize_and_verify_window_batch(
+            48,
+            16,
+            16,
+            BackendKind::Rocm,
+            DeviceExecutionMode::Hybrid,
+            vec![
+                "rocm-hybrid".to_string(),
+                "cpu".to_string(),
+                "rocm-hybrid".to_string(),
+            ],
+            "cpu",
+            probes,
+        )
+        .unwrap();
+        assert_eq!(batch_hybrid.windows_on_accelerator, 2);
+        assert_eq!(batch_hybrid.windows_on_cpu, 1);
+        assert!(!batch_hybrid.used_resident_gpu);
     }
 }
