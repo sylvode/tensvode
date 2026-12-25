@@ -1231,8 +1231,9 @@ mod tests {
     use std::path::PathBuf;
     use tensvode_core_config::{DocValue, parse_json_doc};
     use tensvode_model_jam::{
-        JamPredictorConfig, JamStandaloneBundle, load_composite_release_strict,
-        resolve_composite_release_dir, write_jam_predictor_bundle_atomic,
+        JamPredictorConfig, JamPredictorManifest, JamStandaloneBundle,
+        encode_canonical_predictor_safetensors, load_composite_release_strict,
+        resolve_composite_release_dir,
     };
 
     use crate::compose_train::execute_tv_train_compose;
@@ -1240,11 +1241,11 @@ mod tests {
     fn write_compact_test_jam_bundle(out_dir: &Path) {
         let cfg = JamPredictorConfig {
             dim: 384,
-            depth: 6,
-            heads: 16,
-            dim_head: 64,
-            mlp_dim: 4096,
-            delta_hidden_dim: 1536,
+            depth: 2,
+            heads: 2,
+            dim_head: 16,
+            mlp_dim: 64,
+            delta_hidden_dim: 64,
             action_dim: 7,
             action_entity_dim: 7,
             action_chunk_size: 8,
@@ -1289,16 +1290,41 @@ mod tests {
                 values,
             });
         }
-        let payload = tensvode_model_jam::ExtractedJamPredictorPayload {
-            source_bytes: 792_926_642,
-            source_sha256: "8".repeat(64),
-            format_version: 2,
-            total_ema_tensors: 718,
-            config: cfg,
+        let (st_bytes, idx_entries) = encode_canonical_predictor_safetensors(&tensors).unwrap();
+        fs::create_dir_all(out_dir).unwrap();
+        let idx_json = serde_json::to_string_pretty(&idx_entries).unwrap();
+        let total_elems: usize = idx_entries.iter().map(|e| e.elements).sum();
+        let manifest = JamPredictorManifest {
+            schema: "tv-jam-predictor/v1".to_string(),
+            profile: "jam-384-unit".to_string(),
+            upstream_code_repo: "Mengmouxu/JAM".to_string(),
+            upstream_code_revision: "ac0b960aee6094338eafd2398bc810e922ea742d".to_string(),
+            upstream_weights_repo: "unit".to_string(),
+            upstream_weights_revision: "unit".to_string(),
+            source_format_version: 2,
+            source_ckpt_bytes: 1024,
+            source_ckpt_sha256: "8".repeat(64),
+            safetensors_file: "predictor.safetensors".to_string(),
+            safetensors_bytes: st_bytes.len() as u64,
+            container_sha256: tensvode_model_ir::sha256_hex(&st_bytes),
+            tensor_index_file: "tensor_index.json".to_string(),
+            tensor_index_sha256: tensvode_model_ir::sha256_hex(idx_json.as_bytes()),
+            tensor_count: idx_entries.len(),
+            total_elements: total_elems,
+            raw_tensor_bytes: total_elems * 4,
+            input_contract: "pre_encoded_state_384".to_string(),
             action_norm_bounds: None,
-            tensors,
+            model_card_url: "https://huggingface.co/Mengmouxu/JAM-LIBERO-Small".to_string(),
+            license_attribution: "unit".to_string(),
+            config: cfg,
         };
-        let _ = write_jam_predictor_bundle_atomic(&payload, out_dir, false).unwrap();
+        fs::write(out_dir.join("predictor.safetensors"), &st_bytes).unwrap();
+        fs::write(out_dir.join("tensor_index.json"), idx_json.as_bytes()).unwrap();
+        fs::write(
+            out_dir.join("predictor.json"),
+            serde_json::to_string_pretty(&manifest).unwrap().as_bytes(),
+        )
+        .unwrap();
     }
 
     #[test]

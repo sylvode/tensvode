@@ -1223,7 +1223,12 @@ pub fn verify_composite_gradients_two_stage(
             record_check("jev.compute_value.w_gain", ana_dir, (lp - lm) / (2.0 * eps))?;
         }
 
-        for li in [4_usize, 5] {
+        let lora_layers: Vec<usize> = probe
+            .lora
+            .as_ref()
+            .map(|l| l.target_layers.clone())
+            .unwrap_or_default();
+        for li in lora_layers {
             let key = (li, "self_attn.to_qkv".to_string());
             if let Some((ana_a, ana_b)) = ana.lora_grads.sites.get(&key) {
                 // LoRA A

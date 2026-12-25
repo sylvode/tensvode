@@ -418,11 +418,16 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
         recipe.seed,
     )?;
     let lora_init = if stage == CompositeTrainingStage::S2 {
+        let target_layers: Vec<usize> = if jam_arc.config.depth >= 2 {
+            vec![jam_arc.config.depth - 2, jam_arc.config.depth - 1]
+        } else {
+            vec![0]
+        };
         Some(JamAttentionLora::try_new_for_predictor(
             &jam_arc,
             recipe.lora_rank,
             recipe.lora_alpha,
-            &[4, 5],
+            &target_layers,
             recipe.seed,
         )?)
     } else {
