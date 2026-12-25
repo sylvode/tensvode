@@ -230,7 +230,7 @@ pub(crate) fn enforce_family_capability(
             ))),
             _ => Ok(()),
         },
-        ComposeFamilyId::DeepSeekV41Flash => match op {
+        ComposeFamilyId::DeepSeekV41Flash | ComposeFamilyId::JamWorldPredictor => match op {
             PatchOp::SetLoopPasses { .. } => Err(CoreError::compose(ComposeDiagnostic::new(
                 ComposeErrorCode::DepthUnsupported,
                 graph_digest,
@@ -238,7 +238,7 @@ pub(crate) fn enforce_family_capability(
                 Some("SetLoopPasses".to_string()),
                 "looped family",
                 family.as_str(),
-                "DeepSeek-V4.1 Flash does not have a Repeat loop region",
+                "model family does not have a Repeat loop region",
             ))),
             _ => Ok(()),
         },

@@ -85,6 +85,7 @@ members = [
     "model/model-moe",
     "model/model-recurrent",
     "model/model-head",
+    "model/model-jam",
     "model/model-state",
     "loader/loader-core",
     "loader/loader-manifest",
@@ -336,6 +337,7 @@ tensvode-model-ffn = { path = "model/model-ffn", version = "0.6.6" }
 tensvode-model-moe = { path = "model/model-moe", version = "0.6.6" }
 tensvode-model-recurrent = { path = "model/model-recurrent", version = "0.6.6" }
 tensvode-model-head = { path = "model/model-head", version = "0.6.6" }
+tensvode-model-jam = { path = "model/model-jam", version = "0.6.6" }
 tensvode-model-state = { path = "model/model-state", version = "0.6.6" }
 tensvode-loader-core = { path = "loader/loader-core", version = "0.6.6" }
 tensvode-loader-manifest = { path = "loader/loader-manifest", version = "0.6.6" }

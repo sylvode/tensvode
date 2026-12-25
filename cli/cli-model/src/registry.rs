@@ -5,6 +5,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_loader_manifest::sha2::{hex_lower, sha256_file};
+use tensvode_model_jam::{
+    JAM_LICENSE_NOTE, JAM_MODEL_CARD_URL, PINNED_JAM_CKPT_BYTES, PINNED_JAM_CKPT_SHA256,
+    PINNED_JAM_CODE_REPO, PINNED_JAM_CODE_REVISION, PINNED_JAM_FORMAT_VERSION,
+    PINNED_JAM_PROFILE_ID, PINNED_JAM_WEIGHTS_REPO, PINNED_JAM_WEIGHTS_REVISION,
+    inspect_jam_pytorch_ckpt,
+};
 
 /// Curated model catalog entry supporting short-name `tv pull <alias>`.
 #[derive(Clone, Debug)]
@@ -78,7 +85,154 @@ pub const CURATED_MODELS: &[CuratedModelSpec] = &[
         min_ram_gb: 2,
         summary: "Ultra-fast 135M smoke-test model (674 tok/s resident Metal)",
     },
+    CuratedModelSpec {
+        alias: "jam-libero-small",
+        repo_id: PINNED_JAM_WEIGHTS_REPO,
+        files: &["checkpoint_manifest.json", "config.json", "model.ckpt"],
+        approx_gib: 0.74,
+        min_ram_gb: 4,
+        summary: "Pinned JAM-LIBERO-Small EMA snapshot (b85d02a, 718 EMA tensors, 39.01M standalone causal predictor)",
+    },
 ];
+
+/// Four-state readiness diagnostic for JAM source snapshots & standalone components (`D03`, `F01`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JamCacheReadiness {
+    pub cache_key: String,
+    pub cache_ready: bool,
+    pub parseable: bool,
+    pub bindable: bool,
+    pub executable: bool,
+    pub missing_files: Vec<String>,
+    pub ckpt_bytes: Option<u64>,
+    pub ckpt_sha256: Option<String>,
+}
+
+/// Computes the deterministic immutable cache directory slug `(repo, revision, profile, format_version)` (`D03`).
+pub fn compute_jam_immutable_cache_slug(
+    repo_id: &str,
+    immutable_revision: &str,
+    profile: &str,
+    format_version: u32,
+) -> CoreResult<String> {
+    let rev = immutable_revision.trim().to_ascii_lowercase();
+    if rev.len() != 40 || !rev.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(CoreError::Config(
+            "JAM pull requires an immutable 40-hex commit revision (floating branch names are rejected)",
+        ));
+    }
+    let repo_slug = normalize_cache_slug(repo_id)?;
+    let prof_slug = normalize_cache_slug(profile)?;
+    Ok(format!(
+        "{repo_slug}--rev-{}--prof-{prof_slug}--fmt-v{format_version}",
+        &rev[..12]
+    ))
+}
+
+fn is_jam_repo_or_alias(spec: &str) -> bool {
+    let low = spec.trim().to_ascii_lowercase();
+    low == "jam-libero-small" || low == "mengmouxu/jam-libero-small"
+}
+
+/// Inspects a local JAM cache or source directory, verifying `config.json`, `checkpoint_manifest.json`,
+/// and full-file `model.ckpt` size (`792,926,642 B`) + SHA-256 (`86d841...`), and separating
+/// `cache_ready`, `parseable`, `bindable`, and `executable` (`D03`, `F01`).
+pub fn inspect_jam_cache_dir(dir: &Path, cache_key: &str) -> JamCacheReadiness {
+    // Check if this is already a materialized standalone `tv-jam-predictor/v1` bundle.
+    if dir.join("predictor.json").is_file() {
+        let ok = tensvode_model_jam::verify_jam_predictor_bundle(dir).is_ok();
+        let mut missing = Vec::new();
+        for f in [
+            "predictor.json",
+            "predictor.safetensors",
+            "tensor_index.json",
+        ] {
+            if !dir.join(f).is_file() {
+                missing.push(f.to_string());
+            }
+        }
+        return JamCacheReadiness {
+            cache_key: cache_key.to_string(),
+            cache_ready: missing.is_empty() && ok,
+            parseable: dir.join("predictor.json").is_file(),
+            bindable: ok,
+            executable: ok,
+            missing_files: missing,
+            ckpt_bytes: None,
+            ckpt_sha256: None,
+        };
+    }
+
+    let required = ["config.json", "checkpoint_manifest.json", "model.ckpt"];
+    let mut missing = Vec::new();
+    for rel in required {
+        let p = dir.join(rel);
+        if !p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            missing.push(rel.to_string());
+        }
+    }
+    let cfg_parseable = dir.join("config.json").is_file()
+        && std::fs::read_to_string(dir.join("config.json"))
+            .is_ok_and(|s| s.contains("\"JAM\"") || s.contains("\"jam\""));
+
+    if !missing.is_empty() {
+        return JamCacheReadiness {
+            cache_key: cache_key.to_string(),
+            cache_ready: false,
+            parseable: cfg_parseable,
+            bindable: false,
+            executable: false,
+            missing_files: missing,
+            ckpt_bytes: None,
+            ckpt_sha256: None,
+        };
+    }
+
+    let ckpt_path = dir.join("model.ckpt");
+    let Ok((ckpt_len, digest_bytes)) = sha256_file(&ckpt_path) else {
+        return JamCacheReadiness {
+            cache_key: cache_key.to_string(),
+            cache_ready: false,
+            parseable: cfg_parseable,
+            bindable: false,
+            executable: false,
+            missing_files: vec!["model.ckpt (unreadable)".to_string()],
+            ckpt_bytes: None,
+            ckpt_sha256: None,
+        };
+    };
+    let ckpt_hex = hex_lower(&digest_bytes);
+    let exact_source_ok = ckpt_len == PINNED_JAM_CKPT_BYTES && ckpt_hex == PINNED_JAM_CKPT_SHA256;
+    let parsed_ckpt = if exact_source_ok {
+        inspect_jam_pytorch_ckpt(&ckpt_path, true).ok()
+    } else {
+        None
+    };
+    let bindable = parsed_ckpt.as_ref().is_some_and(|p| {
+        p.format_version == PINNED_JAM_FORMAT_VERSION
+            && p.ema_tensors
+                .keys()
+                .filter(|k| k.starts_with("predictor."))
+                .count()
+                == 129
+    });
+    let mut bad = Vec::new();
+    if !exact_source_ok {
+        bad.push(format!(
+            "model.ckpt digest/size mismatch (got {ckpt_len} B sha256={ckpt_hex})"
+        ));
+    }
+    JamCacheReadiness {
+        cache_key: cache_key.to_string(),
+        cache_ready: exact_source_ok && bindable,
+        parseable: cfg_parseable && parsed_ckpt.is_some(),
+        bindable,
+        executable: false,
+        missing_files: bad,
+        ckpt_bytes: Some(ckpt_len),
+        ckpt_sha256: Some(ckpt_hex),
+    }
+}
 
 /// Returns the root local cache directory for pulled models (`$TV_MODELS_DIR` or
 /// `~/.cache/tensvode/models`).
@@ -134,6 +288,19 @@ pub fn resolve_model_path(spec: &str) -> PathBuf {
     let direct = PathBuf::from(spec);
     if direct.exists() {
         return direct;
+    }
+    if is_jam_repo_or_alias(spec)
+        && let Ok(jam_slug) = compute_jam_immutable_cache_slug(
+            PINNED_JAM_WEIGHTS_REPO,
+            PINNED_JAM_WEIGHTS_REVISION,
+            PINNED_JAM_PROFILE_ID,
+            PINNED_JAM_FORMAT_VERSION,
+        )
+    {
+        let jam_dir = models_cache_dir().join(&jam_slug);
+        if jam_dir.exists() {
+            return jam_dir;
+        }
     }
     if let Ok(slug) = normalize_cache_slug(spec) {
         let cached_dir = models_cache_dir().join(&slug);
@@ -299,24 +466,41 @@ pub fn select_repo_files(all_paths: &[String], filter: Option<&str>) -> CoreResu
         return Ok(ggufs);
     }
 
-    let mut hf_files: Vec<String> = all_paths
+    let has_safetensors = all_paths
         .iter()
-        .filter(|p| {
-            p == &"config.json"
-                || p == &"tokenizer.json"
-                || p == &"tokenizer_config.json"
-                || p.ends_with(".safetensors")
-                || p.ends_with(".safetensors.index.json")
-        })
-        .cloned()
-        .collect();
-    hf_files.sort();
-    if hf_files.is_empty() {
-        return Err(CoreError::Config(
-            "repository does not contain supported GGUF or SafeTensors model files",
-        ));
+        .any(|p| p.ends_with(".safetensors") || p.ends_with(".safetensors.index.json"));
+    if has_safetensors {
+        let mut hf_files: Vec<String> = all_paths
+            .iter()
+            .filter(|p| {
+                p == &"config.json"
+                    || p == &"tokenizer.json"
+                    || p == &"tokenizer_config.json"
+                    || p.ends_with(".safetensors")
+                    || p.ends_with(".safetensors.index.json")
+            })
+            .cloned()
+            .collect();
+        hf_files.sort();
+        return Ok(hf_files);
     }
-    Ok(hf_files)
+
+    // D03 / F01: Support JAM PyTorch checkpoint snapshots (`config.json` + `checkpoint_manifest.json`
+    // + `model.ckpt`), while strictly rejecting `config.json`-only metadata listings!
+    let has_jam_ckpt = all_paths.iter().any(|p| p == "model.ckpt")
+        && all_paths.iter().any(|p| p == "checkpoint_manifest.json")
+        && all_paths.iter().any(|p| p == "config.json");
+    if has_jam_ckpt {
+        return Ok(vec![
+            "checkpoint_manifest.json".to_string(),
+            "config.json".to_string(),
+            "model.ckpt".to_string(),
+        ]);
+    }
+
+    Err(CoreError::Config(
+        "repository does not contain supported GGUF, SafeTensors, or complete JAM checkpoint weight files",
+    ))
 }
 
 fn fetch_hf_tree_paths(base_url: &str, repo_id: &str) -> CoreResult<Vec<String>> {
@@ -388,11 +572,34 @@ fn download_resumable_file(url: &str, dest_path: &Path) -> CoreResult<u64> {
     Ok(meta.len())
 }
 
-/// Pulls a curated alias (e.g., `inkling2-mini`, `qwen4-35b`) or HuggingFace `org/repo[:quant]`
-/// into the local Tensvode model cache with resumable transfers.
+/// Pulls a curated alias (e.g., `inkling2-mini`, `qwen4-35b`, `jam-libero-small`) or HuggingFace
+/// `org/repo[:quant]` into the local Tensvode model cache with resumable transfers.
 pub fn run_cli_pull(spec: &str, with_extras: bool) -> CoreResult<String> {
+    run_cli_pull_with_options(spec, with_extras, None, None)
+}
+
+/// Pulls a model with optional immutable `--revision <sha>` and `--profile <id>` (`D03`).
+pub fn run_cli_pull_with_options(
+    spec: &str,
+    with_extras: bool,
+    revision: Option<&str>,
+    profile: Option<&str>,
+) -> CoreResult<String> {
+    if is_jam_repo_or_alias(spec)
+        || profile.is_some_and(|p| p.eq_ignore_ascii_case(PINNED_JAM_PROFILE_ID))
+    {
+        return run_cli_pull_jam_pinned(spec, revision, profile);
+    }
+    if let Some(rev) = revision
+        && (rev.trim().len() != 40 || !rev.trim().chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return Err(CoreError::Config(
+            "`--revision` must be an immutable 40-hex commit SHA",
+        ));
+    }
+    let resolved_rev = revision.map(str::trim).unwrap_or("main");
     let base_url = hf_base_endpoint();
-    let (slug, repo_id, mut files): (String, String, Vec<String>) =
+    let (mut slug, repo_id, mut files): (String, String, Vec<String>) =
         if let Some(curated) = find_curated_model(spec) {
             let mut list: Vec<String> = curated.files.iter().map(|s| (*s).to_string()).collect();
             if with_extras && curated.alias == "inkling2-mini" {
@@ -407,6 +614,13 @@ pub fn run_cli_pull(spec: &str, with_extras: bool) -> CoreResult<String> {
             let selected = select_repo_files(&tree, filter.as_deref())?;
             (slug, repo, selected)
         };
+    if let Some(rev) = revision {
+        slug = format!("{slug}--rev-{}", &rev.trim().to_ascii_lowercase()[..12]);
+    }
+    if let Some(prof) = profile {
+        let p_slug = normalize_cache_slug(prof)?;
+        slug = format!("{slug}--prof-{p_slug}");
+    }
 
     files.sort();
     files.dedup();
@@ -450,9 +664,9 @@ pub fn run_cli_pull(spec: &str, with_extras: bool) -> CoreResult<String> {
 
     let mut total_bytes = 0_u64;
     for rel_file in &files {
-        let url = format!("{base_url}/{repo_id}/resolve/main/{rel_file}");
+        let url = format!("{base_url}/{repo_id}/resolve/{resolved_rev}/{rel_file}");
         let target = dest_dir.join(rel_file);
-        eprintln!("[tv pull] {repo_id} -> {rel_file}");
+        eprintln!("[tv pull] {repo_id}@{resolved_rev} -> {rel_file}");
         let sz = download_resumable_file(&url, &target)?;
         total_bytes = total_bytes.saturating_add(sz);
     }
@@ -483,6 +697,131 @@ pub fn run_cli_pull(spec: &str, with_extras: bool) -> CoreResult<String> {
     Ok(format!(
         "pulled={slug} repo={repo_id} files={} size_gib={gib:.2} path={}{plan_note}",
         files.len(),
+        dest_dir.display()
+    ))
+}
+
+fn run_cli_pull_jam_pinned(
+    spec: &str,
+    revision: Option<&str>,
+    profile: Option<&str>,
+) -> CoreResult<String> {
+    if !is_jam_repo_or_alias(spec) {
+        return Err(CoreError::Config(
+            "profile `jam-libero-small` is only valid for `Mengmouxu/JAM-LIBERO-Small` or `jam-libero-small`",
+        ));
+    }
+    let rev = revision
+        .map(str::trim)
+        .unwrap_or(PINNED_JAM_WEIGHTS_REVISION);
+    if !rev.eq_ignore_ascii_case(PINNED_JAM_WEIGHTS_REVISION) {
+        return Err(CoreError::Config(
+            "unsupported JAM-LIBERO-Small revision; only pinned revision b85d02a585c7e2b1f5acf85c1b42408b9354f490 is accepted",
+        ));
+    }
+    let prof = profile.map(str::trim).unwrap_or(PINNED_JAM_PROFILE_ID);
+    if !prof.eq_ignore_ascii_case(PINNED_JAM_PROFILE_ID) {
+        return Err(CoreError::Config(
+            "unsupported JAM profile; expected `--profile jam-libero-small`",
+        ));
+    }
+    let slug = compute_jam_immutable_cache_slug(
+        PINNED_JAM_WEIGHTS_REPO,
+        PINNED_JAM_WEIGHTS_REVISION,
+        PINNED_JAM_PROFILE_ID,
+        PINNED_JAM_FORMAT_VERSION,
+    )?;
+    let root = models_cache_dir();
+    let dest_dir = root.join(&slug);
+    std::fs::create_dir_all(&dest_dir).map_err(|e| CoreError::IoError(e.to_string()))?;
+
+    // Check historical config-only legacy cache dir (`mengmouxu-jam-libero-small`) and salvage
+    // non-empty `config.json` if target lacks it, while explicitly logging missing weights (`D03`).
+    let legacy_dir = root.join("mengmouxu-jam-libero-small");
+    if legacy_dir.is_dir() && !dest_dir.join("config.json").is_file() {
+        let leg_cfg = legacy_dir.join("config.json");
+        if leg_cfg.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            let _ = std::fs::copy(&leg_cfg, dest_dir.join("config.json"));
+        }
+    }
+
+    let check = inspect_jam_cache_dir(&dest_dir, &slug);
+    if check.cache_ready {
+        let total_cached: u64 = ["checkpoint_manifest.json", "config.json", "model.ckpt"]
+            .iter()
+            .filter_map(|rel| dest_dir.join(rel).metadata().ok().map(|m| m.len()))
+            .sum();
+        let gib = (total_cached as f64) / (1024.0 * 1024.0 * 1024.0);
+        return Ok(format!(
+            "cache_hit={slug} repo={PINNED_JAM_WEIGHTS_REPO} revision={PINNED_JAM_WEIGHTS_REVISION} profile={PINNED_JAM_PROFILE_ID} format_version={PINNED_JAM_FORMAT_VERSION} files=3 size_gib={gib:.2} cache_ready=true parseable={} bindable={} executable={} path={}",
+            check.parseable,
+            check.bindable,
+            check.executable,
+            dest_dir.display()
+        ));
+    }
+
+    if !check.missing_files.is_empty() {
+        eprintln!(
+            "[tv pull] JAM cache incomplete for `{slug}`; repairing missing/unverified items: {}",
+            check.missing_files.join(", ")
+        );
+    }
+
+    let base_url = hf_base_endpoint();
+    let files = ["checkpoint_manifest.json", "config.json", "model.ckpt"];
+    for rel_file in files {
+        let target = dest_dir.join(rel_file);
+        let need_fetch = if rel_file == "model.ckpt" {
+            !target.is_file()
+                || sha256_file(&target)
+                    .map(|(len, dig)| {
+                        len != PINNED_JAM_CKPT_BYTES || hex_lower(&dig) != PINNED_JAM_CKPT_SHA256
+                    })
+                    .unwrap_or(true)
+        } else {
+            !target.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+        };
+        if need_fetch {
+            if target.is_file() {
+                let _ = std::fs::remove_file(&target);
+            }
+            let url = format!(
+                "{base_url}/{PINNED_JAM_WEIGHTS_REPO}/resolve/{PINNED_JAM_WEIGHTS_REVISION}/{rel_file}"
+            );
+            eprintln!(
+                "[tv pull] {PINNED_JAM_WEIGHTS_REPO}@{PINNED_JAM_WEIGHTS_REVISION} -> {rel_file}"
+            );
+            let _ = download_resumable_file(&url, &target)?;
+        }
+    }
+
+    let post = inspect_jam_cache_dir(&dest_dir, &slug);
+    if !post.cache_ready || !post.bindable {
+        return Err(CoreError::ArtifactVerify(
+            "pulled JAM-LIBERO-Small failed full-file 792,926,642 B / SHA-256 or 129-tensor binding check",
+        ));
+    }
+    let total_bytes: u64 = files
+        .iter()
+        .filter_map(|rel| dest_dir.join(rel).metadata().ok().map(|m| m.len()))
+        .sum();
+    let prov = format!(
+        "{{\n  \"cache_key\": \"{slug}\",\n  \"upstream_code_repo\": \"{PINNED_JAM_CODE_REPO}\",\n  \"upstream_code_revision\": \"{PINNED_JAM_CODE_REVISION}\",\n  \"upstream_weights_repo\": \"{PINNED_JAM_WEIGHTS_REPO}\",\n  \"upstream_weights_revision\": \"{PINNED_JAM_WEIGHTS_REVISION}\",\n  \"profile\": \"{PINNED_JAM_PROFILE_ID}\",\n  \"format_version\": {PINNED_JAM_FORMAT_VERSION},\n  \"ckpt_bytes\": {PINNED_JAM_CKPT_BYTES},\n  \"ckpt_sha256\": \"{PINNED_JAM_CKPT_SHA256}\",\n  \"model_card_url\": \"{JAM_MODEL_CARD_URL}\",\n  \"license_attribution\": \"{JAM_LICENSE_NOTE}\"\n}}\n"
+    );
+    let _ = std::fs::write(dest_dir.join("jam_source_provenance.json"), prov);
+    let manifest_body = format!(
+        "slug={slug}\nrepo={PINNED_JAM_WEIGHTS_REPO}\nrevision={PINNED_JAM_WEIGHTS_REVISION}\nprofile={PINNED_JAM_PROFILE_ID}\nformat_version={PINNED_JAM_FORMAT_VERSION}\nfiles={}\ntotal_bytes={total_bytes}\nckpt_sha256={PINNED_JAM_CKPT_SHA256}\n",
+        files.join(",")
+    );
+    let _ = std::fs::write(dest_dir.join("tensvode-pull.meta"), manifest_body);
+
+    let gib = (total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+    Ok(format!(
+        "pulled={slug} repo={PINNED_JAM_WEIGHTS_REPO} revision={PINNED_JAM_WEIGHTS_REVISION} profile={PINNED_JAM_PROFILE_ID} format_version={PINNED_JAM_FORMAT_VERSION} files=3 size_gib={gib:.2} cache_ready=true parseable={} bindable={} executable={} path={}",
+        post.parseable,
+        post.bindable,
+        post.executable,
         dest_dir.display()
     ))
 }
@@ -629,6 +968,70 @@ mod tests {
         assert_eq!(kind, "gguf");
         assert_eq!(pick_model_entry(&sample_dir), sample_dir.join("model.gguf"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn d03_rejects_config_only_repo_and_incomplete_jam_cache_and_floating_revisions() {
+        // 1. F01 root-cause regression: a HuggingFace repo tree with ONLY `config.json` and no
+        //    supported weights MUST fail closed instead of returning `files=1`!
+        let config_only = vec!["README.md".to_string(), "config.json".to_string()];
+        assert!(select_repo_files(&config_only, None).is_err());
+
+        // 2. Complete JAM tree selects all 3 required files.
+        let jam_tree = vec![
+            "README.md".to_string(),
+            "LICENSE-DINOv3.md".to_string(),
+            "config.json".to_string(),
+            "checkpoint_manifest.json".to_string(),
+            "model.ckpt".to_string(),
+        ];
+        assert_eq!(
+            select_repo_files(&jam_tree, None).unwrap(),
+            vec![
+                "checkpoint_manifest.json".to_string(),
+                "config.json".to_string(),
+                "model.ckpt".to_string(),
+            ]
+        );
+
+        // 3. Immutable cache key rejects floating branch names (`main`) and accepts 40-hex SHA.
+        assert!(
+            compute_jam_immutable_cache_slug(
+                PINNED_JAM_WEIGHTS_REPO,
+                "main",
+                PINNED_JAM_PROFILE_ID,
+                2
+            )
+            .is_err()
+        );
+        let slug = compute_jam_immutable_cache_slug(
+            PINNED_JAM_WEIGHTS_REPO,
+            PINNED_JAM_WEIGHTS_REVISION,
+            PINNED_JAM_PROFILE_ID,
+            2,
+        )
+        .unwrap();
+        assert!(slug.contains("--rev-b85d02a585c7--prof-jam-libero-small--fmt-v2"));
+
+        // 4. Historical `config.json`-only directory reports `cache_ready = false` with explicit
+        //    missing files (`checkpoint_manifest.json`, `model.ckpt`), NEVER a cache hit!
+        let tmp = std::env::temp_dir().join(format!("tv_d03_jam_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("config.json"), r#"{"architecture":"JAM"}"#).unwrap();
+        let st = inspect_jam_cache_dir(&tmp, &slug);
+        assert!(!st.cache_ready);
+        assert!(st.parseable);
+        assert!(!st.bindable);
+        assert!(!st.executable);
+        assert_eq!(
+            st.missing_files,
+            vec![
+                "checkpoint_manifest.json".to_string(),
+                "model.ckpt".to_string()
+            ]
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

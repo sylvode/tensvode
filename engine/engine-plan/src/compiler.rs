@@ -350,6 +350,39 @@ pub fn apply_patch_set(base: &GraphSpec, patches: &PatchSet) -> CoreResult<Graph
                         "specify positive low-rank dimension for cross bridge",
                     )));
                 }
+                if !value_exists_in_graph(&cloned, target_site) {
+                    return Err(CoreError::compose(ComposeDiagnostic::new(
+                        ComposeErrorCode::ValueUnknown,
+                        &base_digest,
+                        Some(bridge_id.clone()),
+                        Some(target_site.clone()),
+                        "declared target_site value in target graph",
+                        target_site,
+                        "attach cross bridge target_site to an existing SSA value in target graph",
+                    )));
+                }
+                // D06 / F09: Register external `source_site` as an explicit graph input port when
+                // it comes from an external source model (e.g. JAM) rather than an internal node,
+                // so BOTH `target_site` and `source_site` are real SSA input edges!
+                if !value_exists_in_graph(&cloned, source_site) {
+                    cloned.inputs.insert(
+                        source_site.clone(),
+                        PortSpec {
+                            dtype: DType::FP32,
+                            shape: vec![DimExpr::Symbolic {
+                                symbol: "D_src".to_string(),
+                                min: 1,
+                                max: Some(65_536),
+                            }],
+                            layout: "row_major".to_string(),
+                            device: "host_or_native".to_string(),
+                            semantic_tag: SemanticTag::Hidden,
+                            pos_encoding: PosEncodingSpec::None,
+                            norm_stage: NormStage::Unnormalized,
+                            quant_scale: None,
+                        },
+                    );
+                }
                 let mut attrs = BTreeMap::new();
                 attrs.insert(
                     "source_model_sha256".to_string(),
@@ -381,7 +414,7 @@ pub fn apply_patch_set(base: &GraphSpec, patches: &PatchSet) -> CoreResult<Graph
                     region_id: "bridge".to_string(),
                     physical_layer: None,
                     attrs,
-                    inputs: vec![target_site.clone()],
+                    inputs: vec![target_site.clone(), source_site.clone()],
                     outputs: vec![out_val],
                     output_ports: out_ports,
                     input_ports: BTreeMap::new(),
@@ -778,6 +811,26 @@ pub fn compile_inference(
         verified.topological_order(),
         &active_outputs,
     );
+
+    // D06 / F09: Two-input `CrossModelBridge` / `LowRankBridge` v1 is defined strictly on CPU;
+    // refuse to emit a fake executable GPU plan when `effective_backend != "cpu"`.
+    if effective_backend != "cpu" {
+        for node in &spec.nodes {
+            if live_node_ids.contains(&node.stable_id)
+                && matches!(node.op.as_str(), "CrossModelBridge" | "LowRankBridge")
+            {
+                return Err(CoreError::compose(ComposeDiagnostic::new(
+                    ComposeErrorCode::BackendCap,
+                    sem_digest,
+                    Some(node.stable_id.clone()),
+                    Some(node.op.clone()),
+                    "cpu (explicit two-input CrossModelBridge kernel)",
+                    &effective_backend,
+                    "CrossModelBridge v1 is unsupported on GPU targets; do not emit fake GPU execution plans",
+                )));
+            }
+        }
+    }
 
     // Native region fusion partitioning covering 100% of live nodes (`S01` / `F04`).
     let mut native_regions = Vec::new();

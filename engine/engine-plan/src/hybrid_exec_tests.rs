@@ -1560,3 +1560,226 @@ fn g2_bound_readonly_jev_mor_head_and_gated_writeback_execute_cleanly() {
             .any(|r| r.kernel_kind == ExecutionKernelKind::CpuWritebackGate)
     );
 }
+
+#[test]
+fn d06_two_input_cross_model_bridge_executes_on_cpu_and_rejects_gpu_or_causal_leak() {
+    use tensvode_model_head::{GatedLowRankBridgeKernel, SpanAlignmentSpec};
+    use tensvode_model_ir::{
+        BackendSelection, BackendTarget, ObservationSiteContract, PatchOp, PatchSet,
+        TV_COMPOSE_SCHEMA_V1,
+    };
+
+    let model = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
+    let backend: Arc<dyn ComputeBackend> = Arc::new(PortableScalarBackend::default());
+    let registry = OpRegistry::default_catalog();
+    let h_dim = model.config.hidden_dim;
+    let base_graph = decomposed_tier0_graph(&model);
+
+    // 1. `AttachCrossBridge` wires BOTH `[target_site, source_site]` as real SSA inputs.
+    let patched = apply_patch_set(
+        &base_graph,
+        &PatchSet {
+            schema: TV_COMPOSE_SCHEMA_V1.to_string(),
+            patch_id: "d06-cross-bridge".to_string(),
+            ops: vec![PatchOp::AttachCrossBridge {
+                bridge_id: "jam_bridge".to_string(),
+                source_model_sha256: "8".repeat(64),
+                source_site: "jam.world.delta".to_string(),
+                target_site: "epilogue.post_mix_norm".to_string(),
+                rank: 4,
+                trainable: true,
+            }],
+        },
+    )
+    .unwrap();
+    let mut g = patched;
+    g.outputs.insert(
+        "jam_bridge.projected".to_string(),
+        g.nodes
+            .iter()
+            .find(|n| n.stable_id == "jam_bridge")
+            .unwrap()
+            .output_ports["jam_bridge.projected"]
+            .clone(),
+    );
+    let bridge_node = g
+        .nodes
+        .iter()
+        .find(|n| n.stable_id == "jam_bridge")
+        .unwrap();
+    assert_eq!(
+        bridge_node.inputs,
+        vec![
+            "epilogue.post_mix_norm".to_string(),
+            "jam.world.delta".to_string()
+        ]
+    );
+    let verified = verify_graph(&g).unwrap();
+
+    let src_contract = ObservationSiteContract::from_runtime_feature_mode(
+        "8".repeat(64),
+        "jam.world.delta",
+        384,
+        6,
+        1,
+        "cpu",
+    )
+    .unwrap();
+    let tgt_contract = ObservationSiteContract::from_runtime_feature_mode(
+        "a".repeat(64),
+        "epilogue.post_mix_norm",
+        h_dim,
+        2,
+        1,
+        "cpu",
+    )
+    .unwrap();
+    let alignment = SpanAlignmentSpec {
+        source_span: (0, 2),
+        target_span: (0, 2),
+        source_digest: "8".repeat(64),
+        target_digest: "a".repeat(64),
+        source_site: "jam.world.delta".to_string(),
+        target_site: "epilogue.post_mix_norm".to_string(),
+        device: "cpu".to_string(),
+        precision: "fp32".to_string(),
+        coverage_ratio: 1.0,
+    };
+    let mut bridge_zero =
+        GatedLowRankBridgeKernel::try_new_zero_gate(384, h_dim, 4, 20261225).unwrap();
+    let ext_a: Vec<f32> = (0..(2 * 384))
+        .map(|i| ((i as f32) * 0.013).sin() * 0.5)
+        .collect();
+    let ext_b: Vec<f32> = (0..(2 * 384))
+        .map(|i| ((i as f32) * 0.031).cos() * 0.7)
+        .collect();
+
+    // 2. At `gate == 0.0`, bridged output is bit-for-bit identical to `epilogue.post_mix_norm`.
+    let mut b_zero = HybridRuntimeBindings::native_all_for_graph(&g);
+    b_zero.edited_operators.insert(
+        "jam_bridge".to_string(),
+        NodeOperatorOverride::BoundCrossBridge {
+            operator_id: "op.jam.bridge".to_string(),
+            bridge: bridge_zero.clone(),
+            alignment: alignment.clone(),
+            source_contract: src_contract.clone(),
+            target_contract: tgt_contract.clone(),
+            external_source_activation: Some(ext_a.clone()),
+            param_digest: "9".repeat(64),
+        },
+    );
+    let opts = CompileOptions {
+        need_logits: false,
+        ..CompileOptions::default()
+    };
+    let plan_zero =
+        HybridExecutionPlan::compile(&verified, None, &opts, &registry, &b_zero).unwrap();
+    let mut exec_zero = HybridCpuExecutor::new(
+        verified.clone(),
+        plan_zero,
+        b_zero.edited_operators,
+        model.clone(),
+        backend.clone(),
+    );
+    let res_zero = exec_zero.execute_step(&[3, 7]).unwrap();
+    assert_eq!(
+        res_zero.named_outputs["jam_bridge.projected"],
+        res_zero.final_hidden.as_ref().unwrap().as_slice()
+    );
+
+    // 3. Opening `gate = 0.75` changes output AND changing `source_site` activation changes output!
+    bridge_zero.gate = 0.75;
+    let run_with_src = |src_vec: Vec<f32>| -> Vec<f32> {
+        let mut b = HybridRuntimeBindings::native_all_for_graph(&g);
+        b.edited_operators.insert(
+            "jam_bridge".to_string(),
+            NodeOperatorOverride::BoundCrossBridge {
+                operator_id: "op.jam.bridge".to_string(),
+                bridge: bridge_zero.clone(),
+                alignment: alignment.clone(),
+                source_contract: src_contract.clone(),
+                target_contract: tgt_contract.clone(),
+                external_source_activation: Some(src_vec),
+                param_digest: "9".repeat(64),
+            },
+        );
+        let p = HybridExecutionPlan::compile(&verified, None, &opts, &registry, &b).unwrap();
+        let mut ex = HybridCpuExecutor::new(
+            verified.clone(),
+            p,
+            b.edited_operators,
+            model.clone(),
+            backend.clone(),
+        );
+        let r = ex.execute_step(&[3, 7]).unwrap();
+        assert!(
+            r.receipts
+                .iter()
+                .any(|rec| rec.kernel_kind == ExecutionKernelKind::CpuCrossBridge)
+        );
+        r.named_outputs["jam_bridge.projected"].clone()
+    };
+    let out_a = run_with_src(ext_a.clone());
+    let out_b = run_with_src(ext_b);
+    assert_ne!(out_a, *res_zero.final_hidden.as_ref().unwrap());
+    assert_ne!(
+        out_a, out_b,
+        "CrossModelBridge must depend on source_site input"
+    );
+
+    // 4. Negative control A: requesting GPU backend (`Cuda` or `Metal`) fails closed with `BackendCap`!
+    for gpu_target in [BackendTarget::Cuda { tp: 1 }, BackendTarget::Metal] {
+        let gpu_opts = CompileOptions {
+            backend_selection: BackendSelection {
+                target: gpu_target,
+                allow_fallback: false,
+            },
+            available_backends: vec!["cpu".to_string(), "cuda".to_string(), "metal".to_string()],
+            need_logits: false,
+            ..CompileOptions::default()
+        };
+        let mut b = HybridRuntimeBindings::native_all_for_graph(&g);
+        b.edited_operators.insert(
+            "jam_bridge".to_string(),
+            NodeOperatorOverride::BoundCrossBridge {
+                operator_id: "op.jam.bridge".to_string(),
+                bridge: bridge_zero.clone(),
+                alignment: alignment.clone(),
+                source_contract: src_contract.clone(),
+                target_contract: tgt_contract.clone(),
+                external_source_activation: Some(ext_a.clone()),
+                param_digest: "9".repeat(64),
+            },
+        );
+        assert_eq!(
+            HybridExecutionPlan::compile(&verified, None, &gpu_opts, &registry, &b)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::BackendCap)
+        );
+        assert_eq!(
+            compile_inference(&verified, &gpu_opts)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::BackendCap)
+        );
+    }
+
+    // 5. Negative control B: future-leaking `source_span` (`source_end > target_end`) fails closed!
+    let mut bad_align = alignment;
+    bad_align.source_span = (0, 3);
+    let mut b_leak = HybridRuntimeBindings::native_all_for_graph(&g);
+    b_leak.edited_operators.insert(
+        "jam_bridge".to_string(),
+        NodeOperatorOverride::BoundCrossBridge {
+            operator_id: "op.jam.bridge".to_string(),
+            bridge: bridge_zero,
+            alignment: bad_align,
+            source_contract: src_contract,
+            target_contract: tgt_contract,
+            external_source_activation: Some(ext_a),
+            param_digest: "9".repeat(64),
+        },
+    );
+    assert!(HybridExecutionPlan::compile(&verified, None, &opts, &registry, &b_leak).is_err());
+}

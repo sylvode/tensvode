@@ -57,7 +57,7 @@ QUANT_ORCH_CRATES = {
     "tensvode-quant-recovery",
 }
 
-EXPECTED_WORKSPACE_MEMBERS = 228
+EXPECTED_WORKSPACE_MEMBERS = 229
 
 # External async/QUIC crates strictly isolated inside `tensvode-server-quic` (Spec §2.2 / §10.2).
 QUIC_ISOLATED_EXTERNAL_DEPS: set[str] = {

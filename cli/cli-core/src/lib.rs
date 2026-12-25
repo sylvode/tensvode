@@ -14,6 +14,7 @@ pub(crate) mod component_safety;
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub(crate) mod component_txn;
 pub mod compose_cli;
+pub mod jam_component_cli;
 pub mod quant_cli;
 mod realtime_cli_opts;
 
@@ -33,8 +34,8 @@ use tensvode_cli_infer::{
 use tensvode_cli_inspect::{run_cli_inspect, run_cli_inspect_json};
 use tensvode_cli_model::{
     discover_default_ollama_models, format_connect_config, probe_model_dir_cli, resolve_model_path,
-    resolve_ollama_manifest_gguf, run_cli_list, run_cli_model_info, run_cli_pull, run_cli_rm,
-    verify_safetensors_file_cli,
+    resolve_ollama_manifest_gguf, run_cli_list, run_cli_model_info, run_cli_pull_with_options,
+    run_cli_rm, verify_safetensors_file_cli,
 };
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_tracing::{AuditTraceSink, RedactedAuditEvent, TraceLevel};
@@ -57,6 +58,8 @@ struct SubcommandOptions {
     effort: Option<String>,
     think_budget: Option<usize>,
     with_extras: bool,
+    revision: Option<String>,
+    profile: Option<String>,
     pd_role: Option<PdServeRole>,
     pd_listen: Option<String>,
     pd_peer: Option<String>,
@@ -464,6 +467,52 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
         }
         if arg == "--with-extras" {
             opts.with_extras = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--revision" {
+            let val = raw_args.get(i + 1).ok_or(CoreError::Config(
+                "expected commit revision after --revision",
+            ))?;
+            if val.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty revision after --revision",
+                ));
+            }
+            opts.revision = Some(val.trim().to_string());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--revision=") {
+            if val.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty revision after --revision=",
+                ));
+            }
+            opts.revision = Some(val.trim().to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--profile" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected profile name after --profile"))?;
+            if val.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty profile after --profile",
+                ));
+            }
+            opts.profile = Some(val.trim().to_string());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--profile=") {
+            if val.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty profile after --profile=",
+                ));
+            }
+            opts.profile = Some(val.trim().to_string());
             i += 1;
             continue;
         }
@@ -908,7 +957,12 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 .ok_or(CoreError::Config(
                     "expected model alias or org/repo[:quant] after `tv pull`",
                 ))?;
-            run_cli_pull(spec, opts.with_extras)
+            run_cli_pull_with_options(
+                spec,
+                opts.with_extras,
+                opts.revision.as_deref(),
+                opts.profile.as_deref(),
+            )
         }
         "list" | "ls" => {
             let mut out = run_cli_list()?;

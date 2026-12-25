@@ -1,0 +1,24 @@
+[package]
+name = "tensvode-model-jam"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-config.workspace = true
+tensvode-backend-core.workspace = true
+tensvode-loader-safetensors.workspace = true
+tensvode-loader-manifest.workspace = true
+tensvode-model-ir.workspace = true
+tensvode-model-head.workspace = true

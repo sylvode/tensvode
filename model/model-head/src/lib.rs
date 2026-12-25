@@ -3,10 +3,12 @@
 
 pub mod compose_heads;
 pub mod compute_value;
+pub mod gated_bridge;
 pub mod jepa_action;
 pub mod jev_forecast;
 pub mod jev_mor;
 pub mod readout_io;
+pub mod successor_predictor;
 pub use compose_heads::{
     BOUNDED_QUERY_NAMES, BoundedDecisionRequest, BoundedQueryScores, CalibratedActionProbs,
     CalibratedConfidenceOutput, CalibratedDecisionOutput, DECISION_CONFIG_FILE, DecisionConfig,
@@ -23,6 +25,7 @@ pub use compute_value::{
     ComputeBudget, ComputePlan, ComputeValueHead, ComputeValuePrediction, ForecastMode,
     ForecastSupervisionTargets, SeparatedLossBreakdown,
 };
+pub use gated_bridge::{GatedBridgeBackward, GatedLowRankBridgeKernel, SpanAlignmentSpec};
 pub use jepa_action::{
     ActionConditionedJepaHead, CausalJepaTransition, JepaControlEvalReport, StopGradTargetEncoder,
     TargetEncoderMode, WritebackSiteId, apply_validated_gated_writeback,
@@ -34,6 +37,10 @@ pub use jev_forecast::{
     encode_mor_t_observable_writeback_16d, forecast_next, validate_candidate_bindings,
 };
 pub use jev_mor::ZeroInitGatedWritebackModule;
+pub use successor_predictor::{
+    CausalHistory, LinearSuccessorPredictor, PastExecutedAction, PredictorExecutionReceipt,
+    Successor, SuccessorPredictor, align_and_verify_successors, forecast_next_with_predictor,
+};
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};
 use tensvode_core_error::{CoreError, CoreResult};

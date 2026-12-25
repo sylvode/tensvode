@@ -5,15 +5,20 @@
 //! `tv-compose-head-v1` ([`JevCandidateScoringHead`]) / `tv-compose-jev-v2`
 //! ([`JevMoRDecisionHead`] / [`HeadBundle`]).
 
-use std::collections::BTreeMap;
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_model_ir::{HeadBundle, HeadTensorEntry, TV_COMPOSE_HEAD_SCHEMA_V1, sha256_hex};
+use tensvode_model_ir::{
+    HeadBundle, HeadTensorEntry, TV_COMPOSE_HEAD_SCHEMA_V1, reject_duplicate_json_keys, sha256_hex,
+};
 
 use crate::compose_heads::JevCandidateScoringHead;
+use crate::jev_forecast::{ForecastHeadV3, TV_JEV_FORECAST_SCHEMA_V3};
 use crate::jev_mor::{JEV_DOMAIN_OBJECTIVE_NAMES, JevMoRDecisionHead, TV_COMPOSE_JEV_SCHEMA_V2};
 
 pub const READOUT_SAFETENSORS_FILE: &str = "readout.safetensors";
@@ -49,8 +54,22 @@ pub struct ReadoutExportReceipt {
     pub total_bytes: usize,
 }
 
-/// Pure-Rust SafeTensors encoder storing F32 tensors in canonical sorted-key order.
+/// Pure-Rust SafeTensors encoder storing F32 tensors in canonical sorted-key order,
+/// rejecting duplicate tensor names, dimension overflows, and non-finite weights.
 pub fn encode_f32_safetensors(tensors: &[HeadTensorEntry]) -> CoreResult<Vec<u8>> {
+    if tensors.is_empty() {
+        return Err(CoreError::InvalidLayout(
+            "cannot encode empty tensor list into readout.safetensors",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for t in tensors {
+        if !seen.insert(t.name.as_str()) {
+            return Err(CoreError::InvalidLayout(
+                "duplicate tensor key rejected during readout.safetensors export",
+            ));
+        }
+    }
     let mut sorted: Vec<&HeadTensorEntry> = tensors.iter().collect();
     sorted.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -120,6 +139,9 @@ pub fn decode_safetensors_to_f32(raw: &[u8]) -> CoreResult<Vec<HeadTensorEntry>>
     }
     let hdr_str = std::str::from_utf8(&raw[8..payload_offset])
         .map_err(|_| CoreError::ArtifactCorrupted("readout.safetensors header is not UTF-8"))?;
+    reject_duplicate_json_keys(hdr_str).map_err(|_| {
+        CoreError::ArtifactCorrupted("duplicate JSON key in readout.safetensors header")
+    })?;
     let doc = parse_json_doc(hdr_str)
         .map_err(|_| CoreError::ArtifactCorrupted("readout.safetensors header invalid JSON"))?;
     let tbl = doc.as_table().ok_or(CoreError::ArtifactCorrupted(
@@ -256,25 +278,59 @@ fn f16_to_f32(bits: u16) -> f32 {
     }
 }
 
-/// Exports any validated [`HeadBundle`] (`tv-compose-head-v1` or `tv-compose-jev-v2`) to a
-/// HuggingFace-compatible `readout.safetensors` + `decision_config.json` directory with SHA-256.
+fn write_and_sync_file(path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    let mut f = File::create(path)
+        .map_err(|e| CoreError::IoError(format!("create {}: {e}", path.display())))?;
+    f.write_all(bytes)
+        .map_err(|e| CoreError::IoError(format!("write {}: {e}", path.display())))?;
+    f.sync_all()
+        .map_err(|e| CoreError::IoError(format!("sync {}: {e}", path.display())))
+}
+
+/// Exports any validated [`HeadBundle`] (`tv-compose-head-v1`, `tv-compose-jev-v2`, or
+/// `tv-jev-forecast/v3`) transactionally to `readout.safetensors` + `decision_config.json`.
+///
+/// Validates schema, dimensions, keys, and finiteness BEFORE touching the filesystem, writes into
+/// a same-filesystem staging directory with `sync_all()`, verifies strict reload, and commits
+/// atomically so failed exports leave zero partial `readout.safetensors` files (`D02` / `F04`).
 pub fn export_head_bundle_to_readout_dir(
     bundle: &HeadBundle,
     dir: &Path,
 ) -> CoreResult<ReadoutExportReceipt> {
-    fs::create_dir_all(dir)
-        .map_err(|e| CoreError::IoError(format!("mkdir {}: {e}", dir.display())))?;
-    let st_bytes = encode_f32_safetensors(&bundle.tensors)?;
-    let readout_sha256 = sha256_hex(&st_bytes);
-    let st_path = dir.join(READOUT_SAFETENSORS_FILE);
-    fs::write(&st_path, &st_bytes)
-        .map_err(|e| CoreError::IoError(format!("write {}: {e}", st_path.display())))?;
-
-    let (hidden_dim, action_dim, gate_temp, act_min_conf, esc_thr, domain_names) =
-        if bundle.schema == TV_COMPOSE_JEV_SCHEMA_V2 {
+    if !bundle.calibration_temp.is_finite() || bundle.calibration_temp <= 0.0 {
+        return Err(CoreError::NumericalFault(
+            "HeadBundle calibration_temp must be finite and > 0",
+        ));
+    }
+    let (
+        architecture,
+        hidden_dim,
+        latent_dim_opt,
+        action_dim,
+        gate_temp,
+        act_min_conf,
+        esc_thr,
+        domain_names,
+    ) = match bundle.schema.as_str() {
+        TV_COMPOSE_HEAD_SCHEMA_V1 => {
+            let v1 = JevCandidateScoringHead::from_head_bundle(bundle)?;
+            (
+                "JevForDecision",
+                v1.hidden_dim,
+                None,
+                v1.action_dim,
+                1.0_f32,
+                0.5_f32,
+                0.5_f32,
+                Vec::new(),
+            )
+        }
+        TV_COMPOSE_JEV_SCHEMA_V2 => {
             let mor = JevMoRDecisionHead::from_head_bundle(bundle)?;
             (
+                "JevMoRForDecision",
                 mor.hidden_dim,
+                None,
                 mor.action_dim,
                 mor.gate_temp,
                 mor.act_min_confidence,
@@ -284,25 +340,40 @@ pub fn export_head_bundle_to_readout_dir(
                     .map(|s| (*s).to_string())
                     .collect::<Vec<_>>(),
             )
-        } else {
-            let v1 = JevCandidateScoringHead::from_head_bundle(bundle)?;
+        }
+        TV_JEV_FORECAST_SCHEMA_V3 => {
+            let v3 = ForecastHeadV3::from_head_bundle(bundle)?;
             (
-                v1.hidden_dim,
-                v1.action_dim,
+                "JevForecastHeadV3",
+                v3.hidden_dim,
+                Some(v3.latent_dim),
+                v3.action_dim,
                 1.0_f32,
                 0.5_f32,
                 0.5_f32,
                 Vec::new(),
             )
-        };
+        }
+        _ => {
+            return Err(CoreError::ArtifactVerify(
+                "unsupported HeadBundle schema for readout export (expected v1, v2, or v3)",
+            ));
+        }
+    };
+
+    let st_bytes = encode_f32_safetensors(&bundle.tensors)?;
+    let readout_sha256 = sha256_hex(&st_bytes);
 
     let mut cfg = BTreeMap::new();
     cfg.insert("schema".to_string(), DocValue::Str(bundle.schema.clone()));
     cfg.insert(
         "architecture".to_string(),
-        DocValue::Str("JevForDecision".to_string()),
+        DocValue::Str(architecture.to_string()),
     );
     cfg.insert("hidden_dim".to_string(), DocValue::Int(hidden_dim as i64));
+    if let Some(ld) = latent_dim_opt {
+        cfg.insert("latent_dim".to_string(), DocValue::Int(ld as i64));
+    }
     cfg.insert("action_dim".to_string(), DocValue::Int(action_dim as i64));
     cfg.insert(
         "calibration_temp".to_string(),
@@ -351,9 +422,63 @@ pub fn export_head_bundle_to_readout_dir(
 
     let cfg_json = DocValue::Table(cfg).to_canonical_json();
     let config_sha256 = sha256_hex(cfg_json.as_bytes());
-    let cfg_path = dir.join(DECISION_CONFIG_FILE);
-    fs::write(&cfg_path, cfg_json.as_bytes())
-        .map_err(|e| CoreError::IoError(format!("write {}: {e}", cfg_path.display())))?;
+
+    let parent = dir.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| CoreError::IoError(format!("mkdir {}: {e}", parent.display())))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir_tag = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("readout");
+    let staging = parent.join(format!(".staging_{dir_tag}_{}_{nanos}", std::process::id()));
+    fs::create_dir_all(&staging)
+        .map_err(|e| CoreError::IoError(format!("mkdir staging {}: {e}", staging.display())))?;
+
+    let stage_result = (|| -> CoreResult<()> {
+        write_and_sync_file(&staging.join(READOUT_SAFETENSORS_FILE), &st_bytes)?;
+        write_and_sync_file(&staging.join(DECISION_CONFIG_FILE), cfg_json.as_bytes())?;
+        let (reloaded, reloaded_cfg) = import_readout_dir_to_head_bundle(&staging)?;
+        if reloaded.schema != bundle.schema || reloaded_cfg.readout_sha256 != readout_sha256 {
+            return Err(CoreError::ArtifactVerify(
+                "staged readout self-verification mismatch",
+            ));
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = stage_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+
+    if dir.exists() {
+        let st_tmp = dir.join(".readout.safetensors.tmp");
+        let cfg_tmp = dir.join(".decision_config.json.tmp");
+        if let Err(err) = (|| -> CoreResult<()> {
+            write_and_sync_file(&st_tmp, &st_bytes)?;
+            write_and_sync_file(&cfg_tmp, cfg_json.as_bytes())?;
+            fs::rename(&st_tmp, dir.join(READOUT_SAFETENSORS_FILE))
+                .map_err(|e| CoreError::IoError(format!("atomic rename readout: {e}")))?;
+            fs::rename(&cfg_tmp, dir.join(DECISION_CONFIG_FILE))
+                .map_err(|e| CoreError::IoError(format!("atomic rename decision_config: {e}")))?;
+            Ok(())
+        })() {
+            let _ = fs::remove_file(&st_tmp);
+            let _ = fs::remove_file(&cfg_tmp);
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+        let _ = fs::remove_dir_all(&staging);
+    } else if let Err(e) = fs::rename(&staging, dir) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(CoreError::IoError(format!(
+            "commit staged readout dir {}: {e}",
+            dir.display()
+        )));
+    }
 
     Ok(ReadoutExportReceipt {
         schema: bundle.schema.clone(),
@@ -364,20 +489,61 @@ pub fn export_head_bundle_to_readout_dir(
     })
 }
 
-/// Imports a `readout.safetensors` + `decision_config.json` directory (verifying SHA-256 when
-/// declared in `decision_config.json`) into a validated [`HeadBundle`] (`tv-compose-head-v1` or
-/// `tv-compose-jev-v2`).
+/// Imports a `readout.safetensors` + `decision_config.json` directory (verifying SHA-256,
+/// duplicate keys, unknown keys, and strict schema rules) into a validated [`HeadBundle`]
+/// (`tv-compose-head-v1`, `tv-compose-jev-v2`, or `tv-jev-forecast/v3`).
 pub fn import_readout_dir_to_head_bundle(dir: &Path) -> CoreResult<(HeadBundle, DecisionConfig)> {
+    for fname in [DECISION_CONFIG_FILE, READOUT_SAFETENSORS_FILE] {
+        let p = dir.join(fname);
+        let sym_meta = fs::symlink_metadata(&p)
+            .map_err(|e| CoreError::IoError(format!("stat {}: {e}", p.display())))?;
+        if sym_meta.file_type().is_symlink() {
+            return Err(CoreError::ArtifactVerify(
+                "readout directory files must not be symlinks",
+            ));
+        }
+    }
     let cfg_path = dir.join(DECISION_CONFIG_FILE);
     let st_path = dir.join(READOUT_SAFETENSORS_FILE);
     let cfg_raw = fs::read_to_string(&cfg_path)
         .map_err(|e| CoreError::IoError(format!("read {}: {e}", cfg_path.display())))?;
+    reject_duplicate_json_keys(&cfg_raw)
+        .map_err(|_| CoreError::ArtifactCorrupted("duplicate key in decision_config.json"))?;
     let st_raw = fs::read(&st_path)
         .map_err(|e| CoreError::IoError(format!("read {}: {e}", st_path.display())))?;
     let actual_sha = sha256_hex(&st_raw);
 
     let doc = parse_json_doc(&cfg_raw)
         .map_err(|_| CoreError::ArtifactCorrupted("malformed decision_config.json"))?;
+    let tbl = doc.as_table().ok_or(CoreError::ArtifactCorrupted(
+        "decision_config.json must be object",
+    ))?;
+    const KNOWN_CFG_KEYS: [&str; 17] = [
+        "schema",
+        "architecture",
+        "hidden_dim",
+        "latent_dim",
+        "action_dim",
+        "calibration_temp",
+        "temperature",
+        "gate_temp",
+        "act_min_confidence",
+        "escalate_threshold",
+        "domain_names",
+        "readout_sha256",
+        "bundle_id",
+        "base_content_sha256",
+        "graph_semantic_digest",
+        "observer_spec_digest",
+        "provenance",
+    ];
+    for k in tbl.keys() {
+        if !KNOWN_CFG_KEYS.contains(&k.as_str()) {
+            return Err(CoreError::InvalidLayout(
+                "unknown field in decision_config.json",
+            ));
+        }
+    }
     let get_str = |k: &str, default: &str| -> String {
         doc.get(k)
             .and_then(DocValue::as_str)
@@ -391,29 +557,49 @@ pub fn import_readout_dir_to_head_bundle(dir: &Path) -> CoreResult<(HeadBundle, 
     }
 
     let mut tensors = decode_safetensors_to_f32(&st_raw)?;
-    // Support HuggingFace `autotrust/JEV` tensor aliases (`readout.weight` -> `weight`, `readout.bias` -> `bias`).
-    for t in &mut tensors {
-        if t.name == "readout.weight" {
-            t.name = "weight".to_string();
-        } else if t.name == "readout.bias" {
-            t.name = "bias".to_string();
+    let explicit_schema = doc.get("schema").and_then(DocValue::as_str);
+    let schema = match explicit_schema {
+        Some(s) => s.to_string(),
+        None => {
+            // Legacy v1/v2 auto-detection ONLY; v3 MUST NEVER be inferred from generic `weight` keys (`D02`).
+            let has_mor = tensors.iter().any(|t| t.name == "experts.weight");
+            if has_mor {
+                TV_COMPOSE_JEV_SCHEMA_V2.to_string()
+            } else {
+                TV_COMPOSE_HEAD_SCHEMA_V1.to_string()
+            }
+        }
+    };
+    if schema == TV_COMPOSE_HEAD_SCHEMA_V1 {
+        // Support HuggingFace `autotrust/JEV` tensor aliases strictly on v1 (`readout.weight` -> `weight`).
+        for t in &mut tensors {
+            if t.name == "readout.weight" {
+                t.name = "weight".to_string();
+            } else if t.name == "readout.bias" {
+                t.name = "bias".to_string();
+            }
         }
     }
-    let has_mor = tensors.iter().any(|t| t.name == "experts.weight");
-    let schema = get_str(
-        "schema",
-        if has_mor {
-            TV_COMPOSE_JEV_SCHEMA_V2
-        } else {
-            TV_COMPOSE_HEAD_SCHEMA_V1
-        },
-    );
-    let calibration_temp = doc
+    let mut seen_after_alias = BTreeSet::new();
+    for t in &tensors {
+        if !seen_after_alias.insert(t.name.as_str()) {
+            return Err(CoreError::InvalidLayout(
+                "duplicate tensor name in readout.safetensors",
+            ));
+        }
+    }
+
+    let raw_temp = doc
         .get("calibration_temp")
         .or_else(|| doc.get("temperature"))
         .and_then(DocValue::as_f64)
-        .map_or(1.0_f32, |v| v as f32)
-        .max(1e-4);
+        .unwrap_or(1.0);
+    if !raw_temp.is_finite() || raw_temp <= 0.0 {
+        return Err(CoreError::NumericalFault(
+            "decision_config.json calibration_temp must be finite and > 0",
+        ));
+    }
+    let calibration_temp = raw_temp as f32;
     let gate_temp = doc
         .get("gate_temp")
         .and_then(DocValue::as_f64)
@@ -436,30 +622,72 @@ pub fn import_readout_dir_to_head_bundle(dir: &Path) -> CoreResult<(HeadBundle, 
         });
     }
 
+    let candidate_codec_version = match schema.as_str() {
+        TV_COMPOSE_HEAD_SCHEMA_V1 => 1,
+        TV_COMPOSE_JEV_SCHEMA_V2 => 2,
+        TV_JEV_FORECAST_SCHEMA_V3 => 3,
+        _ => {
+            return Err(CoreError::ArtifactVerify(
+                "unsupported schema in decision_config.json (expected v1, v2, or v3)",
+            ));
+        }
+    };
+
     let bundle = HeadBundle {
         schema: schema.clone(),
         bundle_id: get_str("bundle_id", "jev-readout-imported"),
         base_content_sha256: get_str("base_content_sha256", &"0".repeat(64)),
         graph_semantic_digest: get_str("graph_semantic_digest", &"0".repeat(64)),
         observer_spec_digest: get_str("observer_spec_digest", &"0".repeat(64)),
-        candidate_codec_version: if schema == TV_COMPOSE_JEV_SCHEMA_V2 {
-            2
-        } else {
-            1
-        },
+        candidate_codec_version,
         calibration_temp,
         provenance: get_str("provenance", "readout.safetensors"),
         tensors,
         signature_hex: None,
     };
 
-    let (hidden_dim, action_dim) = if schema == TV_COMPOSE_JEV_SCHEMA_V2 {
-        let mor = JevMoRDecisionHead::from_head_bundle(&bundle)?;
-        (mor.hidden_dim, mor.action_dim)
-    } else {
-        let v1 = JevCandidateScoringHead::from_head_bundle(&bundle)?;
-        (v1.hidden_dim, v1.action_dim)
+    let (hidden_dim, action_dim) = match schema.as_str() {
+        TV_COMPOSE_HEAD_SCHEMA_V1 => {
+            let v1 = JevCandidateScoringHead::from_head_bundle(&bundle)?;
+            (v1.hidden_dim, v1.action_dim)
+        }
+        TV_COMPOSE_JEV_SCHEMA_V2 => {
+            let mor = JevMoRDecisionHead::from_head_bundle(&bundle)?;
+            (mor.hidden_dim, mor.action_dim)
+        }
+        TV_JEV_FORECAST_SCHEMA_V3 => {
+            // Explicitly forbid inferring v3 layout from v1 generic `weight` key (`D02`).
+            if bundle.tensors.iter().any(|t| t.name == "weight") {
+                return Err(CoreError::InvalidLayout(
+                    "v3 readout cannot use legacy v1 generic `weight` tensor key",
+                ));
+            }
+            let v3 = ForecastHeadV3::from_head_bundle(&bundle)?;
+            if let Some(cfg_ld) = doc.get("latent_dim").and_then(DocValue::as_usize)
+                && cfg_ld != v3.latent_dim
+            {
+                return Err(CoreError::InvalidLayout(
+                    "v3 decision_config.json latent_dim mismatch vs readout tensors",
+                ));
+            }
+            (v3.hidden_dim, v3.action_dim)
+        }
+        _ => unreachable!(),
     };
+    if let Some(cfg_hd) = doc.get("hidden_dim").and_then(DocValue::as_usize)
+        && cfg_hd != hidden_dim
+    {
+        return Err(CoreError::InvalidLayout(
+            "decision_config.json hidden_dim mismatch vs readout tensors",
+        ));
+    }
+    if let Some(cfg_ad) = doc.get("action_dim").and_then(DocValue::as_usize)
+        && cfg_ad != action_dim
+    {
+        return Err(CoreError::InvalidLayout(
+            "decision_config.json action_dim mismatch vs readout tensors",
+        ));
+    }
     let domain_names = doc
         .get("domain_names")
         .and_then(DocValue::as_array)
@@ -563,5 +791,39 @@ mod tests {
         let v1_back = JevCandidateScoringHead::from_head_bundle(&imp_b1).unwrap();
         assert_eq!(v1_back, v1);
         let _ = fs::remove_dir_all(&dir1);
+
+        // 3. v3 ForecastHeadV3 strict round-trip + failed export leaves ZERO partial files (`F04`)
+        let mut v3 =
+            ForecastHeadV3::try_new(6, 4, 3, crate::TargetEncoderMode::Frozen, 123).unwrap();
+        v3.calibration_temp = Some(1.25);
+        let sha_base = "9".repeat(64);
+        let b3 = v3
+            .to_head_bundle(
+                "jev-v3-rt",
+                &sha_base,
+                "8".repeat(64),
+                "7".repeat(64),
+                "trained_v3",
+            )
+            .unwrap();
+        b3.validate_strict(&sha_base).unwrap();
+        let dir3 = tmp_dir("v3");
+        let rcpt3 = export_head_bundle_to_readout_dir(&b3, &dir3).unwrap();
+        assert_eq!(rcpt3.schema, TV_JEV_FORECAST_SCHEMA_V3);
+        let (imp_b3, imp_cfg3) = import_readout_dir_to_head_bundle(&dir3).unwrap();
+        assert_eq!(imp_cfg3.schema, TV_JEV_FORECAST_SCHEMA_V3);
+        let v3_back = ForecastHeadV3::from_head_bundle(&imp_b3).unwrap();
+        assert_eq!(v3_back, v3);
+        let _ = fs::remove_dir_all(&dir3);
+
+        // Negative control: invalid/corrupt bundle export leaves target dir completely non-existent
+        let mut bad_b3 = b3.clone();
+        bad_b3.tensors.pop();
+        let dir_fail = tmp_dir("v3_fail");
+        assert!(export_head_bundle_to_readout_dir(&bad_b3, &dir_fail).is_err());
+        assert!(
+            !dir_fail.exists(),
+            "failed readout export must leave zero partial files or directories"
+        );
     }
 }

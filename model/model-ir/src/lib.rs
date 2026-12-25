@@ -9,6 +9,7 @@ pub mod graph_verify;
 pub mod handoff;
 mod handoff_codec;
 pub mod math_bindings;
+pub mod observation_contract;
 pub mod op_registry;
 pub mod plan;
 pub mod port_quant;
@@ -46,6 +47,10 @@ pub use handoff::{
     reject_duplicate_json_keys, resolve_handoff_targets, validate_handoff,
     validate_surgery_map_ref,
 };
+pub use observation_contract::{
+    ClockProfileSpec, OBS_SITE_CAUSAL_LOOP1_GPU, OBS_SITE_EPILOGUE_POST_MIX_NORM,
+    OBS_SITE_FUSED_CAUSAL_H1, ObservationSiteContract, TV_OBSERVATION_CONTRACT_SCHEMA_V1,
+};
 pub use op_registry::{
     GraphDigestBinding, OpBindingDiff, OpBindingSidecar, OpMathBinding, OpRegistry,
     RegisteredOpSpec, SurgeryMapDigestRef, TV_GRAPH_DIGEST_V2_DOMAIN, WeightByteBinding,
@@ -81,6 +86,9 @@ pub const TV_COMPOSE_SCHEMA_V1: &str = "tv-compose/v1";
 /// Schema identifier for multi-tensor composition head bundles.
 pub const TV_COMPOSE_HEAD_SCHEMA_V1: &str = "tv-compose-head-v1";
 pub const TV_COMPOSE_JEV_SCHEMA_V2: &str = "tv-compose-jev-v2";
+pub const TV_JEV_FORECAST_SCHEMA_V3: &str = "tv-jev-forecast/v3";
+pub const TV_JAM_PREDICTOR_SCHEMA_V1: &str = "tv-jam-predictor/v1";
+pub const TV_JEV_JAM_COMPOSITE_SCHEMA_V1: &str = "tv-jev-jam-composite/v1";
 
 /// Schema identifier for composition release approval manifests.
 pub const TV_COMPOSE_APPROVAL_SCHEMA_V1: &str = "tv-compose-approval-v1";

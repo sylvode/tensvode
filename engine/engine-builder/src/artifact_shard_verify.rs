@@ -66,14 +66,20 @@ pub(crate) fn parse_hf_config_fields(doc: &DocValue) -> ParsedHfConfigFields {
         .unwrap_or("")
         .to_ascii_lowercase();
     let nested_mt = lookup_str("model_type").unwrap_or_default();
-    let model_type =
-        if !nested_mt.is_empty() && (nested_mt.contains("nemotron") || root_mt.is_empty()) {
-            nested_mt
-        } else if !root_mt.is_empty() {
-            root_mt
-        } else {
-            "unknown".to_string()
-        };
+    let root_arch = doc
+        .get("architecture")
+        .and_then(DocValue::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let model_type = if root_arch == "jam" {
+        "jam".to_string()
+    } else if !nested_mt.is_empty() && (nested_mt.contains("nemotron") || root_mt.is_empty()) {
+        nested_mt
+    } else if !root_mt.is_empty() {
+        root_mt
+    } else {
+        "unknown".to_string()
+    };
 
     let has_nemotron = model_type.contains("nemotron")
         || model_type.contains("comet")
@@ -86,6 +92,7 @@ pub(crate) fn parse_hf_config_fields(doc: &DocValue) -> ParsedHfConfigFields {
         ComposeFamilyId::ExternalOpaque("nemotron_h".to_string())
     } else {
         match model_type.as_str() {
+            "jam" | "jam_world_predictor" => ComposeFamilyId::JamWorldPredictor,
             "deepseek_v41" | "deepseek_v41_text" | "deepseek_v41_flash" => {
                 ComposeFamilyId::DeepSeekV41Flash
             }
@@ -378,7 +385,7 @@ pub(super) fn verify_hf_required_weights(
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct ParsedStEntry {
+pub(crate) struct ParsedStEntry {
     pub name: String,
     pub dtype: DType,
     pub dims: Vec<usize>,
@@ -386,14 +393,14 @@ pub(super) struct ParsedStEntry {
     pub byte_len: u64,
 }
 
-pub(super) fn inspect_safetensors_shard_headers(path: &Path) -> CoreResult<Vec<ParsedStEntry>> {
+pub(crate) fn inspect_safetensors_shard_headers(path: &Path) -> CoreResult<Vec<ParsedStEntry>> {
     let flen = fs::metadata(path)
         .map_err(|e| CoreError::IoError(format!("stat safetensors {}: {e}", path.display())))?
         .len();
     validate_safetensors_shard_strict(path, flen)
 }
 
-pub(super) fn validate_safetensors_shard_strict(
+pub(crate) fn validate_safetensors_shard_strict(
     path: &Path,
     file_len: u64,
 ) -> CoreResult<Vec<ParsedStEntry>> {
@@ -635,7 +642,7 @@ pub(super) fn aggregate_hashes_from_paths(entries: &[(String, PathBuf)]) -> Core
     Ok(agg.finalize_hex())
 }
 
-pub(super) fn hash_file_range_sha256(
+pub(crate) fn hash_file_range_sha256(
     path: &Path,
     offset: u64,
     byte_len: u64,
@@ -737,6 +744,7 @@ pub(super) fn is_family_executable(family: &ComposeFamilyId) -> bool {
             | ComposeFamilyId::Qwen4Production
             | ComposeFamilyId::Qwen4Reference
             | ComposeFamilyId::DeepSeekV41Flash
+            | ComposeFamilyId::JamWorldPredictor
     )
 }
 
@@ -757,7 +765,7 @@ pub(super) fn has_extension_ci(path: &Path, ext: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-pub(super) fn path_model_name(path: &Path, fallback: &str) -> String {
+pub(crate) fn path_model_name(path: &Path, fallback: &str) -> String {
     path.file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(fallback)

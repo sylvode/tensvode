@@ -18,11 +18,13 @@ use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreRe
 use tensvode_core_types::TokenId;
 use tensvode_model_core::HybridSecurityModel;
 use tensvode_model_head::{
-    BoundedDecisionRequest, JevMoRDecisionHead, LoopPassAwareWriteback, TV_COMPOSE_JEV_SCHEMA_V2,
+    BoundedDecisionRequest, CandidateBinding, ForecastHeadV3, GatedLowRankBridgeKernel,
+    JevMoRDecisionHead, LoopPassAwareWriteback, SpanAlignmentSpec, TV_COMPOSE_JEV_SCHEMA_V2,
     WritebackPassTracker, WritebackSiteId,
 };
 use tensvode_model_ir::{
-    GraphSpec, HeadBundle, NodeSpec, OpRegistry, VerifiedGraph, canonical_doc_sha256, sha256_hex,
+    BackendTarget, GraphSpec, HeadBundle, NodeSpec, ObservationSiteContract, OpRegistry,
+    TV_JEV_FORECAST_SCHEMA_V3, VerifiedGraph, canonical_doc_sha256, sha256_hex,
 };
 use tensvode_model_state::MaterializedModelState;
 
@@ -40,6 +42,7 @@ pub enum ExecutionKernelKind {
     CpuPerturbationOverlay,
     CpuReadOnlyHead,
     CpuWritebackGate,
+    CpuCrossBridge,
     CpuTapObserver,
 }
 
@@ -163,6 +166,7 @@ impl LiveNodeCoverageTable {
 
 /// Deterministic operator override executed directly on a targeted graph node (positive control
 /// or real edited operator).
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeOperatorOverride {
     /// Scales output activations by `scale` and adds `bias` (non-zero positive control).
@@ -196,6 +200,16 @@ pub enum NodeOperatorOverride {
         writeback: LoopPassAwareWriteback,
         param_digest: String,
     },
+    /// Bound executable two-input `CrossModelBridge` / `LowRankBridge` (`[target_site, source_site]`) (`D06`, `F09`).
+    BoundCrossBridge {
+        operator_id: String,
+        bridge: GatedLowRankBridgeKernel,
+        alignment: SpanAlignmentSpec,
+        source_contract: ObservationSiteContract,
+        target_contract: ObservationSiteContract,
+        external_source_activation: Option<Vec<f32>>,
+        param_digest: String,
+    },
 }
 
 impl NodeOperatorOverride {
@@ -206,7 +220,8 @@ impl NodeOperatorOverride {
             | Self::ResidualDelta { operator_id, .. }
             | Self::IdentityProbe { operator_id, .. }
             | Self::BoundReadOnlyHead { operator_id, .. }
-            | Self::BoundGatedWriteback { operator_id, .. } => operator_id,
+            | Self::BoundGatedWriteback { operator_id, .. }
+            | Self::BoundCrossBridge { operator_id, .. } => operator_id,
         }
     }
 
@@ -217,7 +232,8 @@ impl NodeOperatorOverride {
             | Self::ResidualDelta { param_digest, .. }
             | Self::IdentityProbe { param_digest, .. }
             | Self::BoundReadOnlyHead { param_digest, .. }
-            | Self::BoundGatedWriteback { param_digest, .. } => param_digest,
+            | Self::BoundGatedWriteback { param_digest, .. }
+            | Self::BoundCrossBridge { param_digest, .. } => param_digest,
         }
     }
 
@@ -230,11 +246,13 @@ impl NodeOperatorOverride {
             Self::IdentityProbe { .. } => ExecutionKernelKind::CpuTapObserver,
             Self::BoundReadOnlyHead { .. } => ExecutionKernelKind::CpuReadOnlyHead,
             Self::BoundGatedWriteback { .. } => ExecutionKernelKind::CpuWritebackGate,
+            Self::BoundCrossBridge { .. } => ExecutionKernelKind::CpuCrossBridge,
         }
     }
 
     /// Returns whether this override supplies a concrete compute kernel for a compose op
-    /// (`ReadOnlyHead`, `ActionHead`, `ZeroInitGatedWriteback`) whose default native op is unbound.
+    /// (`ReadOnlyHead`, `ActionHead`, `ZeroInitGatedWriteback`, `CrossModelBridge`, `LowRankBridge`)
+    /// whose default native op is unbound.
     #[must_use]
     pub fn implements_compose_op(&self, op: &str) -> bool {
         match self {
@@ -242,6 +260,7 @@ impl NodeOperatorOverride {
             Self::BoundGatedWriteback { .. } => {
                 matches!(op, "ZeroInitGatedWriteback" | "WritebackGate")
             }
+            Self::BoundCrossBridge { .. } => matches!(op, "CrossModelBridge" | "LowRankBridge"),
             _ => false,
         }
     }
@@ -254,6 +273,7 @@ impl NodeOperatorOverride {
             Self::AffinePerturbation { .. }
                 | Self::ResidualDelta { .. }
                 | Self::BoundGatedWriteback { .. }
+                | Self::BoundCrossBridge { .. }
         )
     }
 
@@ -271,6 +291,10 @@ impl NodeOperatorOverride {
                 .sum(),
             Self::BoundGatedWriteback { writeback, .. } => {
                 ((writeback.delta.len() + 1) * std::mem::size_of::<f32>()) as u64
+            }
+            Self::BoundCrossBridge { bridge, .. } => {
+                ((bridge.v_mat.len() + bridge.u_mat.len() + bridge.bias.len() + 1)
+                    * std::mem::size_of::<f32>()) as u64
             }
         }
     }
@@ -301,6 +325,9 @@ impl NodeOperatorOverride {
             Self::BoundReadOnlyHead { head, .. } => {
                 if head.schema == TV_COMPOSE_JEV_SCHEMA_V2 {
                     let _ = JevMoRDecisionHead::from_head_bundle(head)?;
+                } else if head.schema == TV_JEV_FORECAST_SCHEMA_V3 {
+                    let v3 = ForecastHeadV3::from_head_bundle(head)?;
+                    v3.validate()?;
                 } else {
                     if head.tensors.is_empty() {
                         return Err(CoreError::InvalidLayout(
@@ -326,6 +353,45 @@ impl NodeOperatorOverride {
                     return Err(CoreError::NumericalFault(
                         "invalid or non-finite parameters in BoundGatedWriteback",
                     ));
+                }
+            }
+            Self::BoundCrossBridge {
+                bridge,
+                alignment,
+                source_contract,
+                target_contract,
+                external_source_activation,
+                ..
+            } => {
+                bridge.validate()?;
+                alignment.validate_causal()?;
+                source_contract.validate()?;
+                target_contract.validate()?;
+                if source_contract.hidden_dim != bridge.src_dim
+                    || target_contract.hidden_dim != bridge.dst_dim
+                {
+                    return Err(CoreError::InvalidLayout(
+                        "BoundCrossBridge source/target ObservationSiteContract hidden_dim mismatch",
+                    ));
+                }
+                if !alignment.device.eq_ignore_ascii_case("cpu")
+                    || !target_contract.device.eq_ignore_ascii_case("cpu")
+                    || !source_contract.precision.eq_ignore_ascii_case("fp32")
+                    || !target_contract.precision.eq_ignore_ascii_case("fp32")
+                {
+                    return Err(CoreError::Unsupported(
+                        "BoundCrossBridge v1 requires CPU device and FP32 precision on both endpoints",
+                    ));
+                }
+                if let Some(ext) = external_source_activation {
+                    if ext.is_empty()
+                        || !ext.len().is_multiple_of(bridge.src_dim)
+                        || ext.iter().any(|v| !v.is_finite())
+                    {
+                        return Err(CoreError::InvalidLayout(
+                            "BoundCrossBridge external_source_activation must be finite and divisible by src_dim",
+                        ));
+                    }
                 }
             }
         }
@@ -426,6 +492,50 @@ impl NodeOperatorOverride {
                     DocValue::Str(tensor_f32_sha256(&writeback.delta)),
                 );
             }
+            Self::BoundCrossBridge {
+                bridge,
+                alignment,
+                source_contract,
+                target_contract,
+                ..
+            } => {
+                m.insert(
+                    "variant".to_string(),
+                    DocValue::Str("BoundCrossBridge".to_string()),
+                );
+                m.insert(
+                    "gate_bits".to_string(),
+                    DocValue::Str(format!("{:08x}", bridge.gate.to_bits())),
+                );
+                m.insert(
+                    "u_sha256".to_string(),
+                    DocValue::Str(tensor_f32_sha256(&bridge.u_mat)),
+                );
+                m.insert(
+                    "v_sha256".to_string(),
+                    DocValue::Str(tensor_f32_sha256(&bridge.v_mat)),
+                );
+                m.insert(
+                    "bias_sha256".to_string(),
+                    DocValue::Str(tensor_f32_sha256(&bridge.bias)),
+                );
+                m.insert(
+                    "source_contract".to_string(),
+                    DocValue::Str(source_contract.feature_contract_digest()),
+                );
+                m.insert(
+                    "target_contract".to_string(),
+                    DocValue::Str(target_contract.feature_contract_digest()),
+                );
+                m.insert(
+                    "source_span_end".to_string(),
+                    DocValue::Int(alignment.source_span.1 as i64),
+                );
+                m.insert(
+                    "target_span_end".to_string(),
+                    DocValue::Int(alignment.target_span.1 as i64),
+                );
+            }
         }
         canonical_doc_sha256(&DocValue::Table(m))
     }
@@ -475,7 +585,8 @@ impl NodeOperatorOverride {
             }
             Self::IdentityProbe { .. }
             | Self::BoundReadOnlyHead { .. }
-            | Self::BoundGatedWriteback { .. } => Ok(()),
+            | Self::BoundGatedWriteback { .. }
+            | Self::BoundCrossBridge { .. } => Ok(()),
         }
     }
 }
@@ -1197,6 +1308,33 @@ impl HybridExecutionPlan {
                         format!("mutating override `{}` on TapObserver", ov.operator_id()),
                         "pure observer nodes must not mutate the main activation stream",
                     ));
+                }
+                if matches!(ov, NodeOperatorOverride::BoundCrossBridge { .. }) {
+                    if !matches!(
+                        opts.backend_selection.target,
+                        BackendTarget::Cpu | BackendTarget::Auto
+                    ) {
+                        return Err(compose_err(
+                            ComposeErrorCode::BackendCap,
+                            digest,
+                            Some(&node.stable_id),
+                            Some(&node.op),
+                            "BackendTarget::Cpu",
+                            format!("{:?}", opts.backend_selection.target),
+                            "CrossModelBridge v1 supports explicit two-input CPU execution only; GPU plan rejected",
+                        ));
+                    }
+                    if node.inputs.len() != 2 {
+                        return Err(compose_err(
+                            ComposeErrorCode::PortSemantics,
+                            digest,
+                            Some(&node.stable_id),
+                            Some("inputs"),
+                            "2 real SSA input edges [target_site, source_site]",
+                            format!("{} input(s)", node.inputs.len()),
+                            "wire both target_site and source_site into CrossModelBridge inputs",
+                        ));
+                    }
                 }
                 let compiled = ov.to_compiled_binding(&node.stable_id);
                 param_digests.push(compiled.param_digest.clone());

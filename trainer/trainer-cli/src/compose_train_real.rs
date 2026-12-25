@@ -816,6 +816,179 @@ fn build_writeback_samples(
     Ok(samples)
 }
 
+/// Per-expert symmetry-breaking & routing contribution telemetry for `JevMoRDecisionHead` (`D01`, `F06`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MorExpertDiversityReport {
+    pub initial_expert_digests: Vec<String>,
+    pub post_train_expert_digests: Vec<String>,
+    pub distinct_initial_experts: usize,
+    pub distinct_post_train_experts: usize,
+    pub sample_occupancy: [usize; NUM_JEV_DOMAIN_OBJECTIVES],
+    pub mean_routing_entropy: f32,
+    pub mean_expert_output_l1_spread: f32,
+    pub top_expert_ablation_delta: f32,
+}
+
+fn compute_mor_expert_digests(head: &JevMoRDecisionHead) -> (Vec<String>, usize) {
+    use tensvode_model_ir::sha256_hex;
+    let stride = head.action_dim * head.hidden_dim;
+    let mut digests = Vec::with_capacity(NUM_JEV_DOMAIN_OBJECTIVES);
+    let mut unique = std::collections::BTreeSet::new();
+    for e in 0..NUM_JEV_DOMAIN_OBJECTIVES {
+        let mut raw = Vec::with_capacity((stride + head.action_dim + head.hidden_dim + 1) * 4);
+        for &v in &head.expert_proj[e * stride..(e + 1) * stride] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &head.expert_bias[e * head.action_dim..(e + 1) * head.action_dim] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &head.router_weight[e * head.hidden_dim..(e + 1) * head.hidden_dim] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        raw.extend_from_slice(&head.router_bias[e].to_le_bytes());
+        let hex = sha256_hex(&raw);
+        unique.insert(hex.clone());
+        digests.push(hex);
+    }
+    (digests, unique.len())
+}
+
+fn evaluate_mor_expert_diversity(
+    head: &JevMoRDecisionHead,
+    initial_expert_digests: Vec<String>,
+    distinct_initial_experts: usize,
+    rows: &[&ExtractedFeatureRow],
+) -> CoreResult<MorExpertDiversityReport> {
+    let (post_train_expert_digests, distinct_post_train_experts) = compute_mor_expert_digests(head);
+    let mut sample_occupancy = [0_usize; NUM_JEV_DOMAIN_OBJECTIVES];
+    let mut entropy_sum = 0.0_f64;
+    let mut spread_sum = 0.0_f64;
+    let mut ablation_sum = 0.0_f64;
+    let stride = head.action_dim * head.hidden_dim;
+    let cand_basis: Vec<Vec<f32>> = (0..head.action_dim)
+        .map(|i| {
+            let mut v = vec![0.0_f32; head.action_dim];
+            v[i] = 1.0;
+            v
+        })
+        .collect();
+
+    for row in rows {
+        let cands: Vec<Vec<f32>> = if row.candidate_actions.len() == row.candidate_count
+            && !row.candidate_actions.is_empty()
+        {
+            row.candidate_actions
+                .iter()
+                .map(|lbl| deterministic_action_embedding(lbl, head.action_dim))
+                .collect()
+        } else {
+            cand_basis[..row.candidate_count].to_vec()
+        };
+        let req = BoundedDecisionRequest {
+            candidate_embeddings: cands.clone(),
+            ..BoundedDecisionRequest::default()
+        };
+        let dec = head.prejudge_bounded(&row.hidden, &req)?;
+        let rw = dec.domain_scores.router_weights;
+        let top_e = rw
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(i, _)| i);
+        sample_occupancy[top_e] += 1;
+
+        let mut h_ent = 0.0_f64;
+        for &g in &rw {
+            let p = f64::from(g);
+            if p > 1e-12 {
+                h_ent -= p * p.ln();
+            }
+        }
+        entropy_sum += h_ent;
+
+        // Per-expert unmixed candidate output spread across the 8 experts.
+        let mut exp_logits = Vec::with_capacity(NUM_JEV_DOMAIN_OBJECTIVES);
+        for e in 0..NUM_JEV_DOMAIN_OBJECTIVES {
+            let mut q = vec![0.0_f32; head.action_dim];
+            for a in 0..head.action_dim {
+                let mut acc = head.expert_bias[e * head.action_dim + a];
+                let w_off = e * stride + a * head.hidden_dim;
+                for (j, &hj) in row.hidden.iter().enumerate() {
+                    acc += head.expert_proj[w_off + j] * hj;
+                }
+                q[a] = acc;
+            }
+            let logits: Vec<f32> = cands
+                .iter()
+                .map(|cv| q.iter().zip(cv.iter()).map(|(x, y)| x * y).sum())
+                .collect();
+            exp_logits.push(logits);
+        }
+        let mut pair_l1 = 0.0_f64;
+        let mut pair_cnt = 0_usize;
+        for i in 0..NUM_JEV_DOMAIN_OBJECTIVES {
+            for j in (i + 1)..NUM_JEV_DOMAIN_OBJECTIVES {
+                let l1: f64 = exp_logits[i]
+                    .iter()
+                    .zip(exp_logits[j].iter())
+                    .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+                    .sum();
+                pair_l1 += l1;
+                pair_cnt += 1;
+            }
+        }
+        if pair_cnt > 0 {
+            spread_sum += pair_l1 / (pair_cnt as f64);
+        }
+
+        // Top-expert ablation probability delta proving routing contribution (`D01`).
+        let mut ablated = head.clone();
+        for v in &mut ablated.expert_proj[top_e * stride..(top_e + 1) * stride] {
+            *v = 0.0;
+        }
+        for v in &mut ablated.expert_bias[top_e * head.action_dim..(top_e + 1) * head.action_dim] {
+            *v = 0.0;
+        }
+        let dec_abl = ablated.prejudge_bounded(&row.hidden, &req)?;
+        let l1_prob: f64 = dec
+            .probs
+            .iter()
+            .zip(dec_abl.probs.iter())
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+            .sum();
+        ablation_sum += l1_prob;
+    }
+
+    let denom = rows.len().max(1) as f64;
+    Ok(MorExpertDiversityReport {
+        initial_expert_digests,
+        post_train_expert_digests,
+        distinct_initial_experts,
+        distinct_post_train_experts,
+        sample_occupancy,
+        mean_routing_entropy: (entropy_sum / denom) as f32,
+        mean_expert_output_l1_spread: (spread_sum / denom) as f32,
+        top_expert_ablation_delta: (ablation_sum / denom) as f32,
+    })
+}
+
+fn build_real_transition_writeback_samples(
+    head: &JevMoRDecisionHead,
+    train_rows: &[&ExtractedFeatureRow],
+) -> CoreResult<Vec<WritebackGradSample>> {
+    let h_dim = head.hidden_dim;
+    let mut samples = Vec::new();
+    for row in train_rows {
+        // D07 / F08: NEVER synthesize reward-centroid pseudo-targets when `next_hidden` is absent!
+        if let Some(nh) = row.next_hidden.as_ref().filter(|v| v.len() == h_dim) {
+            let decision_16d =
+                tensvode_model_head::encode_mor_t_observable_writeback_16d(head, &row.hidden)?;
+            samples.push((decision_16d, row.hidden.clone(), nh.clone()));
+        }
+    }
+    Ok(samples)
+}
+
 /// Output of [`train_jev_mor_and_writeback_interleaved`].
 #[derive(Debug)]
 pub struct InterleavedMorWritebackOutcome {
@@ -824,6 +997,7 @@ pub struct InterleavedMorWritebackOutcome {
     pub loss_start: f32,
     pub loss_end: f32,
     pub eval_acc: Option<f32>,
+    pub expert_diversity: MorExpertDiversityReport,
 }
 
 /// Trains `JevMoRDecisionHead` and (optionally) `ZeroInitGatedWritebackModule` in lockstep
@@ -846,10 +1020,28 @@ pub fn train_jev_mor_and_writeback_interleaved(
     if steps_n == 0 {
         return Err(CoreError::Config("steps_n must be >= 1"));
     }
+    // D01 / F06 fix: fresh v2 initialization runs seeded symmetry-breaking ONCE (`try_new_seeded`),
+    // never passing a zero-initialized `Some(head)` that collapses 7/8 MoR experts; resumed
+    // checkpoints preserve exact stored weights without injecting noise!
     let mut head = match resume_head {
-        Some(h) => h,
-        None => JevMoRDecisionHead::try_new_zero_init(hidden_dim, action_dim, 1.0, 0.35)?,
+        Some(h) => {
+            if h.hidden_dim != hidden_dim || h.action_dim != action_dim {
+                return Err(CoreError::ArtifactVerify(
+                    "resumed JevMoRDecisionHead dimensions do not match training features",
+                ));
+            }
+            h
+        }
+        None => JevMoRDecisionHead::try_new_seeded(
+            hidden_dim,
+            action_dim,
+            1.0,
+            0.35,
+            0x4A45_565F_4D4F_5232,
+        )?,
     };
+    let (initial_expert_digests, distinct_initial_experts) = compute_mor_expert_digests(&head);
+
     let mut wb_opt = if train_writeback {
         Some(match resume_wb {
             Some(existing) => {
@@ -895,10 +1087,19 @@ pub fn train_jev_mor_and_writeback_interleaved(
             eval_acc = acc;
         }
         if let Some(ref mut wb) = wb_opt {
-            let samples = build_writeback_samples(&head, train_rows)?;
-            let _ = apply_exact_writeback_step(wb, &samples, eff_wb_lr)?;
+            let samples = build_real_transition_writeback_samples(&head, train_rows)?;
+            if !samples.is_empty() {
+                let _ = apply_exact_writeback_step(wb, &samples, eff_wb_lr)?;
+            }
         }
     }
+
+    let expert_diversity = evaluate_mor_expert_diversity(
+        &head,
+        initial_expert_digests,
+        distinct_initial_experts,
+        train_rows,
+    )?;
 
     Ok(InterleavedMorWritebackOutcome {
         head,
@@ -906,6 +1107,7 @@ pub fn train_jev_mor_and_writeback_interleaved(
         loss_start,
         loss_end,
         eval_acc,
+        expert_diversity,
     })
 }
 

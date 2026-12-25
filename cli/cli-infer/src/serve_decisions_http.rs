@@ -179,13 +179,18 @@ impl LiveDecisionRuntime {
         backend: &ServeBackend,
         payload: &[u8],
     ) -> CoreResult<StateTickOutcome> {
+        let arc_h = self.head.clone().map(std::sync::Arc::new);
         let fallback_lease = super::serve_forecasts_http::GenerationDecisionLease {
             generation_id: 0,
             cache_namespace: "gen-0:default".to_string(),
-            head: self.head.clone().map(std::sync::Arc::new),
+            forecast_runtime: arc_h
+                .clone()
+                .map(super::serve_forecasts_v3::MountedForecastRuntime::LegacyMorV2),
+            head: arc_h,
             jev_head_sha256: self.jev_head_sha256.clone(),
             jev_head_source: self.jev_head_source,
             writeback_enabled: self.writeback_enabled,
+            online_writeback_enabled: false,
             writeback_site: self.writeback_site.clone(),
             compose_graph_sha256: self.compose_graph_sha256.clone(),
             abliteration_patch_sha256: self.abliteration_patch_sha256.clone(),

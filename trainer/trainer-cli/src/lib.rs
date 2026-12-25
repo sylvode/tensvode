@@ -17,6 +17,9 @@ pub mod inkling2_pilot_cli;
 pub mod inkling2_pilot_fusion;
 #[allow(clippy::collapsible_if)]
 pub mod inkling2_recover_cli;
+pub mod jam_ablation_suite;
+pub mod jam_composite_grad;
+pub mod jam_composite_train;
 pub mod math_vectors_train;
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub mod modular_ablation;

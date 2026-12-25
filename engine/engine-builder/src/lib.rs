@@ -114,6 +114,8 @@ pub mod inkling2_v5_verify;
     clippy::chunks_exact_to_as_chunks
 )]
 pub mod inkling2_varloop;
+pub mod jam_artifact_binder;
+pub mod jam_metal_backend;
 pub(crate) mod json_schema_decoder;
 #[allow(
     clippy::collapsible_if,

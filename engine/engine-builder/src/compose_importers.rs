@@ -92,6 +92,9 @@ pub fn inspect_model_path(
         )));
     }
 
+    if crate::jam_artifact_binder::is_jam_artifact_path(path) {
+        return inspect_jam_artifact(path, env);
+    }
     if is_inkling2_loop_gguf(path) {
         return inspect_inkling2_gguf(path, env);
     }
@@ -450,6 +453,29 @@ fn inspect_hf_directory(dir: &Path, env: &EnvSnapshot) -> CoreResult<(ArtifactIn
         tensors: report.tensors,
     };
     let importer = UniversalFamilyImporter::for_family(parsed.family);
+    let graph = importer.inspect(&idx, env)?;
+    Ok((idx, graph))
+}
+
+fn inspect_jam_artifact(path: &Path, env: &EnvSnapshot) -> CoreResult<(ArtifactIndex, GraphSpec)> {
+    let report = inspect_artifact_strict(path)?;
+    let hidden_dim = report.hidden_dim.unwrap_or(384);
+    let num_layers = report.num_layers.unwrap_or(6);
+    let idx = ArtifactIndex {
+        root_path: path.to_path_buf(),
+        format: report.format.clone(),
+        family_hint: ComposeFamilyId::JamWorldPredictor,
+        model_name: report.model_name.clone(),
+        hidden_dim,
+        num_layers,
+        vocab_size: 0,
+        max_context_len: report.runtime_context_budget,
+        content_sha256: report.aggregate_content_sha256,
+        tokenizer_sha256: sha256_hex(b"tv-jam-continuous-latent-384-v1"),
+        metadata: report.metadata,
+        tensors: report.tensors,
+    };
+    let importer = UniversalFamilyImporter::for_family(ComposeFamilyId::JamWorldPredictor);
     let graph = importer.inspect(&idx, env)?;
     Ok((idx, graph))
 }
@@ -895,6 +921,214 @@ pub fn build_graph_spec_for_artifact(
                     .map(|l| format!("layer.{l}.kv"))
                     .collect(),
             });
+        }
+        ComposeFamilyId::JamWorldPredictor => {
+            inputs.clear();
+            outputs.clear();
+            let sym_t = DimExpr::Symbolic {
+                symbol: "T".to_string(),
+                min: 1,
+                max: Some(source.max_context_len.max(DEFAULT_CONTEXT_BASELINE_1M)),
+            };
+            inputs.insert(
+                "world_state".to_string(),
+                PortSpec {
+                    dtype: DType::FP32,
+                    shape: vec![sym_t.clone(), DimExpr::Static(source.hidden_dim)],
+                    layout: "row_major".to_string(),
+                    device: "host_or_native".to_string(),
+                    semantic_tag: SemanticTag::Hidden,
+                    pos_encoding: PosEncodingSpec::None,
+                    norm_stage: NormStage::Unnormalized,
+                    quant_scale: None,
+                },
+            );
+            inputs.insert(
+                "condition_tokens".to_string(),
+                PortSpec {
+                    dtype: DType::FP32,
+                    shape: vec![sym_t, DimExpr::Static(source.hidden_dim)],
+                    layout: "row_major".to_string(),
+                    device: "host_or_native".to_string(),
+                    semantic_tag: SemanticTag::Hidden,
+                    pos_encoding: PosEncodingSpec::None,
+                    norm_stage: NormStage::Unnormalized,
+                    quant_scale: None,
+                },
+            );
+            outputs.insert(
+                "predictor.hidden".to_string(),
+                hidden_port(NormStage::PostNorm),
+            );
+            outputs.insert(
+                "predictor.delta".to_string(),
+                hidden_port(NormStage::Unnormalized),
+            );
+            outputs.insert(
+                "predictor.successor".to_string(),
+                hidden_port(NormStage::Unnormalized),
+            );
+
+            let bindable = source
+                .metadata
+                .get("bindable")
+                .map_or(!source.tensors.is_empty(), |v| v == "true");
+            if !bindable {
+                nodes.push(NodeSpec {
+                    stable_id: "jam_unbound_incomplete".to_string(),
+                    op: "OpaqueUnsupported".to_string(),
+                    op_version: 1,
+                    region_id: "opaque".to_string(),
+                    physical_layer: None,
+                    attrs: BTreeMap::from([(
+                        "unsupported_reason".to_string(),
+                        "JAM artifact is incomplete (cache_ready=false or bindable=false); cannot bind predictor graph"
+                            .to_string(),
+                    )]),
+                    inputs: vec!["world_state".to_string(), "condition_tokens".to_string()],
+                    outputs: vec![
+                        "predictor.hidden".to_string(),
+                        "predictor.delta".to_string(),
+                        "predictor.successor".to_string(),
+                    ],
+                    output_ports: BTreeMap::new(),
+                    input_ports: BTreeMap::new(),
+                    params: Vec::new(),
+                    effects: Vec::new(),
+                });
+                regions.push(RegionSpec {
+                    region_id: "opaque".to_string(),
+                    kind: RegionKind::OpaqueNativeRegion {
+                        backend_hint: "jam_world_predictor".to_string(),
+                        supported_sites: Vec::new(),
+                        unsupported_reason: Some(
+                            "incomplete JAM directory (missing checkpoint_manifest.json or model.ckpt)"
+                                .to_string(),
+                        ),
+                    },
+                    node_ids: vec!["jam_unbound_incomplete".to_string()],
+                    state_ids: Vec::new(),
+                });
+            } else {
+                let cfg = tensvode_model_jam::JamPredictorConfig::jam_libero_small();
+                let tensor_specs = tensvode_model_jam::expected_predictor_tensor_specs(&cfg);
+                let mut shared_params = Vec::new();
+                let mut layer_params: Vec<Vec<String>> = vec![Vec::new(); source.num_layers.max(1)];
+                for (tname, _shape) in tensor_specs {
+                    let pid = format!("predictor.{tname}");
+                    if let Some(rest) = tname.strip_prefix("layers.")
+                        && let Some((l_str, _)) = rest.split_once('.')
+                        && let Ok(l_idx) = l_str.parse::<usize>()
+                        && l_idx < layer_params.len()
+                    {
+                        layer_params[l_idx].push(pid.clone());
+                    } else {
+                        shared_params.push(pid.clone());
+                    }
+                    weights.push(WeightRef {
+                        param_id: pid,
+                        artifact_sha256: source.content_sha256.clone(),
+                        tensor_key: tname,
+                        slice_bounds: None,
+                        shard_axis: None,
+                        transpose: false,
+                        ggml_or_nf4_layout: "F32".to_string(),
+                        block_elems: 1,
+                        alias_group: None,
+                        provenance: WeightProvenance::Artifact,
+                        trainable: true,
+                    });
+                }
+
+                let mut prev = "world_state".to_string();
+                let mut predictor_nodes = Vec::with_capacity(source.num_layers.max(1) + 1);
+                let mut predictor_states = Vec::with_capacity(source.num_layers.max(1));
+                for (l, l_params) in layer_params.into_iter().enumerate() {
+                    let nid = format!("predictor.layer.{l}");
+                    let out = format!("predictor.layer.{l}.out");
+                    nodes.push(NodeSpec {
+                        stable_id: nid.clone(),
+                        op: "TransformerLayer".to_string(),
+                        op_version: 1,
+                        region_id: "predictor".to_string(),
+                        physical_layer: Some(l),
+                        attrs: BTreeMap::from([
+                            (
+                                "attn_rope".to_string(),
+                                "interleaved_before_qk_rms".to_string(),
+                            ),
+                            ("qk_rms_eps".to_string(), "1e-6".to_string()),
+                            ("ln_eps".to_string(), "1e-5".to_string()),
+                        ]),
+                        inputs: vec![prev, "condition_tokens".to_string()],
+                        outputs: vec![out.clone()],
+                        output_ports: BTreeMap::from([(
+                            out.clone(),
+                            hidden_port(NormStage::PostNorm),
+                        )]),
+                        input_ports: BTreeMap::new(),
+                        params: l_params,
+                        effects: vec!["kv_write".to_string()],
+                    });
+                    let sid = format!("predictor.layer.{l}.kv");
+                    states.push(StateSpec {
+                        state_id: sid.clone(),
+                        kind: StateKind::SlidingRingKv { window: 12 },
+                        slot_index: l,
+                        readers: vec![nid.clone()],
+                        writers: vec![nid.clone()],
+                        rollback_strategy: RollbackStrategy::SnapshotRestore,
+                    });
+                    predictor_nodes.push(nid);
+                    predictor_states.push(sid);
+                    prev = out;
+                }
+                let head_nid = "predictor.latent_rate_head".to_string();
+                nodes.push(NodeSpec {
+                    stable_id: head_nid.clone(),
+                    op: "ActionHead".to_string(),
+                    op_version: 1,
+                    region_id: "predictor".to_string(),
+                    physical_layer: None,
+                    attrs: BTreeMap::from([
+                        ("reference_dt".to_string(), "0.05".to_string()),
+                        (
+                            "successor_rule".to_string(),
+                            "z_plus_rate_times_dt".to_string(),
+                        ),
+                    ]),
+                    inputs: vec![prev, "world_state".to_string()],
+                    outputs: vec![
+                        "predictor.hidden".to_string(),
+                        "predictor.delta".to_string(),
+                        "predictor.successor".to_string(),
+                    ],
+                    output_ports: BTreeMap::from([
+                        (
+                            "predictor.hidden".to_string(),
+                            hidden_port(NormStage::PostNorm),
+                        ),
+                        (
+                            "predictor.delta".to_string(),
+                            hidden_port(NormStage::Unnormalized),
+                        ),
+                        (
+                            "predictor.successor".to_string(),
+                            hidden_port(NormStage::Unnormalized),
+                        ),
+                    ]),
+                    input_ports: BTreeMap::new(),
+                    params: shared_params,
+                    effects: Vec::new(),
+                });
+                predictor_nodes.push(head_nid);
+                regions.push(RegionSpec {
+                    region_id: "predictor".to_string(),
+                    kind: RegionKind::Sequence,
+                    node_ids: predictor_nodes,
+                    state_ids: predictor_states,
+                });
+            }
         }
         other => {
             nodes.push(NodeSpec {

@@ -24,6 +24,7 @@ tensvode-core-error.workspace = true
 tensvode-core-config.workspace = true
 tensvode-model-ir.workspace = true
 tensvode-model-head.workspace = true
+tensvode-model-jam.workspace = true
 tensvode-runtime-request.workspace = true
 tensvode-runtime-lifecycle.workspace = true
 tensvode-engine-core.workspace = true

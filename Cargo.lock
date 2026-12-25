@@ -1597,6 +1597,7 @@ dependencies = [
  "tensvode-model-core",
  "tensvode-model-head",
  "tensvode-model-ir",
+ "tensvode-model-jam",
  "tensvode-quant-bench",
  "tensvode-quant-pack",
 ]
@@ -1619,6 +1620,7 @@ dependencies = [
  "tensvode-engine-sdk",
  "tensvode-model-head",
  "tensvode-model-ir",
+ "tensvode-model-jam",
  "tensvode-quant-ir",
  "tensvode-runtime-lifecycle",
  "tensvode-runtime-request",
@@ -1648,6 +1650,7 @@ dependencies = [
  "tensvode-loader-manifest",
  "tensvode-loader-safetensors",
  "tensvode-loader-validate",
+ "tensvode-model-jam",
 ]
 
 [[package]]
@@ -2452,6 +2455,7 @@ dependencies = [
  "tensvode-model-core",
  "tensvode-model-head",
  "tensvode-model-ir",
+ "tensvode-model-jam",
  "tensvode-model-linear",
  "tensvode-model-registry",
  "tensvode-quant-calibration",
@@ -3249,6 +3253,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensvode-model-jam"
+version = "0.6.6"
+dependencies = [
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-backend-core",
+ "tensvode-core-config",
+ "tensvode-core-error",
+ "tensvode-core-types",
+ "tensvode-loader-manifest",
+ "tensvode-loader-safetensors",
+ "tensvode-model-head",
+ "tensvode-model-ir",
+]
+
+[[package]]
 name = "tensvode-model-linear"
 version = "0.6.6"
 dependencies = [
@@ -3887,6 +3909,7 @@ dependencies = [
  "tensvode-model-core",
  "tensvode-model-head",
  "tensvode-model-ir",
+ "tensvode-model-jam",
  "tensvode-model-state",
  "tensvode-optimizer-adamw",
  "tensvode-optimizer-clip",

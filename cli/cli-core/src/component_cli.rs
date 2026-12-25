@@ -49,7 +49,7 @@ use crate::component_safety::{
 };
 pub use crate::component_txn::{run_compose_apply, run_compose_undo};
 
-/// Dispatches `tv component <profile|select|extract|materialize|reconstruct> ...`.
+/// Dispatches `tv component <profile|select|extract|materialize|verify|run|reconstruct> ...`.
 pub fn execute_tv_component(args: &[String]) -> CoreResult<String> {
     let sub = args.get(2).map(String::as_str).unwrap_or("help");
     match sub {
@@ -57,9 +57,11 @@ pub fn execute_tv_component(args: &[String]) -> CoreResult<String> {
         "select" => run_component_select(args),
         "extract" => run_component_extract(args),
         "materialize" => run_component_materialize(args),
+        "verify" => crate::jam_component_cli::run_component_verify(args),
+        "run" => crate::jam_component_cli::run_component_run(args),
         "reconstruct" => run_component_reconstruct(args),
         _ => Err(CoreError::Config(
-            "tv component requires subcommand: profile | select | extract | materialize | reconstruct",
+            "tv component requires subcommand: profile | select | extract | materialize | verify | run | reconstruct",
         )),
     }
 }
@@ -1202,6 +1204,12 @@ fn run_component_reconstruct(args: &[String]) -> CoreResult<String> {
         .ok_or(CoreError::Config(
             "tv component reconstruct requires --bundle <dir> (or --input <dir>)",
         ))?;
+    if Path::new(bundle_dir).join("predictor.json").is_file() {
+        return crate::jam_component_cli::run_jam_component_reconstruct(
+            args,
+            Path::new(bundle_dir),
+        );
+    }
     let out_path = flag_val(args, "--out").ok_or(CoreError::Config(
         "tv component reconstruct requires --out <path>",
     ))?;
@@ -1262,6 +1270,9 @@ fn run_component_materialize(args: &[String]) -> CoreResult<String> {
     let out_dir = flag_val(args, "--out").ok_or(CoreError::Config(
         "tv component materialize requires --out <dir>",
     ))?;
+    if crate::jam_component_cli::is_jam_component_selector(comp_dir) {
+        return crate::jam_component_cli::run_jam_component_materialize(args, input, out_dir);
+    }
     let inverse_mode = match flag_val(args, "--inverse-mode") {
         Some(m) => ComponentInverseMode::parse(m)?,
         None => ComponentInverseMode::SelfContained,

@@ -8,7 +8,10 @@ use tensvode_core_config::DocValue;
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 
 use crate::canonical::{canonical_doc_sha256, sha256_hex};
-use crate::{TV_COMPOSE_HEAD_SCHEMA_V1, TV_COMPOSE_JEV_SCHEMA_V2, TV_DECISION_STEP_SCHEMA_V1};
+use crate::{
+    TV_COMPOSE_HEAD_SCHEMA_V1, TV_COMPOSE_JEV_SCHEMA_V2, TV_DECISION_STEP_SCHEMA_V1,
+    TV_JEV_FORECAST_SCHEMA_V3,
+};
 
 /// Default logical context window baseline (`1M` = `1,048,576` tokens per owner iron rule).
 pub const DEFAULT_CONTEXT_BASELINE_1M: usize = 1_048_576;
@@ -496,9 +499,13 @@ impl HeadBundle {
         sha256_hex(&bytes)
     }
 
-    /// Rejects `Seeded` provenance or non-finite weights before strict export/activation.
+    /// Rejects `Seeded` provenance, duplicate/unknown/missing keys, invalid shapes, or non-finite
+    /// weights before strict export/activation across `v1`, `v2`, and `v3`.
     pub fn validate_strict(&self, expected_base_sha256: &str) -> CoreResult<()> {
-        if self.schema != TV_COMPOSE_HEAD_SCHEMA_V1 && self.schema != TV_COMPOSE_JEV_SCHEMA_V2 {
+        if self.schema != TV_COMPOSE_HEAD_SCHEMA_V1
+            && self.schema != TV_COMPOSE_JEV_SCHEMA_V2
+            && self.schema != TV_JEV_FORECAST_SCHEMA_V3
+        {
             return Err(CoreError::ArtifactVerify("unexpected HeadBundle schema"));
         }
         if self.provenance.eq_ignore_ascii_case("seeded") {
@@ -528,7 +535,18 @@ impl HeadBundle {
                 "head bundle calibration_temp must be finite and > 0",
             ));
         }
+        let mut seen_names = std::collections::BTreeSet::new();
         for t in &self.tensors {
+            if !seen_names.insert(t.name.as_str()) {
+                return Err(CoreError::InvalidLayout(
+                    "duplicate tensor key in HeadBundle",
+                ));
+            }
+            if t.shape.is_empty() || t.shape.iter().any(|&d| d == 0 || d > 65_536) {
+                return Err(CoreError::InvalidLayout(
+                    "head tensor shape dimension out of bounds (1..=65536)",
+                ));
+            }
             let expected_elems: usize = t
                 .shape
                 .iter()
@@ -542,6 +560,54 @@ impl HeadBundle {
             if t.values.iter().any(|v| !v.is_finite()) {
                 return Err(CoreError::NumericalFault(
                     "head bundle contains NaN or Inf weight",
+                ));
+            }
+        }
+        if self.schema == TV_JEV_FORECAST_SCHEMA_V3 {
+            const REQUIRED_V3: [&str; 16] = [
+                "forecast.state_proj",
+                "forecast.state_bias",
+                "forecast.predictor.w_z",
+                "forecast.predictor.w_a",
+                "forecast.predictor.bias",
+                "forecast.target_encoder.proj",
+                "forecast.target_encoder.bias",
+                "forecast.target_encoder.meta",
+                "forecast.value.w",
+                "forecast.completion.w",
+                "forecast.gain.w",
+                "forecast.uncertainty.w",
+                "forecast.cv.biases",
+                "forecast.wb_enc.proj",
+                "forecast.wb_enc.bias",
+                "forecast.calibration.meta",
+            ];
+            const OPTIONAL_WB_V3: [&str; 3] = [
+                "writeback.proj",
+                "writeback.gate_alpha",
+                "writeback.site_meta",
+            ];
+            for req in REQUIRED_V3 {
+                if !seen_names.contains(req) {
+                    return Err(CoreError::InvalidLayout(
+                        "tv-jev-forecast/v3 HeadBundle missing required tensor key",
+                    ));
+                }
+            }
+            for &present in &seen_names {
+                if !REQUIRED_V3.contains(&present) && !OPTIONAL_WB_V3.contains(&present) {
+                    return Err(CoreError::InvalidLayout(
+                        "tv-jev-forecast/v3 HeadBundle contains unknown tensor key",
+                    ));
+                }
+            }
+            let wb_count = OPTIONAL_WB_V3
+                .iter()
+                .filter(|&&k| seen_names.contains(k))
+                .count();
+            if wb_count != 0 && wb_count != 3 {
+                return Err(CoreError::InvalidLayout(
+                    "tv-jev-forecast/v3 HeadBundle has incomplete optional writeback tensor triple",
                 ));
             }
         }

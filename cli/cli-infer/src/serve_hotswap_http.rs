@@ -535,6 +535,117 @@ impl ServerState {
         Ok(())
     }
 
+    /// Atomically rolls back a mounted `tv-jev-jam-composite/v1` forecast release to the target
+    /// (or previous) immutable release + calibration, bumping generation & cache_namespace to
+    /// clear associated caches while preserving in-flight `Arc<LiveSnapshotPayload>` leases (`D09`).
+    pub(crate) fn rollback_forecast_composite_release(
+        &self,
+        explicit_target_id: Option<&str>,
+    ) -> CoreResult<(u64, String, String, String)> {
+        let cur = self.active_payload();
+        let Some(super::serve_forecasts_v3::MountedForecastRuntime::ForecastV3JamComposite(
+            ref comp,
+        )) = cur.decision_lease.forecast_runtime
+        else {
+            return Err(CoreError::Config(
+                "/v1/forecasts/rollback requires an active tv-jev-jam-composite/v1 release runtime",
+            ));
+        };
+        let release_root = comp.release_root.as_deref().ok_or(CoreError::Config(
+            "mounted composite release has no release_root directory for rollback",
+        ))?;
+        let (next_mounted, target_id, next_digest) =
+            super::serve_forecasts_v3::execute_atomic_composite_rollback_dir(
+                release_root,
+                &comp.manifest.release_id,
+                explicit_target_id,
+            )?;
+        let next_gen = cur.decision_lease.generation_id.saturating_add(1);
+        let cache_ns = format!(
+            "forecast-rollback-g{next_gen}:{target_id}:{}",
+            &next_digest[..next_digest.len().min(12)]
+        );
+        let wb_site = next_mounted
+            .predictor
+            .jev_head
+            .writeback
+            .as_ref()
+            .map(|w| format!("layer={} pass={}", w.site_id.layer, w.site_id.pass));
+        let next_lease = Arc::new(super::serve_forecasts_http::GenerationDecisionLease {
+            generation_id: next_gen,
+            cache_namespace: cache_ns.clone(),
+            head: None,
+            forecast_runtime: Some(
+                super::serve_forecasts_v3::MountedForecastRuntime::ForecastV3JamComposite(
+                    Arc::new(next_mounted),
+                ),
+            ),
+            jev_head_sha256: Some(next_digest.clone()),
+            jev_head_source: cur.decision_lease.jev_head_source,
+            writeback_enabled: wb_site.is_some(),
+            online_writeback_enabled: cur.decision_lease.online_writeback_enabled,
+            writeback_site: wb_site,
+            compose_graph_sha256: cur.decision_lease.compose_graph_sha256.clone(),
+            abliteration_patch_sha256: cur.decision_lease.abliteration_patch_sha256.clone(),
+        });
+        let next_payload = Arc::new(LiveSnapshotPayload {
+            backend: Arc::clone(&cur.backend),
+            receipt: cur.receipt.clone(),
+            schema_version: format!("forecast-rollback-g{next_gen}"),
+            target_count: cur.target_count,
+            decision_lease: next_lease,
+            adapter_dir: cur.adapter_dir.clone(),
+            load_plan: RwLock::new(cur.current_load_plan()),
+        });
+        let identity = identity_from_receipt(&next_payload.receipt);
+        let snap_label = format!("forecast-rb-g{next_gen}-{target_id}");
+        let _ = self.hotswap.manager.publish_quant_generation(
+            &snap_label,
+            &next_digest,
+            identity,
+            next_payload,
+        )?;
+        self.realtime
+            .publish_hotswap_generation(&next_digest, next_gen);
+        Ok((next_gen, target_id, next_digest, cache_ns))
+    }
+
+    /// Replaces the active `GenerationDecisionLease` inside a test/admin generation update (e.g.
+    /// toggling online writeback or fault injection for verification).
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used)]
+    pub(crate) fn swap_decision_lease_for_test(
+        &self,
+        next_lease: super::serve_forecasts_http::GenerationDecisionLease,
+    ) {
+        let cur = self.active_payload();
+        let next_gen = next_lease.generation_id;
+        let next_sha = next_lease
+            .jev_head_sha256
+            .clone()
+            .unwrap_or_else(|| "test".to_string());
+        let next_payload = Arc::new(LiveSnapshotPayload {
+            backend: Arc::clone(&cur.backend),
+            receipt: cur.receipt.clone(),
+            schema_version: format!("test-lease-g{next_gen}"),
+            target_count: cur.target_count,
+            decision_lease: Arc::new(next_lease),
+            adapter_dir: cur.adapter_dir.clone(),
+            load_plan: RwLock::new(cur.current_load_plan()),
+        });
+        let identity = identity_from_receipt(&next_payload.receipt);
+        let _ = self
+            .hotswap
+            .manager
+            .publish_quant_generation(
+                &format!("test-lease-g{next_gen}"),
+                &next_sha,
+                identity,
+                next_payload,
+            )
+            .unwrap();
+    }
+
     /// Atomically publishes an activated `/v1/quant/activate` snapshot onto `self.hotswap.manager`,
     /// switching all new inference arrivals while preserving in-flight request leases (`A5-C4`).
     #[allow(dead_code)]

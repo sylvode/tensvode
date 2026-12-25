@@ -11,30 +11,37 @@ use serde_json::{Value, json};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_model_head::{
     BoundedDecisionRequest, ComputeBudget, ForecastMode, JevMoRDecisionHead,
-    TV_JEV_FORECAST_SCHEMA_V3, ZeroInitGatedWritebackModule, import_readout_dir_to_head_bundle,
-    load_head_bundle_dir,
+    TV_COMPOSE_JEV_SCHEMA_V2, TV_JEV_FORECAST_SCHEMA_V3,
 };
+use tensvode_model_ir::ObservationSiteContract;
 
 use super::serve_candidate_parse::{ParsedDecisionCandidates, parse_strict_decision_candidates};
 use super::serve_decisions_http::{
     ExtendedServeIdentityDigests, build_default_calibrated_jev_head_pub, domain_scores_to_json_pub,
     query_scores_to_json_pub,
 };
+use super::serve_forecasts_v3::{
+    MountedForecastRuntime, RequestedForecastBackend, handle_v3_or_jam_forecast,
+    load_forecast_runtime_from_path, next_forecast_request_id,
+};
 use super::{ServeBackend, ServerState, write_http_response, write_json_error};
 
 /// Immutable decision/forecast lease pinned atomically inside every `LiveSnapshotPayload`.
 ///
-/// Guarantees that `(backend, head, writeback, tokenizer/receipt, cache_namespace, generation_id)`
-/// move together across `/v1/quant/activate`, `/v1/quant/rollback`, and adapter hot-swaps so
-/// in-flight requests and scoring/writeback sites never split across generations.
+/// Guarantees that `(backend, head/runtime, writeback, tokenizer/receipt, cache_namespace, generation_id)`
+/// move together across `/v1/quant/activate`, `/v1/quant/rollback`, `/v1/forecasts/rollback`, and
+/// adapter hot-swaps so in-flight requests and scoring/writeback sites never split across generations.
 #[derive(Clone)]
 pub(crate) struct GenerationDecisionLease {
     pub generation_id: u64,
     pub cache_namespace: String,
     pub head: Option<Arc<JevMoRDecisionHead>>,
+    pub forecast_runtime: Option<MountedForecastRuntime>,
     pub jev_head_sha256: Option<String>,
     pub jev_head_source: Option<&'static str>,
     pub writeback_enabled: bool,
+    /// Independent online writeback execution gate for `/v1/forecasts` (`D09` §8: default OFF in v1).
+    pub online_writeback_enabled: bool,
     pub writeback_site: Option<String>,
     pub compose_graph_sha256: Option<String>,
     pub abliteration_patch_sha256: Option<String>,
@@ -46,8 +53,25 @@ impl GenerationDecisionLease {
     ) -> CoreResult<(&JevMoRDecisionHead, &str, Option<&'static str>)> {
         match (self.head.as_deref(), self.jev_head_sha256.as_deref()) {
             (Some(h), Some(sha)) => Ok((h, sha, self.jev_head_source)),
+            (None, Some(_)) if self.forecast_runtime.is_some() => Err(CoreError::Unsupported(
+                "mounted head is a v3/JAM forecast runtime (`POST /v1/forecasts`); legacy `/v1/decisions` requires a v2 JevMoRDecisionHead",
+            )),
             _ => Err(CoreError::Unsupported(
                 "JEV decision head is not mounted: pass --jev-head <bundle_dir>, load a fused TVQPACK with embedded JEV head, or set TV_JEV_HEAD_PATH",
+            )),
+        }
+    }
+
+    pub(crate) fn require_mounted_forecast_runtime(
+        &self,
+    ) -> CoreResult<(&MountedForecastRuntime, &str, Option<&'static str>)> {
+        match (
+            self.forecast_runtime.as_ref(),
+            self.jev_head_sha256.as_deref(),
+        ) {
+            (Some(rt), Some(sha)) => Ok((rt, sha, self.jev_head_source)),
+            _ => Err(CoreError::Unsupported(
+                "forecast head/runtime is not mounted: pass --jev-head <v2|v3|composite_dir>, load a fused TVQPACK with embedded JEV head, or set TV_JEV_HEAD_PATH",
             )),
         }
     }
@@ -74,21 +98,6 @@ fn backend_expected_hidden_dim(backend: &ServeBackend) -> Option<usize> {
             .map(|ink2| ink2.weights().spec.hidden_size),
         _ => None,
     }
-}
-
-fn load_jev_head_from_path(
-    path: &Path,
-) -> CoreResult<(JevMoRDecisionHead, String, Option<String>)> {
-    let bundle = if path.join("readout.safetensors").is_file() {
-        import_readout_dir_to_head_bundle(path)?.0
-    } else {
-        load_head_bundle_dir(path)?
-    };
-    let sha = bundle.content_sha256();
-    let head = JevMoRDecisionHead::from_head_bundle(&bundle)?;
-    let wb_site = ZeroInitGatedWritebackModule::from_head_bundle(&bundle)?
-        .map(|w| format!("layer={} pass={}", w.site_id.layer, w.site_id.pass));
-    Ok((head, sha, wb_site))
 }
 
 /// Resolves an atomic [`GenerationDecisionLease`] for a serving snapshot.
@@ -133,64 +142,80 @@ pub(crate) fn resolve_generation_decision_lease(
     };
 
     let expected_hdim = backend_expected_hidden_dim(backend);
-    let (head, jev_sha, jev_head_source, writeback_enabled, writeback_site, embedded_ablit) =
-        match explicit_path {
-            Some(path) => {
-                let (h, sha, wb_site) = load_jev_head_from_path(&path)?;
+    let online_writeback_enabled = std::env::var("TV_FORECAST_ONLINE_WRITEBACK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let (
+        head,
+        forecast_runtime,
+        jev_sha,
+        jev_head_source,
+        writeback_enabled,
+        writeback_site,
+        embedded_ablit,
+    ) = match explicit_path {
+        Some(path) => {
+            let (rt, sha, wb_site) = load_forecast_runtime_from_path(&path)?;
+            if let Some(b_dim) = expected_hdim
+                && rt.hidden_dim() != b_dim
+            {
+                return Err(CoreError::InvalidLayout(
+                    "sidecar JEV/forecast head hidden_dim does not match backend hidden_dim (implicit folding disabled)",
+                ));
+            }
+            let legacy_head = rt.legacy_mor().cloned();
+            let emb_ablit = embedded.and_then(|(_, _, _, _, a)| a);
+            (
+                legacy_head,
+                Some(rt),
+                Some(sha),
+                Some("sidecar"),
+                wb_site.is_some(),
+                wb_site,
+                emb_ablit,
+            )
+        }
+        None => {
+            if let Some((emb_head, emb_sha, wb_en, wb_site, ablit)) = embedded {
                 if let Some(b_dim) = expected_hdim
-                    && h.hidden_dim != b_dim
+                    && emb_head.hidden_dim != b_dim
                 {
                     return Err(CoreError::InvalidLayout(
-                        "sidecar JEV head hidden_dim does not match backend hidden_dim (implicit folding disabled)",
+                        "embedded TVQPACK JEV head hidden_dim does not match backend hidden_dim",
                     ));
                 }
-                let emb_ablit = embedded.and_then(|(_, _, _, _, a)| a);
+                let arc_h = Arc::new(emb_head);
                 (
-                    Some(Arc::new(h)),
-                    Some(sha),
-                    Some("sidecar"),
-                    wb_site.is_some(),
+                    Some(Arc::clone(&arc_h)),
+                    Some(MountedForecastRuntime::LegacyMorV2(arc_h)),
+                    Some(emb_sha),
+                    Some("embedded"),
+                    wb_en,
                     wb_site,
-                    emb_ablit,
+                    ablit,
                 )
-            }
-            None => {
-                if let Some((emb_head, emb_sha, wb_en, wb_site, ablit)) = embedded {
-                    if let Some(b_dim) = expected_hdim
-                        && emb_head.hidden_dim != b_dim
-                    {
-                        return Err(CoreError::InvalidLayout(
-                            "embedded TVQPACK JEV head hidden_dim does not match backend hidden_dim",
-                        ));
-                    }
-                    (
-                        Some(Arc::new(emb_head)),
-                        Some(emb_sha),
-                        Some("embedded"),
-                        wb_en,
-                        wb_site,
-                        ablit,
-                    )
-                } else if allow_builtin_jev {
-                    let (h, sha) = build_default_calibrated_jev_head_pub();
-                    (
-                        Some(Arc::new(h)),
-                        Some(sha),
-                        Some("builtin"),
-                        false,
-                        None,
-                        None,
-                    )
-                } else {
-                    if expected_sha.is_some() {
-                        return Err(CoreError::Config(
-                            "TV_JEV_EXPECTED_SHA256 is set but no --jev-head / TV_JEV_HEAD_PATH or embedded TVQPACK head was provided",
-                        ));
-                    }
-                    (None, None, None, false, None, None)
+            } else if allow_builtin_jev {
+                let (h, sha) = build_default_calibrated_jev_head_pub();
+                let arc_h = Arc::new(h);
+                (
+                    Some(Arc::clone(&arc_h)),
+                    Some(MountedForecastRuntime::LegacyMorV2(arc_h)),
+                    Some(sha),
+                    Some("builtin"),
+                    false,
+                    None,
+                    None,
+                )
+            } else {
+                if expected_sha.is_some() {
+                    return Err(CoreError::Config(
+                        "TV_JEV_EXPECTED_SHA256 is set but no --jev-head / TV_JEV_HEAD_PATH or embedded TVQPACK head was provided",
+                    ));
                 }
+                (None, None, None, None, false, None, None)
             }
-        };
+        }
+    };
 
     if let (Some(expected), Some(actual)) = (expected_sha.as_deref(), jev_sha.as_deref())
         && actual.to_ascii_lowercase() != expected
@@ -216,9 +241,11 @@ pub(crate) fn resolve_generation_decision_lease(
         generation_id,
         cache_namespace,
         head,
+        forecast_runtime,
         jev_head_sha256: jev_sha,
         jev_head_source,
         writeback_enabled,
+        online_writeback_enabled,
         writeback_site,
         compose_graph_sha256,
         abliteration_patch_sha256,
@@ -455,28 +482,43 @@ pub(super) fn handle_forecasts_http(stream: &mut TcpStream, state: &ServerState,
         }
     };
 
-    let snap = state.active_payload();
-    let (mounted_head, mounted_sha, head_source) = match snap.decision_lease.require_mounted_head()
-    {
-        Ok(triple) => triple,
+    let req_backend = match RequestedForecastBackend::parse(&root) {
+        Ok(rb) => rb,
         Err(e) => {
             write_json_error(
                 stream,
-                501,
-                "Not Implemented",
+                400,
+                "Bad Request",
                 &e.to_string(),
-                "unsupported_error",
+                "invalid_request_error",
             );
             return;
         }
     };
+
+    let snap = state.active_payload();
+    let request_id = next_forecast_request_id(snap.decision_lease.generation_id);
+    let (mounted_rt, mounted_sha, head_source) =
+        match snap.decision_lease.require_mounted_forecast_runtime() {
+            Ok(triple) => triple,
+            Err(e) => {
+                write_json_error(
+                    stream,
+                    501,
+                    "Not Implemented",
+                    &e.to_string(),
+                    "unsupported_error",
+                );
+                return;
+            }
+        };
 
     let has_explicit_candidates = root.get("candidates").is_some()
         || root.get("options").is_some()
         || root.get("candidate_embeddings").is_some();
 
     let parsed_opt = if has_explicit_candidates {
-        match parse_strict_decision_candidates(&root, Some(mounted_head.action_dim)) {
+        match parse_strict_decision_candidates(&root, Some(mounted_rt.action_dim())) {
             Ok(c) => Some(c),
             Err(e) => {
                 write_json_error(
@@ -496,7 +538,7 @@ pub(super) fn handle_forecasts_http(stream: &mut TcpStream, state: &ServerState,
     let trace = match extract_forecast_hidden(
         &snap.backend,
         &prompt_text,
-        mounted_head.hidden_dim,
+        mounted_rt.hidden_dim(),
         head_source,
     ) {
         Ok(t) => t,
@@ -551,8 +593,81 @@ pub(super) fn handle_forecasts_http(stream: &mut TcpStream, state: &ServerState,
         baseline_passes: 3,
         ..ComputeBudget::default()
     };
-    let allow_writeback =
-        matches!(mode, ForecastMode::AdaptiveWriteback) && snap.decision_lease.writeback_enabled;
+
+    let base_sha_for_contract = if snap.receipt.base_sha256.is_empty() {
+        "0".repeat(64)
+    } else {
+        snap.receipt.base_sha256.clone()
+    };
+    let actual_contract = match ObservationSiteContract::from_runtime_feature_mode(
+        base_sha_for_contract,
+        trace.feature_mode,
+        trace.hidden.len(),
+        trace.layers_executed,
+        trace.loop_passes_executed as usize,
+        trace.device,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            write_json_error(
+                stream,
+                500,
+                "Internal Server Error",
+                &e.to_string(),
+                "contract_error",
+            );
+            return;
+        }
+    };
+
+    let mounted_head = match mounted_rt {
+        MountedForecastRuntime::LegacyMorV2(mor) => {
+            if matches!(
+                req_backend,
+                RequestedForecastBackend::JevV3Linear | RequestedForecastBackend::JevV3JamResidual
+            ) {
+                write_json_error(
+                    stream,
+                    501,
+                    "Not Implemented",
+                    "explicit v3/JAM backend requested on /v1/forecasts, but only legacy `tv-compose-jev-v2` MoR head is mounted",
+                    "unsupported_error",
+                );
+                return;
+            }
+            mor.as_ref()
+        }
+        MountedForecastRuntime::ForecastV3Linear { .. }
+        | MountedForecastRuntime::ForecastV3JamComposite(_) => {
+            handle_v3_or_jam_forecast(
+                stream,
+                state,
+                &root,
+                t0,
+                &request_id,
+                req_backend,
+                mode,
+                mode_str(mode),
+                output_kind,
+                &snap.decision_lease,
+                mounted_sha,
+                head_source,
+                &actual_contract,
+                &trace.hidden,
+                trace.device,
+                trace.gpu_resident_hidden,
+                trace.feature_mode,
+                trace.layers_executed,
+                trace.loop_passes_executed,
+                parsed_opt,
+                &budget,
+                &snap.receipt.artifact_id,
+                mounted_rt,
+            );
+            return;
+        }
+    };
+
     let allow_early_stop = matches!(
         mode,
         ForecastMode::Adaptive | ForecastMode::AdaptiveWriteback
@@ -672,15 +787,30 @@ pub(super) fn handle_forecasts_http(stream: &mut TcpStream, state: &ServerState,
     } else {
         budget.max_passes.min(budget.baseline_passes)
     };
-    let writeback_applied =
-        allow_writeback && recommended_passes >= 2 && snap.decision_lease.writeback_enabled;
+    // Legacy MoR compatibility route: never fabricates `writeback_applied: true` without a real
+    // writeback execution receipt from this request (`D09` / `F05`).
+    let writeback_receipt: Option<super::serve_forecasts_v3::WritebackExecutionReceipt> = None;
+    let writeback_applied = writeback_receipt.is_some();
+    let candidate_count = ranked_candidates.len();
+    let predictor_invocations = 0_usize;
+    let feature_contract_digest = actual_contract.feature_contract_digest();
 
     let decision_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let payload = json!({
         "schema": TV_JEV_FORECAST_SCHEMA_V3,
+        "request_id": request_id,
         "model": state.model_id,
         "mode": mode_str(mode),
         "output_kind": output_kind,
+        "requested_backend": req_backend.as_str(),
+        "executed_backend": "jev_mor_v2",
+        "checkpoint_schema": TV_COMPOSE_JEV_SCHEMA_V2,
+        "artifact_digest": mounted_sha,
+        "feature_contract_digest": feature_contract_digest,
+        "predictor_invocations": predictor_invocations,
+        "candidate_count": candidate_count,
+        "fallback_reason": Value::Null,
+        "writeback_receipt": writeback_receipt,
         "needs_candidates": needs_candidates,
         "best_action_id": best_action_id,
         "ranked_candidates": ranked_candidates,

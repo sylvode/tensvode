@@ -12,8 +12,10 @@ pub use ollama_discovery::{
     resolve_ollama_ref_in,
 };
 pub use registry::{
-    CURATED_MODELS, CuratedModelSpec, find_curated_model, models_cache_dir, resolve_model_path,
-    resolve_model_with_sd_load_plan, run_cli_list, run_cli_pull, run_cli_rm,
+    CURATED_MODELS, CuratedModelSpec, JamCacheReadiness, compute_jam_immutable_cache_slug,
+    find_curated_model, inspect_jam_cache_dir, models_cache_dir, resolve_model_path,
+    resolve_model_with_sd_load_plan, run_cli_list, run_cli_pull, run_cli_pull_with_options,
+    run_cli_rm,
 };
 
 use std::path::{Path, PathBuf};

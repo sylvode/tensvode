@@ -123,6 +123,23 @@ fn run_inspect(args: &[String]) -> CoreResult<String> {
         "base_content_sha256".to_string(),
         DocValue::Str(idx.content_sha256),
     );
+    if let Some(cr) = idx.metadata.get("cache_ready") {
+        let mut r4 = BTreeMap::new();
+        r4.insert("cache_ready".to_string(), DocValue::Bool(cr == "true"));
+        r4.insert(
+            "parseable".to_string(),
+            DocValue::Bool(idx.metadata.get("parseable").is_some_and(|v| v == "true")),
+        );
+        r4.insert(
+            "bindable".to_string(),
+            DocValue::Bool(idx.metadata.get("bindable").is_some_and(|v| v == "true")),
+        );
+        r4.insert(
+            "executable".to_string(),
+            DocValue::Bool(idx.metadata.get("executable").is_some_and(|v| v == "true")),
+        );
+        report.insert("readiness_4state".to_string(), DocValue::Table(r4));
+    }
     report.insert("env_snapshot_digest".to_string(), DocValue::Str(env.digest));
     report.insert("family".to_string(), DocValue::Str(graph.family.as_str()));
     report.insert("graph".to_string(), graph.to_canonical_doc());
@@ -1336,8 +1353,11 @@ fn run_compare_real_independent(
 }
 
 fn run_verify(args: &[String]) -> CoreResult<String> {
+    if let Some(res) = crate::jam_component_cli::try_run_jam_or_composite_compose_verify(args) {
+        return res;
+    }
     let bundle_dir = flag_val(args, "--bundle").ok_or(CoreError::Config(
-        "tv compose verify requires --bundle <dir>",
+        "tv compose verify requires --bundle <dir> (or --model <composite_or_jam_dir>)",
     ))?;
     let dir = Path::new(bundle_dir);
     let isolate_parent = args.iter().any(|a| a == "--isolate-parent");

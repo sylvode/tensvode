@@ -24,7 +24,8 @@ use tensvode_model_head::{
 };
 use tensvode_model_ir::{
     ComposeApprovalManifest, DecisionStepRecord, EnvSnapshot, PlanExecutor, StepInputs,
-    TV_COMPOSE_APPROVAL_SCHEMA_V1, TV_COMPOSE_HEAD_SCHEMA_V1, TrainingTier, sha256_hex,
+    TV_COMPOSE_APPROVAL_SCHEMA_V1, TV_COMPOSE_HEAD_SCHEMA_V1, TV_JEV_FORECAST_SCHEMA_V3,
+    TrainingTier, sha256_hex,
 };
 
 use crate::compose_train_real::{
@@ -36,8 +37,8 @@ use crate::compose_train_real::{
 // Version the fixture cache separately from real extracted features so fixture rows can never
 // silently masquerade as real-model features.
 const FEATURE_SCHEMA: &str = "tv-tier0-fixture-features-v2";
-const FIXTURE_PROVENANCE: &str = "tier0_fixture_only";
-const OBSERVER: &[u8] = b"epilogue.post_mix_norm:LastValid:fixture-byte-v2";
+pub(crate) const FIXTURE_PROVENANCE: &str = "tier0_fixture_only";
+pub(crate) const OBSERVER: &[u8] = b"epilogue.post_mix_norm:LastValid:fixture-byte-v2";
 // The reference head materializes an N x N f32 identity matrix. Bound it to 4 MiB.
 const MAX_FIXTURE_ACTIONS: usize = 1024;
 
@@ -517,7 +518,7 @@ fn parse_f32_array(arr: &[DocValue]) -> CoreResult<Vec<f32>> {
     Ok(out)
 }
 
-/// Entrypoint for `tv-train compose <extract|train|export|verify> ...`.
+/// Entrypoint for `tv-train compose <extract|train|export|verify|ablate-jam> ...`.
 pub fn execute_tv_train_compose(args: &[String]) -> CoreResult<String> {
     let action = args.get(2).map(String::as_str).unwrap_or("help");
     match action {
@@ -525,16 +526,82 @@ pub fn execute_tv_train_compose(args: &[String]) -> CoreResult<String> {
         "train" => run_compose_train(args),
         "export" => run_compose_export(args),
         "verify" => run_compose_verify(args),
+        "ablate-jam" => crate::jam_ablation_suite::run_compose_ablate_jam_cli(args),
         _ => Err(CoreError::Config(
-            "tv-train compose requires subcommand: extract | train | export | verify",
+            "tv-train compose requires subcommand: extract | train | export | verify | ablate-jam",
         )),
     }
 }
 
-fn find_flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
+pub(crate) fn find_flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let eq = format!("{flag}=");
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if let Some(v) = args[i].strip_prefix(&eq) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestedHeadSchema {
+    V1,
+    V2,
+    V3,
+}
+
+/// Exhaustively parses `--head-schema` (`v1`, `v2`, `v3`) and `--jev-mor` (`D01`, `F03`).
+/// Unknown values fail closed with `CoreError::Config` BEFORE any output directory is touched.
+fn parse_requested_head_schema_exhaustive(
+    args: &[String],
+) -> CoreResult<(RequestedHeadSchema, &'static str)> {
+    let has_jev_mor = args.iter().any(|a| a == "--jev-mor");
+    let raw_opt = find_flag_val(args, "--head-schema");
+    match raw_opt {
+        None => {
+            if has_jev_mor {
+                Ok((RequestedHeadSchema::V2, "flag_jev_mor_v2"))
+            } else {
+                eprintln!(
+                    "[tv-train compose] --head-schema omitted; defaulting to v1 (tv-compose-head-v1)"
+                );
+                Ok((RequestedHeadSchema::V1, "default_v1"))
+            }
+        }
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("v1")
+                || trimmed.eq_ignore_ascii_case(TV_COMPOSE_HEAD_SCHEMA_V1)
+            {
+                if has_jev_mor {
+                    return Err(CoreError::Config(
+                        "conflicting `--jev-mor` and `--head-schema v1` flags",
+                    ));
+                }
+                Ok((RequestedHeadSchema::V1, "explicit_v1"))
+            } else if trimmed.eq_ignore_ascii_case("v2")
+                || trimmed.eq_ignore_ascii_case(TV_COMPOSE_JEV_SCHEMA_V2)
+            {
+                Ok((RequestedHeadSchema::V2, "explicit_v2"))
+            } else if trimmed.eq_ignore_ascii_case("v3")
+                || trimmed.eq_ignore_ascii_case(TV_JEV_FORECAST_SCHEMA_V3)
+            {
+                if has_jev_mor {
+                    return Err(CoreError::Config(
+                        "conflicting `--jev-mor` and `--head-schema v3` flags",
+                    ));
+                }
+                Ok((RequestedHeadSchema::V3, "explicit_v3"))
+            } else {
+                Err(CoreError::Config(
+                    "unknown --head-schema value; expected `v1`, `v2`, or `v3`",
+                ))
+            }
+        }
+    }
 }
 
 fn run_compose_extract(args: &[String]) -> CoreResult<String> {
@@ -674,6 +741,20 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
 }
 
 fn run_compose_train(args: &[String]) -> CoreResult<String> {
+    // D01 / F03: Parse `--head-schema` exhaustively FIRST before reading or creating any files!
+    let (requested_schema, schema_resolution) = parse_requested_head_schema_exhaustive(args)?;
+    if requested_schema == RequestedHeadSchema::V3 {
+        return crate::jam_composite_train::run_compose_train_v3_cli(args);
+    }
+    if find_flag_val(args, "--predictor").is_some()
+        || find_flag_val(args, "--predictor-dir").is_some()
+        || find_flag_val(args, "--recipe").is_some()
+    {
+        return Err(CoreError::Config(
+            "`--predictor`, `--predictor-dir`, and `--recipe` require `--head-schema v3`",
+        ));
+    }
+
     let features_dir = find_flag_val(args, "--features").ok_or(CoreError::Config(
         "tv-train compose train requires --features <dir>",
     ))?;
@@ -685,10 +766,7 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
     let resume_ckpt = find_flag_val(args, "--resume-ckpt");
     let export_readout = find_flag_val(args, "--export-readout");
     let adapter_arg = find_flag_val(args, "--adapter");
-    let use_jev_mor_v2 = args.iter().any(|a| a == "--jev-mor")
-        || find_flag_val(args, "--head-schema").is_some_and(|s| {
-            s.eq_ignore_ascii_case("v2") || s.eq_ignore_ascii_case(TV_COMPOSE_JEV_SCHEMA_V2)
-        });
+    let use_jev_mor_v2 = requested_schema == RequestedHeadSchema::V2;
     let train_writeback = args.iter().any(|a| a == "--train-writeback");
     let writeback_layer = find_flag_val(args, "--writeback-layer")
         .and_then(|s| s.parse::<usize>().ok())
@@ -800,6 +878,7 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
         eff_rank,
         total_steps,
         forecast_capable,
+        mor_diversity_opt,
     ) = if use_jev_mor_v2 {
         let mut start_step = 0_u64;
         let (resume_head, resume_wb) = if let Some(rk) = resume_ckpt {
@@ -834,13 +913,28 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
             load_vec("domain_bias", &mut h.domain_bias)?;
             load_vec("query_weight", &mut h.query_weight)?;
             load_vec("query_bias", &mut h.query_bias)?;
+            if let Some(hp) = ckpt.params.get("mor_hyperparams")
+                && hp.len() == 4
+            {
+                h.calibration_temp = hp[0];
+                h.gate_temp = hp[1];
+                h.act_min_confidence = hp[2];
+                h.escalate_threshold = hp[3];
+            }
             let wb_resumed = if train_writeback {
+                let (res_layer, res_pass) = ckpt
+                    .params
+                    .get("writeback.site_meta")
+                    .filter(|m| m.len() == 2)
+                    .map_or((writeback_layer, writeback_pass), |m| {
+                        (m[0] as usize, m[1] as usize)
+                    });
                 let mut wb = tensvode_model_head::ZeroInitGatedWritebackModule::try_new_zero_init(
                     feats.hidden_dim,
                     16,
                     tensvode_model_head::WritebackSiteId {
-                        layer: writeback_layer,
-                        pass: writeback_pass,
+                        layer: res_layer,
+                        pass: res_pass,
                         site_name: "loop.pass_end".to_string(),
                     },
                 )?;
@@ -899,6 +993,15 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
                     outcome.head.query_weight.clone(),
                 ),
                 ("query_bias".to_string(), outcome.head.query_bias.clone()),
+                (
+                    "mor_hyperparams".to_string(),
+                    vec![
+                        outcome.head.calibration_temp,
+                        outcome.head.gate_temp,
+                        outcome.head.act_min_confidence,
+                        outcome.head.escalate_threshold,
+                    ],
+                ),
             ]);
             if let Some(ref wb) = outcome.writeback {
                 params.insert("writeback.proj".to_string(), wb.proj_weight.clone());
@@ -936,6 +1039,7 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
             None,
             next_total_steps,
             false,
+            Some(outcome.expert_diversity),
         )
     } else {
         let mut head = JevCandidateScoringHead::new_zero_init(feats.hidden_dim, action_dim, 1.0);
@@ -1091,9 +1195,23 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
             eff_rank,
             start_step + steps_n as u64,
             edge_count > 0,
+            None,
         )
     };
     let bundle_sha = save_head_bundle_dir(&bundle, Path::new(out_dir))?;
+    // D01: Post-train independent reload schema verification against requested `--head-schema`!
+    let reloaded = load_head_bundle_dir(Path::new(out_dir))?;
+    let expected_schema_str = match requested_schema {
+        RequestedHeadSchema::V1 => TV_COMPOSE_HEAD_SCHEMA_V1,
+        RequestedHeadSchema::V2 => TV_COMPOSE_JEV_SCHEMA_V2,
+        RequestedHeadSchema::V3 => TV_JEV_FORECAST_SCHEMA_V3,
+    };
+    if reloaded.schema != expected_schema_str || head_schema_str != expected_schema_str {
+        return Err(CoreError::ArtifactVerify(
+            "reloaded HeadBundle schema did not match requested --head-schema",
+        ));
+    }
+
     let mut readout_sha: Option<String> = None;
     if let Some(ro_dir) = export_readout {
         let receipt = export_head_bundle_to_readout_dir(&bundle, Path::new(ro_dir))?;
@@ -1105,6 +1223,59 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
     out.insert("fixture_only".into(), DocValue::Bool(is_fixture));
     out.insert("forecast_capable".into(), DocValue::Bool(forecast_capable));
     out.insert("head_schema".into(), DocValue::Str(head_schema_str.into()));
+    out.insert(
+        "head_schema_resolution".into(),
+        DocValue::Str(schema_resolution.into()),
+    );
+    if let Some(div) = mor_diversity_opt {
+        out.insert(
+            "mor_distinct_initial_experts".into(),
+            DocValue::Int(div.distinct_initial_experts as i64),
+        );
+        out.insert(
+            "mor_distinct_post_train_experts".into(),
+            DocValue::Int(div.distinct_post_train_experts as i64),
+        );
+        out.insert(
+            "mor_initial_expert_digests".into(),
+            DocValue::Array(
+                div.initial_expert_digests
+                    .into_iter()
+                    .map(DocValue::Str)
+                    .collect(),
+            ),
+        );
+        out.insert(
+            "mor_post_train_expert_digests".into(),
+            DocValue::Array(
+                div.post_train_expert_digests
+                    .into_iter()
+                    .map(DocValue::Str)
+                    .collect(),
+            ),
+        );
+        out.insert(
+            "mor_sample_occupancy".into(),
+            DocValue::Array(
+                div.sample_occupancy
+                    .into_iter()
+                    .map(|c| DocValue::Int(c as i64))
+                    .collect(),
+            ),
+        );
+        out.insert(
+            "mor_mean_routing_entropy".into(),
+            DocValue::Float(f64::from(div.mean_routing_entropy)),
+        );
+        out.insert(
+            "mor_expert_output_l1_spread".into(),
+            DocValue::Float(f64::from(div.mean_expert_output_l1_spread)),
+        );
+        out.insert(
+            "mor_top_expert_ablation_delta".into(),
+            DocValue::Float(f64::from(div.top_expert_ablation_delta)),
+        );
+    }
     out.insert("provenance".into(), DocValue::Str(provenance.into()));
     if let Some(rsha) = readout_sha {
         out.insert("readout_sha256".into(), DocValue::Str(rsha));

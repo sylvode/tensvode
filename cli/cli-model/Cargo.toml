@@ -23,4 +23,5 @@ tensvode-core-error.workspace = true
 tensvode-loader-manifest.workspace = true
 tensvode-loader-validate.workspace = true
 tensvode-loader-safetensors.workspace = true
+tensvode-model-jam.workspace = true
 tensvode-engine-sdk.workspace = true

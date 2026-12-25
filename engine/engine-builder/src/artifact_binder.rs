@@ -268,6 +268,9 @@ impl StrictArtifactBinder {
                 path.display()
             )));
         }
+        if crate::jam_artifact_binder::is_jam_artifact_path(path) {
+            return crate::jam_artifact_binder::inspect_jam_artifact_strict(self, path);
+        }
         if path.is_file() && has_extension_ci(path, "gguf") {
             return self.inspect_gguf_strict(path);
         }
@@ -311,6 +314,9 @@ impl StrictArtifactBinder {
                 "artifact path does not exist: {}",
                 path.display()
             )));
+        }
+        if crate::jam_artifact_binder::is_jam_artifact_path(path) {
+            return crate::jam_artifact_binder::bind_jam_artifact_strict(self, path);
         }
         if path.is_file() && has_extension_ci(path, "gguf") {
             return self.bind_gguf_strict(path);
@@ -1142,15 +1148,15 @@ mod artifact_shard_verify;
 use artifact_shard_verify::{
     aggregate_hashes_from_paths, classify_gguf_family, discover_gguf_files_in_dir,
     discover_safetensors_in_dir, extract_gguf_real_tokenizer_digest, ggml_type_to_dtype,
-    gguf_meta_str, gguf_meta_usize, gguf_vocab_size, has_extension_ci, hash_file_range_sha256,
-    inspect_safetensors_shard_headers, is_family_executable, path_model_name,
-    tokenizer_vocab_compatible, validate_safetensors_shard_strict, verify_gguf_required_weights,
-    verify_gguf_split_completeness, verify_hf_required_weights,
+    gguf_meta_str, gguf_meta_usize, gguf_vocab_size, has_extension_ci, is_family_executable,
+    tokenizer_vocab_compatible, verify_gguf_required_weights, verify_gguf_split_completeness,
+    verify_hf_required_weights,
 };
 pub(crate) use artifact_shard_verify::{
     discover_all_gguf_shards, extract_gguf_embedded_tokenizer_full_sha256,
     extract_hf_chat_template_digest, extract_hf_real_tokenizer_digest, hash_all_shards_streaming,
-    parse_hf_config_fields,
+    hash_file_range_sha256, inspect_safetensors_shard_headers, parse_hf_config_fields,
+    path_model_name, validate_safetensors_shard_strict,
 };
 
 #[cfg(test)]

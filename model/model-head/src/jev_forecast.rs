@@ -260,7 +260,7 @@ pub struct Forecast {
 }
 
 /// Enumerates the whole supplied action set. Goal is known before the action.
-/// Predictor matrices are public in the legacy API, so validate before indexing.
+/// Delegates to [`crate::successor_predictor::LinearSuccessorPredictor`] (`D06` §6.1).
 pub fn forecast_next(
     model: &ActionConditionedJepaHead,
     now: &[f32],
@@ -292,45 +292,16 @@ pub fn forecast_next(
     {
         return Err(CoreError::NumericalFault("invalid forecast input or model"));
     }
-    let mut seen = BTreeSet::new();
-    let mut predictions = Vec::with_capacity(options.len());
-    for item in options {
-        if item.id.trim().is_empty() || !seen.insert(item.id) || item.embedding.len() != a {
-            return Err(CoreError::InvalidLayout(
-                "invalid candidate ID or dimension",
-            ));
-        }
-        if !item.expected_cost.is_finite()
-            || item.expected_cost < 0.0
-            || item.embedding.iter().any(|x| !x.is_finite())
-        {
-            return Err(CoreError::NumericalFault(
-                "invalid candidate cost or vector",
-            ));
-        }
-        let successor = model.predict_latent(now, item.embedding)?;
-        if successor.iter().any(|x| !x.is_finite()) {
-            return Err(CoreError::NumericalFault("nonfinite predicted state"));
-        }
-        let distance = successor
-            .iter()
-            .zip(goal)
-            .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
-            .sum::<f64>()
-            / d as f64;
-        let utility = -distance - f64::from(cost_weight) * f64::from(item.expected_cost);
-        predictions.push(Forecast {
-            id: item.id.to_owned(),
-            successor,
-            utility,
-        });
-    }
-    predictions.sort_by(|x, y| {
-        y.utility
-            .total_cmp(&x.utility)
-            .then_with(|| x.id.cmp(&y.id))
-    });
-    Ok(predictions)
+    let history = crate::successor_predictor::CausalHistory::from_current_state(now.to_vec())?;
+    let linear = crate::successor_predictor::LinearSuccessorPredictor::new(model);
+    crate::successor_predictor::forecast_next_with_predictor(
+        &linear,
+        &history,
+        goal,
+        options,
+        a,
+        cost_weight,
+    )
 }
 
 /// Single ranked candidate entry in [`ForecastSet`].
@@ -657,6 +628,7 @@ impl ForecastHeadV3 {
     /// Evaluates open-set candidates (preserving every legal candidate, 17+ verified), returning
     /// predicted successors, utilities, separated value/cost/uncertainty, and optional calibrated
     /// probabilities without consulting any legacy 3-class categorizer.
+    /// Delegates to [`Self::forecast_open_with_predictor`] using [`crate::successor_predictor::LinearSuccessorPredictor`].
     pub fn forecast_open(
         &self,
         hidden_t: &[f32],
@@ -665,122 +637,16 @@ impl ForecastHeadV3 {
         cost_weight: f32,
         generator: Option<&dyn CandidateGenerator>,
     ) -> CoreResult<ForecastSet> {
-        self.validate()?;
-        if !cost_weight.is_finite() || cost_weight < 0.0 {
-            return Err(CoreError::NumericalFault(
-                "cost_weight must be finite and >= 0",
-            ));
-        }
-        let z_t = self.encode_online_state(hidden_t)?;
-        let compute_value = self.compute_value.predict(&z_t)?;
-
-        let resolved = if candidates.is_empty() {
-            if let Some(cand_gen) = generator {
-                match cand_gen.generate_candidates(&z_t, &[], 32)? {
-                    CandidateResolution::Resolved(v) => v,
-                    CandidateResolution::NeedsCandidates { .. } => {
-                        return Ok(ForecastSet {
-                            schema: TV_JEV_FORECAST_SCHEMA_V3.to_string(),
-                            candidates: Vec::new(),
-                            best_action_id: None,
-                            compute_value,
-                            needs_candidates: true,
-                            legacy_3class_used: false,
-                        });
-                    }
-                }
-            } else {
-                return Ok(ForecastSet {
-                    schema: TV_JEV_FORECAST_SCHEMA_V3.to_string(),
-                    candidates: Vec::new(),
-                    best_action_id: None,
-                    compute_value,
-                    needs_candidates: true,
-                    legacy_3class_used: false,
-                });
-            }
-        } else {
-            validate_candidate_bindings(candidates, self.action_dim)?;
-            candidates.to_vec()
-        };
-
-        let mut results = Vec::with_capacity(resolved.len());
-        if let Some(goal) = goal_latent {
-            let opts: Vec<OptionAtT<'_>> =
-                resolved.iter().map(CandidateBinding::as_option).collect();
-            let ranked = forecast_next(&self.predictor, &z_t, goal, &opts, cost_weight)?;
-            for item in ranked {
-                let binding = resolved
-                    .iter()
-                    .find(|c| c.action_id == item.id)
-                    .ok_or(CoreError::InvalidLayout("forecast candidate ID missing"))?;
-                let next_cv = self.compute_value.predict(&item.successor)?;
-                results.push(ForecastCandidateResult {
-                    action_id: item.id,
-                    rank_score: item.utility,
-                    predicted_successor: item.successor,
-                    estimated_value: next_cv.task_value,
-                    estimated_cost: binding.expected_cost,
-                    uncertainty: next_cv.uncertainty,
-                    calibrated_prob: None,
-                });
-            }
-        } else {
-            // Open-ended task without a predeclared goal vector: rank by predicted successor task_value - lambda * cost.
-            for binding in &resolved {
-                let successor = self
-                    .predictor
-                    .predict_latent(&z_t, &binding.semantic_vector)?;
-                if successor.iter().any(|x| !x.is_finite()) {
-                    return Err(CoreError::NumericalFault(
-                        "non-finite predicted successor in forecast_open",
-                    ));
-                }
-                let next_cv = self.compute_value.predict(&successor)?;
-                let score = f64::from(next_cv.task_value)
-                    - f64::from(cost_weight) * f64::from(binding.expected_cost);
-                results.push(ForecastCandidateResult {
-                    action_id: binding.action_id.clone(),
-                    rank_score: score,
-                    predicted_successor: successor,
-                    estimated_value: next_cv.task_value,
-                    estimated_cost: binding.expected_cost,
-                    uncertainty: next_cv.uncertainty,
-                    calibrated_prob: None,
-                });
-            }
-            results.sort_by(|a, b| {
-                b.rank_score
-                    .total_cmp(&a.rank_score)
-                    .then_with(|| a.action_id.cmp(&b.action_id))
-            });
-        }
-
-        if let Some(temp) = self.calibration_temp {
-            let t = f64::from(temp);
-            let max_s = results
-                .iter()
-                .map(|r| r.rank_score / t)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let exps: Vec<f64> = results
-                .iter()
-                .map(|r| ((r.rank_score / t) - max_s).clamp(-80.0, 0.0).exp())
-                .collect();
-            let sum: f64 = exps.iter().sum::<f64>().max(1e-12);
-            for (r, e) in results.iter_mut().zip(exps) {
-                r.calibrated_prob = Some((e / sum) as f32);
-            }
-        }
-
-        let best_action_id = results.first().map(|r| r.action_id.clone());
-        Ok(ForecastSet {
-            schema: TV_JEV_FORECAST_SCHEMA_V3.to_string(),
-            candidates: results,
-            best_action_id,
-            compute_value,
-            needs_candidates: false,
-            legacy_3class_used: false,
-        })
+        let linear = crate::successor_predictor::LinearSuccessorPredictor::new(&self.predictor);
+        self.forecast_open_with_predictor(
+            hidden_t,
+            None,
+            goal_latent,
+            candidates,
+            cost_weight,
+            generator,
+            &linear,
+        )
     }
 
     /// Serializes the full v3 forecast head (including predictor, target encoder, compute/value
@@ -919,6 +785,59 @@ impl ForecastHeadV3 {
                 "ForecastHeadV3 requires tv-jev-forecast/v3 HeadBundle schema",
             ));
         }
+        let mut seen = BTreeSet::new();
+        for t in &bundle.tensors {
+            if !seen.insert(t.name.as_str()) {
+                return Err(CoreError::InvalidLayout(
+                    "duplicate tensor key in tv-jev-forecast/v3 HeadBundle",
+                ));
+            }
+            let expected_elems = t
+                .shape
+                .iter()
+                .try_fold(1_usize, |acc, &d| acc.checked_mul(d))
+                .ok_or(CoreError::InvalidLayout(
+                    "shape overflow in tv-jev-forecast/v3 HeadBundle",
+                ))?;
+            if expected_elems != t.values.len() || t.shape.iter().any(|&d| d == 0 || d > 65_536) {
+                return Err(CoreError::InvalidLayout(
+                    "tensor shape mismatch or dimension out of bounds in tv-jev-forecast/v3 HeadBundle",
+                ));
+            }
+            if t.values.iter().any(|v| !v.is_finite()) {
+                return Err(CoreError::NumericalFault(
+                    "non-finite tensor value in tv-jev-forecast/v3 HeadBundle",
+                ));
+            }
+        }
+        const KNOWN_V3_KEYS: [&str; 19] = [
+            "forecast.state_proj",
+            "forecast.state_bias",
+            "forecast.predictor.w_z",
+            "forecast.predictor.w_a",
+            "forecast.predictor.bias",
+            "forecast.target_encoder.proj",
+            "forecast.target_encoder.bias",
+            "forecast.target_encoder.meta",
+            "forecast.value.w",
+            "forecast.completion.w",
+            "forecast.gain.w",
+            "forecast.uncertainty.w",
+            "forecast.cv.biases",
+            "forecast.wb_enc.proj",
+            "forecast.wb_enc.bias",
+            "forecast.calibration.meta",
+            "writeback.proj",
+            "writeback.gate_alpha",
+            "writeback.site_meta",
+        ];
+        for &k in &seen {
+            if !KNOWN_V3_KEYS.contains(&k) {
+                return Err(CoreError::InvalidLayout(
+                    "unknown tensor key in tv-jev-forecast/v3 HeadBundle",
+                ));
+            }
+        }
         let find = |name: &str| -> CoreResult<&HeadTensorEntry> {
             bundle
                 .tensors
@@ -958,6 +877,27 @@ impl ForecastHeadV3 {
         let latent_dim = sp.shape[0];
         let hidden_dim = sp.shape[1];
         let action_dim = wa.shape[1];
+        let wb_in_dim = ObservableWritebackEncoder::input_dim(latent_dim, action_dim);
+        if sb.shape != [latent_dim]
+            || wz.shape != [latent_dim, latent_dim]
+            || wa.shape[0] != latent_dim
+            || pb.shape != [latent_dim]
+            || tp.shape != [latent_dim, hidden_dim]
+            || tb.shape != [latent_dim]
+            || tm.shape != [3]
+            || vw.shape != [latent_dim]
+            || cw.shape != [latent_dim]
+            || gw.shape != [latent_dim]
+            || uw.shape != [latent_dim]
+            || cvb.shape != [4]
+            || wbp.shape != [wbb.values.len(), wb_in_dim]
+            || wbb.shape != [16]
+            || cal.shape != [2]
+        {
+            return Err(CoreError::InvalidLayout(
+                "inconsistent tensor dimensions in tv-jev-forecast/v3 bundle",
+            ));
+        }
         let mode = if tm.values[0] >= 0.5 {
             TargetEncoderMode::Ema {
                 decay: tm.values[1],

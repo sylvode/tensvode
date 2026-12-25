@@ -638,6 +638,23 @@ impl HybridCpuExecutor {
                             },
                         )?;
                         dec.probs
+                    } else if head.schema == TV_JEV_FORECAST_SCHEMA_V3 {
+                        let v3 = ForecastHeadV3::from_head_bundle(head)?;
+                        let opts: Vec<CandidateBinding> = candidate_embeddings
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, emb)| CandidateBinding {
+                                action_id: format!("cand_{idx}"),
+                                semantic_vector: emb.clone(),
+                                expected_cost: 0.0,
+                                description: Some(format!("cand_{idx}")),
+                            })
+                            .collect();
+                        let open = v3.forecast_open(last_tok, None, &opts, 0.05, None)?;
+                        open.candidates
+                            .into_iter()
+                            .map(|c| c.rank_score as f32)
+                            .collect::<Vec<f32>>()
                     } else {
                         crate::executor::eval_linear_head_bundle(head, last_tok)?
                     };
@@ -697,6 +714,117 @@ impl HybridCpuExecutor {
                     override_applied = applied_tokens > 0;
                     let p_bytes = node_override.map_or(0, NodeOperatorOverride::param_bytes);
                     (h, None, p_bytes)
+                }
+                "CrossModelBridge" | "LowRankBridge" => {
+                    let Some(NodeOperatorOverride::BoundCrossBridge {
+                        bridge,
+                        alignment,
+                        source_contract,
+                        target_contract,
+                        external_source_activation,
+                        ..
+                    }) = node_override
+                    else {
+                        return Err(compose_err(
+                            ComposeErrorCode::BackendCap,
+                            d,
+                            Some(&entry.node_id),
+                            Some(&node.op),
+                            "BoundCrossBridge runtime binding",
+                            "missing BoundCrossBridge runtime binding",
+                            "bind a verified two-input BoundCrossBridge on CPU",
+                        ));
+                    };
+                    if node.inputs.len() != 2 {
+                        return Err(compose_err(
+                            ComposeErrorCode::PortSemantics,
+                            d,
+                            Some(&entry.node_id),
+                            Some("inputs"),
+                            "2 real SSA inputs [target_site, source_site]",
+                            format!("{} input(s)", node.inputs.len()),
+                            "wire both target_site and source_site into CrossModelBridge",
+                        ));
+                    }
+                    if let Some(attr_tgt) = node.attrs.get("target_site")
+                        && attr_tgt != &node.inputs[0]
+                    {
+                        return Err(compose_err(
+                            ComposeErrorCode::PortSemantics,
+                            d,
+                            Some(&entry.node_id),
+                            Some("target_site"),
+                            attr_tgt,
+                            &node.inputs[0],
+                            "CrossModelBridge inputs[0] must match declared target_site",
+                        ));
+                    }
+                    if let Some(attr_src) = node.attrs.get("source_site")
+                        && attr_src != &node.inputs[1]
+                    {
+                        return Err(compose_err(
+                            ComposeErrorCode::PortSemantics,
+                            d,
+                            Some(&entry.node_id),
+                            Some("source_site"),
+                            attr_src,
+                            &node.inputs[1],
+                            "CrossModelBridge inputs[1] must match declared source_site",
+                        ));
+                    }
+                    source_contract.validate()?;
+                    target_contract.validate()?;
+                    alignment.validate_causal()?;
+
+                    let h_target = resolve_activation_input(
+                        &node.inputs[0],
+                        &embedded_tokens,
+                        &value_tensors,
+                        d,
+                        &entry.node_id,
+                    )?;
+                    let h_source_slice: &[f32] = if let Some(t) = value_tensors.get(&node.inputs[1])
+                    {
+                        t.as_slice()
+                    } else if node.inputs[1] == "token_ids" {
+                        &embedded_tokens
+                    } else if let Some(ext) = external_source_activation.as_deref() {
+                        ext
+                    } else {
+                        return Err(compose_err(
+                            ComposeErrorCode::ValueUnknown,
+                            d,
+                            Some(&entry.node_id),
+                            Some(&node.inputs[1]),
+                            "materialized source_site tensor or external_source_activation",
+                            format!("missing source_site activation `{}`", node.inputs[1]),
+                            "provide source_site SSA producer or BoundCrossBridge.external_source_activation",
+                        ));
+                    };
+
+                    if h_target.len() != seq_len * bridge.dst_dim {
+                        return Err(CoreError::InvalidLayout(
+                            "CrossModelBridge target_site activation dimension mismatch",
+                        ));
+                    }
+                    if h_source_slice.len() != seq_len * bridge.src_dim {
+                        return Err(CoreError::InvalidLayout(
+                            "CrossModelBridge source_site activation dimension mismatch",
+                        ));
+                    }
+
+                    let mut bridged = Vec::with_capacity(h_target.len());
+                    for step_idx in 0..seq_len {
+                        let t_row =
+                            &h_target[step_idx * bridge.dst_dim..(step_idx + 1) * bridge.dst_dim];
+                        let s_row = &h_source_slice
+                            [step_idx * bridge.src_dim..(step_idx + 1) * bridge.src_dim];
+                        let y = bridge.forward_aligned_infer(t_row, s_row, alignment)?;
+                        bridged.extend_from_slice(&y);
+                    }
+                    override_applied = true;
+                    let p_bytes = node_override.map_or(0, NodeOperatorOverride::param_bytes);
+                    (bridged, None, p_bytes)
                 }
                 other => {
                     return Err(compose_err(

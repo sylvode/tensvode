@@ -74,9 +74,9 @@ pub use tensvode_metal_kernels::{
 };
 use tensvode_metal_kernels::{
     MetalPsoCache, MetalResidentDecodeSession, ResidentKvFormat, ResidentLayerWeightsRef,
-    ResidentSessionOptions, ResidentTransformerSpec, ResidentWeightPrecision, gpu_matmul_f32,
-    gpu_rmsnorm_f32,
+    ResidentSessionOptions, ResidentTransformerSpec, ResidentWeightPrecision,
 };
+pub use tensvode_metal_kernels::{gpu_matmul_f32, gpu_rmsnorm_f32};
 use tensvode_metal_matmul::metal_reference_matmul_f32;
 use tensvode_metal_planner::select_verified_gemm_pso;
 
