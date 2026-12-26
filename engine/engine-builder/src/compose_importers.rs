@@ -1010,7 +1010,26 @@ pub fn build_graph_spec_for_artifact(
                     state_ids: Vec::new(),
                 });
             } else {
-                let cfg = tensvode_model_jam::JamPredictorConfig::jam_libero_small();
+                let cfg = if let Some(prof) = source
+                    .metadata
+                    .get("profile")
+                    .and_then(|p| tensvode_model_jam::lookup_pinned_jam_profile(p))
+                {
+                    prof.config
+                } else if source.hidden_dim == 768 && source.num_layers == 12 {
+                    tensvode_model_jam::JamPredictorConfig::jam_robotwin_base()
+                } else if source.root_path.is_dir()
+                    && source
+                        .root_path
+                        .join(tensvode_model_jam::PREDICTOR_MANIFEST_FILE)
+                        .is_file()
+                    && let Ok(loaded) =
+                        tensvode_model_jam::JamStandaloneBundle::load_verified(&source.root_path)
+                {
+                    loaded.manifest.config
+                } else {
+                    tensvode_model_jam::JamPredictorConfig::jam_libero_small()
+                };
                 let tensor_specs = tensvode_model_jam::expected_predictor_tensor_specs(&cfg);
                 let mut shared_params = Vec::new();
                 let mut layer_params: Vec<Vec<String>> = vec![Vec::new(); source.num_layers.max(1)];

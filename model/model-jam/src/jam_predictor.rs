@@ -173,32 +173,34 @@ pub struct JamSharedCausalPredictor {
     pub layers: Vec<JamLayerWeights>,
     pub final_norm_w: Vec<f32>,
     pub final_norm_b: Vec<f32>,
-    pub time_net_0_w: Vec<f32>,     // [64, 2]
-    pub time_net_0_b: Vec<f32>,     // [64]
-    pub time_net_2_w: Vec<f32>,     // [384, 64]
-    pub time_net_2_b: Vec<f32>,     // [384]
-    pub rate_0_w: Vec<f32>,         // [1536, 384]
-    pub rate_0_b: Vec<f32>,         // [1536]
-    pub rate_1_w: Vec<f32>,         // [1536]
-    pub rate_1_b: Vec<f32>,         // [1536]
-    pub rate_3_w: Vec<f32>,         // [384, 1536]
-    pub rate_3_b: Vec<f32>,         // [384]
-    pub action_proj_w: Vec<f32>,    // [384, 7]
-    pub action_proj_b: Vec<f32>,    // [384]
-    pub condition_type_w: Vec<f32>, // [2, 384]
+    pub time_net_0_w: Vec<f32>,              // [64, 2]
+    pub time_net_0_b: Vec<f32>,              // [64]
+    pub time_net_2_w: Vec<f32>,              // [384, 64]
+    pub time_net_2_b: Vec<f32>,              // [384]
+    pub rate_0_w: Vec<f32>,                  // [1536, 384]
+    pub rate_0_b: Vec<f32>,                  // [1536]
+    pub rate_1_w: Vec<f32>,                  // [1536]
+    pub rate_1_b: Vec<f32>,                  // [1536]
+    pub rate_3_w: Vec<f32>,                  // [384, 1536]
+    pub rate_3_b: Vec<f32>,                  // [384]
+    pub action_proj_w: Vec<f32>,             // [dim, action_entity_dim]
+    pub action_proj_b: Vec<f32>,             // [dim]
+    pub action_entity_pos: Option<Vec<f32>>, // [num_action_entities, dim] when num_action_entities > 1
+    pub condition_type_w: Vec<f32>,          // [2, dim]
     pub backend: Option<Arc<dyn JamDeviceBackend>>,
 }
 
 impl JamSharedCausalPredictor {
-    /// Binds all 129 tensors strictly from a verified [`JamStandaloneBundle`].
+    /// Binds all predictor tensors (`129` on Small, `244` on RoboTwin-Base) strictly from a verified [`JamStandaloneBundle`].
     pub fn from_bundle(bundle: &JamStandaloneBundle) -> CoreResult<Self> {
-        let cfg = bundle.manifest.config.clone();
+        let cfg = bundle.manifest.config;
         cfg.validate()?;
         let d = cfg.dim;
         let inner = cfg.inner_dim();
         let mlp = cfg.mlp_dim;
         let d_hid = cfg.delta_hidden_dim;
         let act_ent = cfg.action_entity_dim;
+        let num_ent = cfg.num_action_entities();
 
         let mut layers = Vec::with_capacity(cfg.depth);
         for l in 0..cfg.depth {
@@ -307,6 +309,15 @@ impl JamSharedCausalPredictor {
             action_proj_b: bundle
                 .require_tensor("action_conditioner.proj.bias", &[d])?
                 .to_vec(),
+            action_entity_pos: if num_ent > 1 {
+                Some(
+                    bundle
+                        .require_tensor("action_conditioner.entity_position", &[num_ent, d])?
+                        .to_vec(),
+                )
+            } else {
+                None
+            },
             condition_type_w: bundle
                 .require_tensor("condition_type.weight", &[2, d])?
                 .to_vec(),
@@ -384,7 +395,9 @@ impl JamSharedCausalPredictor {
         out
     }
 
-    /// Builds World condition tokens `[B * T, H + 1, D]` and mask `[B * T, H + 1]`.
+    /// Builds World condition tokens `[B * T, H * E + 1, D]` and mask `[B * T, H * E + 1]`
+    /// (`E = num_action_entities` for robot controls: `1` on LIBERO-Small, `2` on RoboTwin-Base;
+    /// `E = 1` for pre-projected PRX tokens).
     #[allow(clippy::type_complexity)]
     pub fn build_world_conditions(
         &self,
@@ -396,7 +409,10 @@ impl JamSharedCausalPredictor {
             .checked_mul(seq_len)
             .ok_or(CoreError::InvalidLayout("B*T overflow"))?;
         let d = self.config.dim;
-        let (horizon, mask, action_time, base_tokens) = match cond {
+        let act_dim = self.config.action_dim;
+        let act_ent = self.config.action_entity_dim;
+        let num_ent = self.config.num_action_entities();
+        let (horizon, cond_entities, mask, action_time, base_tokens) = match cond {
             JamWorldCondition::NormalizedRobotActions {
                 actions,
                 mask,
@@ -406,10 +422,10 @@ impl JamSharedCausalPredictor {
                 let h = *horizon;
                 if !(1..=self.config.action_chunk_size).contains(&h) {
                     return Err(CoreError::InvalidLayout(
-                        "JAM World action horizon H must be in 1..=8",
+                        "JAM World action horizon H exceeds configured action_chunk_size",
                     ));
                 }
-                if actions.len() != bt * h * self.config.action_dim
+                if actions.len() != bt * h * act_dim
                     || mask.len() != bt * h
                     || action_time.len() != bt * h
                 {
@@ -420,24 +436,36 @@ impl JamSharedCausalPredictor {
                 let mut masked_act = vec![0.0_f32; actions.len()];
                 for idx in 0..(bt * h) {
                     if mask[idx] {
-                        let slice = &actions[idx * 7..(idx + 1) * 7];
+                        let slice = &actions[idx * act_dim..(idx + 1) * act_dim];
                         if slice.iter().any(|v| !v.is_finite()) {
                             return Err(CoreError::NumericalFault(
-                                "non-finite valid World 7-DoF action",
+                                "non-finite valid World robot action",
                             ));
                         }
-                        masked_act[idx * 7..(idx + 1) * 7].copy_from_slice(slice);
+                        masked_act[idx * act_dim..(idx + 1) * act_dim].copy_from_slice(slice);
                     }
                 }
-                let proj = self.linear_rows(
+                let mut proj = self.linear_rows(
                     &masked_act,
-                    bt * h,
-                    self.config.action_dim,
+                    bt * h * num_ent,
+                    act_ent,
                     &self.action_proj_w,
                     Some(&self.action_proj_b),
                     d,
                 )?;
-                (h, *mask, *action_time, proj)
+                if let Some(ref ent_pos) = self.action_entity_pos {
+                    for idx in 0..(bt * h) {
+                        for e in 0..num_ent {
+                            let dst =
+                                &mut proj[(idx * num_ent + e) * d..(idx * num_ent + e + 1) * d];
+                            let ep = &ent_pos[e * d..(e + 1) * d];
+                            for c in 0..d {
+                                dst[c] += ep[c];
+                            }
+                        }
+                    }
+                }
+                (h, num_ent, *mask, *action_time, proj)
             }
             JamWorldCondition::RawLiberoRobotActions {
                 raw_actions,
@@ -446,36 +474,47 @@ impl JamSharedCausalPredictor {
                 horizon,
             } => {
                 let bounds = self.action_norm_bounds.as_ref().ok_or(CoreError::Config(
-                    "raw LIBERO control normalization requested, but action_min/action_max are missing from predictor bundle",
+                    "raw control normalization requested, but action_norm_bounds are missing from predictor bundle",
                 ))?;
                 let h = *horizon;
                 if !(1..=self.config.action_chunk_size).contains(&h)
-                    || raw_actions.len() != bt * h * 7
+                    || raw_actions.len() != bt * h * act_dim
                     || mask.len() != bt * h
                     || action_time.len() != bt * h
                 {
                     return Err(CoreError::InvalidLayout(
-                        "JAM raw LIBERO action shape mismatch",
+                        "JAM raw robot action shape mismatch",
                     ));
                 }
-                let mut norm_act = vec![0.0_f32; bt * h * 7];
+                let mut norm_act = vec![0.0_f32; bt * h * act_dim];
                 for idx in 0..(bt * h) {
                     if mask[idx] {
-                        let mut raw7 = [0.0_f32; 7];
-                        raw7.copy_from_slice(&raw_actions[idx * 7..(idx + 1) * 7]);
-                        let n7 = bounds.normalize_raw_control(&raw7)?;
-                        norm_act[idx * 7..(idx + 1) * 7].copy_from_slice(&n7);
+                        let raw_slice = &raw_actions[idx * act_dim..(idx + 1) * act_dim];
+                        let n_vec = bounds.normalize_raw_control_vec(raw_slice, act_dim)?;
+                        norm_act[idx * act_dim..(idx + 1) * act_dim].copy_from_slice(&n_vec);
                     }
                 }
-                let proj = self.linear_rows(
+                let mut proj = self.linear_rows(
                     &norm_act,
-                    bt * h,
-                    7,
+                    bt * h * num_ent,
+                    act_ent,
                     &self.action_proj_w,
                     Some(&self.action_proj_b),
                     d,
                 )?;
-                (h, *mask, *action_time, proj)
+                if let Some(ref ent_pos) = self.action_entity_pos {
+                    for idx in 0..(bt * h) {
+                        for e in 0..num_ent {
+                            let dst =
+                                &mut proj[(idx * num_ent + e) * d..(idx * num_ent + e + 1) * d];
+                            let ep = &ent_pos[e * d..(e + 1) * d];
+                            for c in 0..d {
+                                dst[c] += ep[c];
+                            }
+                        }
+                    }
+                }
+                (h, num_ent, *mask, *action_time, proj)
             }
             JamWorldCondition::PreProjectedTokens384 {
                 tokens,
@@ -505,11 +544,12 @@ impl JamSharedCausalPredictor {
                         masked_tok[idx * d..(idx + 1) * d].copy_from_slice(slice);
                     }
                 }
-                (h, *mask, *action_time, masked_tok)
+                (h, 1_usize, *mask, *action_time, masked_tok)
             }
         };
 
-        let hp1 = horizon + 1;
+        let cond_tokens_per_step = horizon * cond_entities;
+        let hp1 = cond_tokens_per_step + 1;
         let role = &self.condition_type_w[d..2 * d]; // row 1 = outgoing action
         let mut out_tokens = vec![0.0_f32; bt * hp1 * d];
         let mut out_mask = vec![false; bt * hp1];
@@ -538,12 +578,16 @@ impl JamSharedCausalPredictor {
                     self.config.reference_dt
                 };
                 let t_emb = self.encode_time_interval(eff_start, eff_dur);
-                let src = &base_tokens[(row * horizon + s) * d..(row * horizon + s + 1) * d];
-                let dst = &mut out_tokens[(row * hp1 + s) * d..(row * hp1 + s + 1) * d];
-                for c in 0..d {
-                    dst[c] = src[c] + t_emb[c] + role[c];
+                for e in 0..cond_entities {
+                    let slot = s * cond_entities + e;
+                    let src_idx = (row * horizon + s) * cond_entities + e;
+                    let src = &base_tokens[src_idx * d..(src_idx + 1) * d];
+                    let dst = &mut out_tokens[(row * hp1 + slot) * d..(row * hp1 + slot + 1) * d];
+                    for c in 0..d {
+                        dst[c] = src[c] + t_emb[c] + role[c];
+                    }
+                    out_mask[row * hp1 + slot] = m_row[s];
                 }
-                out_mask[row * hp1 + s] = m_row[s];
             }
             any_action_valid[row] = any_valid;
             let plan_dur = if any_valid {
@@ -559,12 +603,12 @@ impl JamSharedCausalPredictor {
                 self.config.reference_dt
             };
             let plan_emb = self.encode_time_interval(0.0, plan_dur);
-            let plan_dst =
-                &mut out_tokens[(row * hp1 + horizon) * d..(row * hp1 + horizon + 1) * d];
+            let plan_dst = &mut out_tokens[(row * hp1 + cond_tokens_per_step) * d
+                ..(row * hp1 + cond_tokens_per_step + 1) * d];
             for c in 0..d {
                 plan_dst[c] = plan_emb[c] + role[c];
             }
-            out_mask[row * hp1 + horizon] = any_valid;
+            out_mask[row * hp1 + cond_tokens_per_step] = any_valid;
 
             if !any_valid {
                 // Upstream empty-chunk fallback: zero all slots, place role-only token at slot 0, set mask[0] = true.

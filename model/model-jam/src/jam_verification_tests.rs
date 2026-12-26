@@ -44,6 +44,7 @@ fn build_compact_test_predictor_bundle(dir: &std::path::Path, seed: u64) -> JamS
         context_length: 4,
         reference_dt: 0.05,
         policy_horizon_seconds: 0.4,
+        transition_loss_reference_dt: 0.05,
         qk_rms_norm_self: true,
         qk_rms_norm_cross: true,
         qk_rms_norm_eps: 1e-6,
@@ -77,6 +78,7 @@ fn build_compact_test_predictor_bundle(dir: &std::path::Path, seed: u64) -> JamS
         source_sha256: "a".repeat(64),
         format_version: 2,
         total_ema_tensors: tensors.len(),
+        profile_spec: None,
         config: cfg,
         action_norm_bounds: None,
         tensors,
@@ -740,4 +742,589 @@ fn real_jam_libero_small_ckpt_and_upstream_pytorch_golden_parity_when_configured
     }
 
     let _ = fs::remove_dir_all(&work);
+}
+
+#[test]
+fn phase2_robotwin_base_schema_bimanual_entities_h24_quantile_cross_profile_and_layers_10_11_lora()
+{
+    use crate::{
+        JamActionNormBounds, PINNED_JAM_ROBOTWIN_CKPT_SHA256,
+        PINNED_JAM_ROBOTWIN_PREDICTOR_CANONICAL_SAFETENSORS_BYTES,
+        PINNED_JAM_ROBOTWIN_PREDICTOR_CANONICAL_SAFETENSORS_SHA256,
+        PINNED_JAM_ROBOTWIN_PREDICTOR_TENSOR_COUNT, PINNED_JAM_ROBOTWIN_PREDICTOR_TOTAL_ELEMENTS,
+        materialize_jam_predictor_from_source_with_profile,
+    };
+
+    // 1. Exact 244-tensor / 155,935,680-element schema for 768-D 12-layer JAM-RoboTwin-Base
+    let base_cfg = JamPredictorConfig::jam_robotwin_base();
+    base_cfg.validate().unwrap();
+    assert_eq!(base_cfg.dim, 768);
+    assert_eq!(base_cfg.depth, 12);
+    assert_eq!(base_cfg.action_dim, 16);
+    assert_eq!(base_cfg.action_entity_dim, 8);
+    assert_eq!(base_cfg.num_action_entities(), 2);
+    assert_eq!(base_cfg.action_chunk_size, 24);
+    assert!((base_cfg.reference_dt - 0.05).abs() < 1e-7);
+    assert!((base_cfg.policy_horizon_seconds - 0.48).abs() < 1e-6);
+    assert!((base_cfg.transition_loss_reference_dt - 0.1).abs() < 1e-7);
+
+    let base_specs = expected_predictor_tensor_specs(&base_cfg);
+    assert_eq!(base_specs.len(), PINNED_JAM_ROBOTWIN_PREDICTOR_TENSOR_COUNT);
+    assert_eq!(base_specs.len(), 244);
+    let base_elems: usize = base_specs
+        .iter()
+        .map(|(_, s)| s.iter().product::<usize>())
+        .sum();
+    assert_eq!(base_elems, PINNED_JAM_ROBOTWIN_PREDICTOR_TOTAL_ELEMENTS);
+    assert_eq!(base_elems, 155_935_680);
+    assert!(
+        base_specs
+            .iter()
+            .any(|(n, s)| n == "action_conditioner.entity_position" && s.as_slice() == [2, 768])
+    );
+
+    // 2. Compact 12-layer bimanual (16-DoF = 2 x 8 entities, H up to 24, quantile bounds) predictor
+    let dir = tmp_test_dir("phase2_bimanual_12l");
+    let cfg = JamPredictorConfig {
+        dim: 16,
+        depth: 12,
+        heads: 2,
+        dim_head: 8,
+        mlp_dim: 32,
+        delta_hidden_dim: 32,
+        action_dim: 16,
+        action_entity_dim: 8,
+        action_chunk_size: 24,
+        context_length: 6,
+        reference_dt: 0.05,
+        policy_horizon_seconds: 0.48,
+        transition_loss_reference_dt: 0.1,
+        qk_rms_norm_self: true,
+        qk_rms_norm_cross: true,
+        qk_rms_norm_eps: 1e-6,
+        layer_norm_eps: 1e-5,
+        physical_time: true,
+    };
+    let specs = expected_predictor_tensor_specs(&cfg);
+    assert_eq!(specs.len(), 244);
+    let mut rng = 0x7680_1212_2416_u64;
+    let mut draw = |scale: f32| -> f32 {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (((rng >> 33) as f32 / (u32::MAX >> 1) as f32) - 1.0) * scale
+    };
+    let tensors: Vec<HeadTensorEntry> = specs
+        .into_iter()
+        .map(|(name, shape)| {
+            let n: usize = shape.iter().product();
+            let values = if name.ends_with(".weight") && name.contains("norm") {
+                (0..n).map(|_| 1.0 + draw(0.05)).collect()
+            } else {
+                (0..n).map(|_| draw(0.18)).collect()
+            };
+            HeadTensorEntry {
+                name,
+                shape,
+                values,
+            }
+        })
+        .collect();
+    let q_bounds = JamActionNormBounds {
+        action_min: vec![-1.0; 16],
+        action_max: vec![1.0; 16],
+        clip: 0.0,
+        eps: 1e-6,
+        mode: Some("quantile".to_string()),
+        action_center: Some(vec![
+            -0.15, -0.11, 0.96, 0.0, 0.0, 0.0, 0.0, 0.5, 0.14, -0.11, 0.96, 0.0, 0.0, 0.0, 0.0, 0.5,
+        ]),
+        action_scale: Some(vec![
+            0.20, 0.20, 0.12, 1.0, 1.0, 1.0, 1.0, -0.5, 0.19, 0.19, 0.14, 1.0, 1.0, 1.0, 1.0, -0.5,
+        ]),
+    };
+    let (st_bytes, idx_entries) = crate::encode_canonical_predictor_safetensors(&tensors).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    let idx_json = serde_json::to_string_pretty(&idx_entries).unwrap();
+    let manifest = crate::JamPredictorManifest {
+        schema: "tv-jam-predictor/v1".into(),
+        profile: "jam-bimanual-12l-unit".into(),
+        upstream_code_repo: "Mengmouxu/JAM".into(),
+        upstream_code_revision: "ac0b960".into(),
+        upstream_weights_repo: "unit".into(),
+        upstream_weights_revision: "unit".into(),
+        source_format_version: 2,
+        source_ckpt_bytes: 2048,
+        source_ckpt_sha256: "c".repeat(64),
+        safetensors_file: "predictor.safetensors".into(),
+        safetensors_bytes: st_bytes.len() as u64,
+        container_sha256: tensvode_model_ir::sha256_hex(&st_bytes),
+        tensor_index_file: "tensor_index.json".into(),
+        tensor_index_sha256: tensvode_model_ir::sha256_hex(idx_json.as_bytes()),
+        tensor_count: idx_entries.len(),
+        total_elements: idx_entries.iter().map(|e| e.elements).sum(),
+        raw_tensor_bytes: idx_entries.iter().map(|e| e.elements * 4).sum(),
+        input_contract: "pre_encoded_state_16".into(),
+        action_norm_bounds: Some(q_bounds.clone()),
+        model_card_url: "https://huggingface.co/Mengmouxu/JAM-RoboTwin-Base".into(),
+        license_attribution: "unit".into(),
+        config: cfg,
+    };
+    fs::write(dir.join("predictor.safetensors"), &st_bytes).unwrap();
+    fs::write(dir.join("tensor_index.json"), idx_json.as_bytes()).unwrap();
+    fs::write(
+        dir.join("predictor.json"),
+        serde_json::to_string_pretty(&manifest).unwrap().as_bytes(),
+    )
+    .unwrap();
+    let bundle = JamStandaloneBundle::load_verified(&dir).unwrap();
+    let pred = Arc::new(JamSharedCausalPredictor::from_bundle(&bundle).unwrap());
+
+    // 3. Verify H = 24 horizon + raw quantile normalization parity + 0.05s vs 0.10s dt sensitivity!
+    let z1: Vec<f32> = (0..16).map(|i| (i as f32 - 7.5) * 0.04).collect();
+    let raw_h24: Vec<f32> = (0..(24 * 16))
+        .map(|i| (((i * 11 + 3) % 19) as f32 - 9.0) * 0.03)
+        .collect();
+    let mut norm_h24 = Vec::with_capacity(24 * 16);
+    for h_i in 0..24 {
+        let nv = q_bounds
+            .normalize_raw_control_vec(&raw_h24[h_i * 16..(h_i + 1) * 16], 16)
+            .unwrap();
+        norm_h24.extend_from_slice(&nv);
+    }
+    let mask_h24 = vec![true; 24];
+    let time_h24_02: Vec<f32> = (1..=24).map(|k| (k as f32) * 0.02).collect();
+    let out_raw = pred
+        .forward_world(
+            &z1,
+            1,
+            1,
+            &[0.0],
+            &[true],
+            &[0],
+            &JamWorldCondition::RawLiberoRobotActions {
+                raw_actions: &raw_h24,
+                mask: &mask_h24,
+                action_time: &time_h24_02,
+                horizon: 24,
+            },
+            None,
+        )
+        .unwrap();
+    let out_norm = pred
+        .forward_world(
+            &z1,
+            1,
+            1,
+            &[0.0],
+            &[true],
+            &[0],
+            &JamWorldCondition::NormalizedRobotActions {
+                actions: &norm_h24,
+                mask: &mask_h24,
+                action_time: &time_h24_02,
+                horizon: 24,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(out_raw.delta, out_norm.delta);
+    // H = 25 (> 24) MUST fail closed!
+    assert!(
+        pred.forward_world(
+            &z1,
+            1,
+            1,
+            &[0.0],
+            &[true],
+            &[0],
+            &JamWorldCondition::NormalizedRobotActions {
+                actions: &[0.0_f32; 25 * 16],
+                mask: &[true; 25],
+                action_time: &(1..=25).map(|k| k as f32 * 0.02).collect::<Vec<_>>(),
+                horizon: 25,
+            },
+            None,
+        )
+        .is_err()
+    );
+    // 0.05s vs 0.10s physical horizon sensitivity check
+    let act_h1 = &norm_h24[..16];
+    let out_005 = pred
+        .forward_world(
+            &z1,
+            1,
+            1,
+            &[0.0],
+            &[true],
+            &[0],
+            &JamWorldCondition::NormalizedRobotActions {
+                actions: act_h1,
+                mask: &[true],
+                action_time: &[0.05],
+                horizon: 1,
+            },
+            None,
+        )
+        .unwrap();
+    let out_010 = pred
+        .forward_world(
+            &z1,
+            1,
+            1,
+            &[0.0],
+            &[true],
+            &[0],
+            &JamWorldCondition::NormalizedRobotActions {
+                actions: act_h1,
+                mask: &[true],
+                action_time: &[0.10],
+                horizon: 1,
+            },
+            None,
+        )
+        .unwrap();
+    assert_ne!(out_005.delta, out_010.delta);
+
+    // 4. S2 layers [10, 11] LoRA + 16-DoF raw quantile backward vs central finite differences (<= 1e-3)!
+    let mut lora_10_11 =
+        JamAttentionLora::try_new_for_predictor(&pred, 4, 8.0, &[10, 11], 9901).unwrap();
+    for sw in lora_10_11.sites.values_mut() {
+        for (i, v) in sw.b_weight.iter_mut().enumerate() {
+            *v = (((i * 7 + 1) % 13) as f32 - 6.0) * 0.02;
+        }
+    }
+    let raw_h2 = &raw_h24[..32];
+    let fwd_l = pred
+        .forward_world(
+            &z1,
+            1,
+            1,
+            &[0.0],
+            &[true],
+            &[0],
+            &JamWorldCondition::RawLiberoRobotActions {
+                raw_actions: raw_h2,
+                mask: &[true, true],
+                action_time: &[0.05, 0.10],
+                horizon: 2,
+            },
+            Some(&lora_10_11),
+        )
+        .unwrap();
+    let d_delta: Vec<f32> = fwd_l.delta.iter().map(|&v| 2.0 * v).collect();
+    let bwd_l = pred
+        .forward_backward_world(
+            &z1,
+            1,
+            1,
+            &[0.0],
+            &[true],
+            &[0],
+            &JamWorldCondition::RawLiberoRobotActions {
+                raw_actions: raw_h2,
+                mask: &[true, true],
+                action_time: &[0.05, 0.10],
+                horizon: 2,
+            },
+            Some(&lora_10_11),
+            &d_delta,
+        )
+        .unwrap();
+    let eps = 2e-3_f32;
+    for coord in [0_usize, 7, 8, 15, 19, 31] {
+        let mut rp = raw_h2.to_vec();
+        let mut rm = raw_h2.to_vec();
+        rp[coord] += eps;
+        rm[coord] -= eps;
+        let lp: f64 = pred
+            .forward_world(
+                &z1,
+                1,
+                1,
+                &[0.0],
+                &[true],
+                &[0],
+                &JamWorldCondition::RawLiberoRobotActions {
+                    raw_actions: &rp,
+                    mask: &[true, true],
+                    action_time: &[0.05, 0.10],
+                    horizon: 2,
+                },
+                Some(&lora_10_11),
+            )
+            .unwrap()
+            .delta
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum();
+        let lm: f64 = pred
+            .forward_world(
+                &z1,
+                1,
+                1,
+                &[0.0],
+                &[true],
+                &[0],
+                &JamWorldCondition::RawLiberoRobotActions {
+                    raw_actions: &rm,
+                    mask: &[true, true],
+                    action_time: &[0.05, 0.10],
+                    horizon: 2,
+                },
+                Some(&lora_10_11),
+            )
+            .unwrap()
+            .delta
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum();
+        let fd = (lp - lm) / (2.0 * f64::from(eps));
+        let ana = f64::from(bwd_l.d_condition_input[coord]);
+        let rel = (ana - fd).abs() / fd.abs().max(ana.abs()).max(1.0);
+        assert!(
+            rel <= 1e-3,
+            "16-DoF raw quantile grad mismatch at {coord}: ana={ana} fd={fd} rel={rel}"
+        );
+    }
+
+    // 5. Cross-profile negative control: 384-D Small bridge mounted on non-384 predictor MUST fail closed!
+    let jev = ForecastHeadV3::try_new(32, 8, 4, TargetEncoderMode::Frozen, 11).unwrap();
+    let obs = ObservationSiteContract::from_runtime_feature_mode(
+        "d".repeat(64),
+        "epilogue.post_mix_norm",
+        32,
+        12,
+        1,
+        "cpu",
+    )
+    .unwrap();
+    let wrong_small_adapters = JamCompositeAdapterWeights::try_new_seeded(8, 4, 4, 22).unwrap();
+    assert!(
+        JamResidualPredictor::try_new(
+            jev.clone(),
+            Arc::clone(&pred),
+            wrong_small_adapters,
+            None,
+            "bad",
+            obs.clone(),
+        )
+        .is_err()
+    );
+    let right_adapters =
+        JamCompositeAdapterWeights::try_new_seeded_with_jam_dim(8, 4, 16, 4, 22).unwrap();
+    assert!(
+        JamResidualPredictor::try_new(jev, Arc::clone(&pred), right_adapters, None, "ok", obs)
+            .is_ok()
+    );
+
+    // 6. Optional real `JAM-RoboTwin-Base` 1.92 GB ckpt + upstream PyTorch golden parity check
+    if let Ok(ckpt_env) = std::env::var("TV_JAM_ROBOTWIN_REAL_CKPT_PATH") {
+        let ckpt_path = PathBuf::from(ckpt_env);
+        assert!(ckpt_path.is_file());
+        let work = tmp_test_dir("real_robotwin_n1_n2");
+        let pred_dir = work.join("jam_robotwin_predictor");
+        // Wrong profile (`jam-libero-small`) MUST fail closed!
+        assert!(
+            materialize_jam_predictor_from_source_with_profile(
+                &ckpt_path,
+                &work.join("bad_prof"),
+                true,
+                true,
+                Some("jam-libero-small"),
+            )
+            .is_err()
+        );
+        let rcpt = materialize_jam_predictor_from_source_with_profile(
+            &ckpt_path,
+            &pred_dir,
+            true,
+            true,
+            Some("jam-robotwin-base"),
+        )
+        .unwrap();
+        assert_eq!(rcpt.profile, "jam-robotwin-base");
+        assert_eq!(rcpt.tensor_count, 244);
+        assert_eq!(rcpt.total_elements, 155_935_680);
+        assert_eq!(
+            rcpt.safetensors_bytes,
+            PINNED_JAM_ROBOTWIN_PREDICTOR_CANONICAL_SAFETENSORS_BYTES
+        );
+        assert_eq!(
+            rcpt.container_sha256,
+            PINNED_JAM_ROBOTWIN_PREDICTOR_CANONICAL_SAFETENSORS_SHA256
+        );
+        assert!(rcpt.matches_canonical_python_container);
+        assert_eq!(rcpt.parent_reads, 0);
+
+        let loaded = JamStandaloneBundle::load_verified(&pred_dir).unwrap();
+        assert_eq!(
+            loaded.manifest.source_ckpt_sha256,
+            PINNED_JAM_ROBOTWIN_CKPT_SHA256
+        );
+        let pred_vec: Vec<HeadTensorEntry> = loaded.tensors.values().cloned().collect();
+        let total_875 = verify_parent_ema_reconstruction(&ckpt_path, &pred_vec, true).unwrap();
+        assert_eq!(total_875, 875);
+
+        if let Ok(golden_path) = std::env::var("TV_JAM_ROBOTWIN_UPSTREAM_GOLDEN_JSON") {
+            let raw_g = fs::read_to_string(&golden_path).unwrap();
+            let g: serde_json::Value = serde_json::from_str(&raw_g).unwrap();
+            let b = g["dims"]["B"].as_u64().unwrap() as usize;
+            let t = g["dims"]["T"].as_u64().unwrap() as usize;
+            let h = g["dims"]["H"].as_u64().unwrap() as usize;
+            let l = g["dims"]["L"].as_u64().unwrap() as usize;
+            let as_f32_vec = |v: &serde_json::Value| -> Vec<f32> {
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_f64().unwrap() as f32)
+                    .collect()
+            };
+            let as_bool_vec = |v: &serde_json::Value| -> Vec<bool> {
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_bool().unwrap())
+                    .collect()
+            };
+            let as_i64_vec = |v: &serde_json::Value| -> Vec<i64> {
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_i64().unwrap())
+                    .collect()
+            };
+
+            let seq = as_f32_vec(&g["seq"]);
+            let st_time = as_f32_vec(&g["state_time"]);
+            let st_valid = as_bool_vec(&g["state_valid"]);
+            let ep_ids = as_i64_vec(&g["episode_ids"]);
+            let raw_act = as_f32_vec(&g["raw_actions"]);
+            let act = as_f32_vec(&g["actions"]);
+            let act_mask = as_bool_vec(&g["action_mask"]);
+            let act_time = as_f32_vec(&g["action_time"]);
+            let txt = as_f32_vec(&g["text_tokens"]);
+            let txt_mask = as_bool_vec(&g["text_mask"]);
+
+            let predictor = JamSharedCausalPredictor::from_bundle(&loaded).unwrap();
+            let w_out = predictor
+                .forward_world(
+                    &seq,
+                    b,
+                    t,
+                    &st_time,
+                    &st_valid,
+                    &ep_ids,
+                    &JamWorldCondition::NormalizedRobotActions {
+                        actions: &act,
+                        mask: &act_mask,
+                        action_time: &act_time,
+                        horizon: h,
+                    },
+                    None,
+                )
+                .unwrap();
+            let w_raw_out = predictor
+                .forward_world(
+                    &seq,
+                    b,
+                    t,
+                    &st_time,
+                    &st_valid,
+                    &ep_ids,
+                    &JamWorldCondition::RawLiberoRobotActions {
+                        raw_actions: &raw_act,
+                        mask: &act_mask,
+                        action_time: &act_time,
+                        horizon: h,
+                    },
+                    None,
+                )
+                .unwrap();
+            let p_out = predictor
+                .forward_policy(
+                    &seq, b, t, &st_time, &st_valid, &ep_ids, &txt, &txt_mask, l, None,
+                )
+                .unwrap();
+
+            let max_diff = |a: &[f32], b_ref: &[f32]| -> f32 {
+                a.iter()
+                    .zip(b_ref.iter())
+                    .map(|(&x, &y)| (x - y).abs())
+                    .fold(0.0_f32, f32::max)
+            };
+            let err_wh = max_diff(&w_out.hidden, &as_f32_vec(&g["world_hidden"]));
+            let err_wd = max_diff(&w_out.delta, &as_f32_vec(&g["world_delta"]));
+            let err_ws = max_diff(&w_out.successor, &as_f32_vec(&g["world_successor"]));
+            let err_raw = max_diff(&w_raw_out.delta, &as_f32_vec(&g["world_delta"]));
+            let err_ph = max_diff(&p_out.hidden, &as_f32_vec(&g["policy_hidden"]));
+            let err_pd = max_diff(&p_out.delta, &as_f32_vec(&g["policy_delta"]));
+            println!(
+                "REAL JAM-RoboTwin-Base PARITY: wh={err_wh:.3e} wd={err_wd:.3e} ws={err_ws:.3e} raw={err_raw:.3e} ph={err_ph:.3e} pd={err_pd:.3e}"
+            );
+            assert!(err_wh <= 1e-5, "world_hidden max_abs {err_wh} > 1e-5");
+            assert!(err_wd <= 1e-5, "world_delta max_abs {err_wd} > 1e-5");
+            assert!(err_ws <= 1e-5, "world_successor max_abs {err_ws} > 1e-5");
+            assert!(
+                err_raw <= 1e-5,
+                "raw quantile world_delta max_abs {err_raw} > 1e-5"
+            );
+            assert!(err_ph <= 1e-5, "policy_hidden max_abs {err_ph} > 1e-5");
+            assert!(err_pd <= 1e-5, "policy_delta max_abs {err_pd} > 1e-5");
+
+            // Check H=24 full chunk parity!
+            let h24 = &g["h24_case"];
+            let w24 = predictor
+                .forward_world(
+                    &as_f32_vec(&h24["seq"]),
+                    1,
+                    4,
+                    &as_f32_vec(&h24["state_time"]),
+                    &as_bool_vec(&h24["state_valid"]),
+                    &as_i64_vec(&h24["episode_ids"]),
+                    &JamWorldCondition::NormalizedRobotActions {
+                        actions: &as_f32_vec(&h24["actions"]),
+                        mask: &as_bool_vec(&h24["action_mask"]),
+                        action_time: &as_f32_vec(&h24["action_time"]),
+                        horizon: 24,
+                    },
+                    None,
+                )
+                .unwrap();
+            let err_wd24 = max_diff(&w24.delta, &as_f32_vec(&h24["world_delta"]));
+            assert!(
+                err_wd24 <= 1e-5,
+                "H=24 world_delta max_abs {err_wd24} > 1e-5"
+            );
+
+            // Check analytical input & 16-DoF action backward against PyTorch autograd!
+            let d_delta: Vec<f32> = w_out.delta.iter().map(|&v| 2.0 * v).collect();
+            let bwd = predictor
+                .forward_backward_world(
+                    &seq,
+                    b,
+                    t,
+                    &st_time,
+                    &st_valid,
+                    &ep_ids,
+                    &JamWorldCondition::NormalizedRobotActions {
+                        actions: &act,
+                        mask: &act_mask,
+                        action_time: &act_time,
+                        horizon: h,
+                    },
+                    None,
+                    &d_delta,
+                )
+                .unwrap();
+            let err_gs = max_diff(&bwd.d_seq, &as_f32_vec(&g["grad_seq"]));
+            let err_ga = max_diff(&bwd.d_condition_input, &as_f32_vec(&g["grad_actions"]));
+            println!("REAL JAM-RoboTwin-Base GRAD PARITY: d_seq={err_gs:.3e} d_act={err_ga:.3e}");
+            assert!(err_gs <= 1e-4, "d_seq max_abs {err_gs} > 1e-4");
+            assert!(err_ga <= 1e-4, "d_actions max_abs {err_ga} > 1e-4");
+        }
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

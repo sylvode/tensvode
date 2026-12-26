@@ -93,6 +93,7 @@ impl GenerationDecisionLease {
 fn backend_expected_hidden_dim(backend: &ServeBackend) -> Option<usize> {
     match backend {
         ServeBackend::Inkling2(engine) => Some(engine.metadata().embedding_length),
+        ServeBackend::Qwen4(engine) => Some(engine.hidden_dim()),
         ServeBackend::TvqPack(pkg) => pkg
             .real_inkling2_engine()
             .map(|ink2| ink2.weights().spec.hidden_size),
@@ -339,6 +340,9 @@ fn extract_forecast_hidden(
                     out.layers_executed,
                     out.loop_passes_executed,
                 )
+            }
+            ServeBackend::Qwen4(engine) => {
+                engine.extract_post_mix_norm_hidden_for_prompt(prompt_text)?
             }
             ServeBackend::Tier0(engine) => {
                 let input_bytes = if prompt_text.is_empty() {

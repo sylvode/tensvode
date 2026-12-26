@@ -106,9 +106,9 @@ impl ObservationSiteContract {
         device: impl Into<String>,
     ) -> CoreResult<Self> {
         let (site_name, norm_stage) = match feature_mode {
-            "causal_full_depth_cpu_post_mix_norm" | "epilogue.post_mix_norm" => {
-                (OBS_SITE_EPILOGUE_POST_MIX_NORM, "post_mix_rmsnorm")
-            }
+            "causal_full_depth_cpu_post_mix_norm"
+            | "epilogue.post_mix_norm"
+            | "qwen4_post_mix_norm" => (OBS_SITE_EPILOGUE_POST_MIX_NORM, "post_mix_rmsnorm"),
             "causal_loop1_gpu" | "loop1.output_norm" => {
                 (OBS_SITE_CAUSAL_LOOP1_GPU, "loop1_output_rmsnorm")
             }

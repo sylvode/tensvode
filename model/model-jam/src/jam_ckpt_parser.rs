@@ -19,9 +19,9 @@ use tensvode_loader_manifest::sha2::{hex_lower, sha256_file};
 use tensvode_model_ir::HeadTensorEntry;
 
 use crate::jam_schema::{
-    JamActionNormBounds, JamPredictorConfig, PINNED_JAM_CKPT_BYTES, PINNED_JAM_CKPT_SHA256,
-    PINNED_JAM_EMA_TOTAL_TENSORS, PINNED_JAM_FORMAT_VERSION, PINNED_JAM_PREDICTOR_TENSOR_COUNT,
-    PINNED_JAM_PREDICTOR_TOTAL_ELEMENTS, expected_predictor_tensor_specs,
+    JamActionNormBounds, JamPredictorConfig, PINNED_JAM_FORMAT_VERSION,
+    PINNED_JAM_ROBOTWIN_ACTION_PREFIX_VERSION, PinnedJamProfileSpec,
+    expected_predictor_tensor_specs, lookup_pinned_jam_profile, lookup_pinned_jam_profile_by_ckpt,
 };
 
 #[derive(Clone, Debug)]
@@ -90,13 +90,17 @@ impl ParsedTorchTensorRef {
     }
 }
 
-/// Summary and tensor descriptors parsed from a `JAM-LIBERO-Small` PyTorch checkpoint.
+/// Summary and tensor descriptors parsed from a JAM (`JAM-LIBERO-Small` or `JAM-RoboTwin-Base`)
+/// PyTorch checkpoint (`jam_format_version == 2`).
 #[derive(Clone, Debug)]
 pub struct ParsedJamCheckpoint {
     pub source_bytes: u64,
     pub source_sha256: String,
     pub archive_prefix: String,
     pub format_version: u32,
+    pub action_prefix_version: Option<u32>,
+    pub detected_profile: Option<&'static PinnedJamProfileSpec>,
+    pub config: JamPredictorConfig,
     pub ema_tensors: BTreeMap<String, ParsedTorchTensorRef>,
     pub action_norm_bounds: Option<JamActionNormBounds>,
 }
@@ -108,6 +112,7 @@ pub struct ExtractedJamPredictorPayload {
     pub source_sha256: String,
     pub format_version: u32,
     pub total_ema_tensors: usize,
+    pub profile_spec: Option<&'static PinnedJamProfileSpec>,
     pub config: JamPredictorConfig,
     pub action_norm_bounds: Option<JamActionNormBounds>,
     pub tensors: Vec<HeadTensorEntry>,
@@ -413,6 +418,32 @@ impl PklVal {
             Self::Int(v) => Some(*v),
             _ => None,
         }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_f64_num(&self) -> Option<f64> {
+        match self {
+            Self::Float(f) => Some(*f),
+            Self::Int(i) => Some(*i as f64),
+            _ => None,
+        }
+    }
+
+    fn dict_get(&self, key: &str) -> Option<&PklVal> {
+        let Self::Dict(entries) = self else {
+            return None;
+        };
+        entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k.as_str() == Some(key))
+            .map(|(_, v)| v)
     }
 
     fn as_usize(&self) -> CoreResult<usize> {
@@ -860,24 +891,280 @@ fn read_f32_tensor_from_zip(
     Ok(vals)
 }
 
+#[derive(Clone, Debug)]
+struct ParsedJamConfigAst {
+    config: JamPredictorConfig,
+    adapter: String,
+    norm_mode: String,
+    norm_clip: f32,
+    norm_eps: f32,
+}
+
+fn extract_predictor_config_from_pkl(
+    cfg_val: &PklVal,
+    action_prefix_version: Option<u32>,
+) -> CoreResult<ParsedJamConfigAst> {
+    let PklVal::Dict(entries) = cfg_val else {
+        return Err(CoreError::ArtifactVerify("`jam_config` must be a dict"));
+    };
+    // Minimal synthetic unit-test checkpoints use `{"architecture": "JAM"}` without nested recipe dicts.
+    if cfg_val.dict_get("model").is_none() && cfg_val.dict_get("predictor").is_none() {
+        let _ = entries;
+        return Ok(ParsedJamConfigAst {
+            config: JamPredictorConfig::jam_libero_small(),
+            adapter: "libero".to_string(),
+            norm_mode: "minmax".to_string(),
+            norm_clip: 5.0,
+            norm_eps: 1e-6,
+        });
+    }
+
+    let model_d = cfg_val
+        .dict_get("model")
+        .ok_or(CoreError::ArtifactVerify("jam_config missing `model`"))?;
+    let pred_d = cfg_val
+        .dict_get("predictor")
+        .ok_or(CoreError::ArtifactVerify("jam_config missing `predictor`"))?;
+    let head_d = cfg_val
+        .dict_get("action_head")
+        .ok_or(CoreError::ArtifactVerify(
+            "jam_config missing `action_head`",
+        ))?;
+    let train_d = cfg_val
+        .dict_get("train")
+        .ok_or(CoreError::ArtifactVerify("jam_config missing `train`"))?;
+    let data_d = cfg_val
+        .dict_get("data")
+        .ok_or(CoreError::ArtifactVerify("jam_config missing `data`"))?;
+    let tloss_d = cfg_val
+        .dict_get("transition_loss")
+        .ok_or(CoreError::ArtifactVerify(
+            "jam_config missing `transition_loss`",
+        ))?;
+
+    if tloss_d.dict_get("type").and_then(PklVal::as_str) != Some("velocity") {
+        return Err(CoreError::ArtifactVerify(
+            "jam_config transition_loss.type must be `velocity`",
+        ));
+    }
+    let transition_loss_ref_dt = tloss_d
+        .dict_get("reference_dt")
+        .and_then(PklVal::as_f64_num)
+        .ok_or(CoreError::ArtifactVerify(
+            "jam_config transition_loss.reference_dt missing",
+        ))? as f32;
+
+    let ref_fps = cfg_val
+        .dict_get("reference_fps")
+        .and_then(PklVal::as_f64_num)
+        .ok_or(CoreError::ArtifactVerify(
+            "jam_config missing `reference_fps`",
+        ))?;
+    if !ref_fps.is_finite() || ref_fps <= 0.0 {
+        return Err(CoreError::NumericalFault(
+            "jam_config reference_fps must be finite and > 0",
+        ));
+    }
+    let reference_dt = (1.0_f64 / ref_fps) as f32;
+
+    let dim = model_d
+        .dict_get("embed_dim")
+        .ok_or(CoreError::ArtifactVerify("missing model.embed_dim"))?
+        .as_usize()?;
+    let action_dim = model_d
+        .dict_get("action_dim")
+        .ok_or(CoreError::ArtifactVerify("missing model.action_dim"))?
+        .as_usize()?;
+    let action_entity_dim = match model_d.dict_get("action_entity_dim") {
+        Some(v) => v.as_usize()?,
+        None => 7,
+    };
+    let depth = pred_d
+        .dict_get("depth")
+        .ok_or(CoreError::ArtifactVerify("missing predictor.depth"))?
+        .as_usize()?;
+    let heads = pred_d
+        .dict_get("heads")
+        .ok_or(CoreError::ArtifactVerify("missing predictor.heads"))?
+        .as_usize()?;
+    let dim_head = pred_d
+        .dict_get("dim_head")
+        .ok_or(CoreError::ArtifactVerify("missing predictor.dim_head"))?
+        .as_usize()?;
+    let mlp_dim = pred_d
+        .dict_get("mlp_dim")
+        .ok_or(CoreError::ArtifactVerify("missing predictor.mlp_dim"))?
+        .as_usize()?;
+    let physical_time = pred_d
+        .dict_get("physical_time")
+        .and_then(PklVal::as_bool)
+        .unwrap_or(false);
+    let qk_rms_norm_self = pred_d
+        .dict_get("qk_rms_norm_self")
+        .and_then(PklVal::as_bool)
+        .unwrap_or(false);
+    let qk_rms_norm_cross = pred_d
+        .dict_get("qk_rms_norm_cross")
+        .and_then(PklVal::as_bool)
+        .unwrap_or(false);
+    let qk_rms_norm_eps = pred_d
+        .dict_get("qk_rms_norm_eps")
+        .and_then(PklVal::as_f64_num)
+        .unwrap_or(1e-6) as f32;
+
+    let action_chunk_size = head_d
+        .dict_get("action_chunk_size")
+        .ok_or(CoreError::ArtifactVerify(
+            "missing action_head.action_chunk_size",
+        ))?
+        .as_usize()?;
+    let context_length = train_d
+        .dict_get("context_length")
+        .ok_or(CoreError::ArtifactVerify("missing train.context_length"))?
+        .as_usize()?;
+
+    let adapter = data_d
+        .dict_get("adapter")
+        .and_then(PklVal::as_str)
+        .ok_or(CoreError::ArtifactVerify("missing data.adapter"))?
+        .to_string();
+    let Some(PklVal::List(sources)) = data_d.dict_get("sources") else {
+        return Err(CoreError::ArtifactVerify("missing data.sources list"));
+    };
+    let src0 = sources
+        .first()
+        .ok_or(CoreError::ArtifactVerify("empty data.sources list"))?;
+    let native_fps = src0
+        .dict_get("native_fps")
+        .and_then(PklVal::as_f64_num)
+        .unwrap_or(20.0);
+    let pred_frame_h = match src0.dict_get("prediction_horizon") {
+        Some(PklVal::None) | None => action_chunk_size,
+        Some(v) => v.as_usize()?,
+    };
+    if !native_fps.is_finite() || native_fps <= 0.0 || pred_frame_h == 0 {
+        return Err(CoreError::InvalidLayout(
+            "invalid source native_fps or prediction_horizon in jam_config",
+        ));
+    }
+    let policy_horizon_seconds = ((pred_frame_h as f64) / native_fps) as f32;
+
+    let norm_d = head_d
+        .dict_get("normalization")
+        .ok_or(CoreError::ArtifactVerify(
+            "missing action_head.normalization",
+        ))?;
+    let norm_mode = norm_d
+        .dict_get("mode")
+        .and_then(PklVal::as_str)
+        .unwrap_or("minmax")
+        .to_string();
+    let norm_clip = norm_d
+        .dict_get("clip")
+        .and_then(PklVal::as_f64_num)
+        .unwrap_or(5.0) as f32;
+    let norm_eps = norm_d
+        .dict_get("eps")
+        .and_then(PklVal::as_f64_num)
+        .unwrap_or(1e-6) as f32;
+
+    if adapter == "robotwin" {
+        if action_prefix_version != Some(PINNED_JAM_ROBOTWIN_ACTION_PREFIX_VERSION)
+            || head_d
+                .dict_get("target_representation")
+                .and_then(PklVal::as_str)
+                != Some("command_delta")
+            || head_d.dict_get("last_action").and_then(PklVal::as_bool) != Some(true)
+            || norm_mode != "quantile"
+            || (action_dim, action_entity_dim) != (16, 8)
+        {
+            return Err(CoreError::ArtifactVerify(
+                "RoboTwin JAM checkpoint violates pinned command_delta / last_action=true / quantile / (16,8) contract",
+            ));
+        }
+    } else if adapter == "libero" {
+        if action_prefix_version.is_some() || (action_dim, action_entity_dim) != (7, 7) {
+            return Err(CoreError::ArtifactVerify(
+                "LIBERO JAM checkpoint violates None action_prefix_version / (7,7) action contract",
+            ));
+        }
+    } else {
+        return Err(CoreError::ArtifactVerify(
+            "unsupported data.adapter in JAM checkpoint (expected `libero` or `robotwin`)",
+        ));
+    }
+
+    let config = JamPredictorConfig {
+        dim,
+        depth,
+        heads,
+        dim_head,
+        mlp_dim,
+        delta_hidden_dim: 4 * dim,
+        action_dim,
+        action_entity_dim,
+        action_chunk_size,
+        context_length,
+        reference_dt,
+        policy_horizon_seconds,
+        transition_loss_reference_dt: transition_loss_ref_dt,
+        qk_rms_norm_self,
+        qk_rms_norm_cross,
+        qk_rms_norm_eps,
+        layer_norm_eps: 1e-5,
+        physical_time,
+    };
+    config.validate()?;
+    Ok(ParsedJamConfigAst {
+        config,
+        adapter,
+        norm_mode,
+        norm_clip,
+        norm_eps,
+    })
+}
+
 /// Strictly inspects and verifies a JAM PyTorch `.ckpt` file (`jam_format_version == 2`,
-/// full-file SHA-256 verification when `require_pinned_digest` is set).
+/// full-file SHA-256 verification against pinned `JAM-LIBERO-Small` or `JAM-RoboTwin-Base`
+/// when `require_pinned_digest` is set).
 pub fn inspect_jam_pytorch_ckpt(
     ckpt_path: &Path,
     require_pinned_digest: bool,
 ) -> CoreResult<ParsedJamCheckpoint> {
+    inspect_jam_pytorch_ckpt_with_profile(ckpt_path, require_pinned_digest, None)
+}
+
+/// Profile-constrained variant of [`inspect_jam_pytorch_ckpt`] failing closed if `expected_profile`
+/// disagrees with the checkpoint's pinned identity or parsed `jam_config`.
+pub fn inspect_jam_pytorch_ckpt_with_profile(
+    ckpt_path: &Path,
+    require_pinned_digest: bool,
+    expected_profile: Option<&str>,
+) -> CoreResult<ParsedJamCheckpoint> {
+    let requested_spec = match expected_profile {
+        Some(p) => Some(lookup_pinned_jam_profile(p).ok_or(CoreError::Config(
+            "unknown JAM `--profile`; expected `jam-libero-small` or `jam-robotwin-base`",
+        ))?),
+        None => None,
+    };
+
     let meta = std::fs::metadata(ckpt_path)
         .map_err(|e| CoreError::IoError(format!("stat {}: {e}", ckpt_path.display())))?;
     let file_len = meta.len();
-    if require_pinned_digest && file_len != PINNED_JAM_CKPT_BYTES {
+    let sha = hex_sha256_file(ckpt_path)?;
+    let detected_profile = lookup_pinned_jam_profile_by_ckpt(file_len, &sha);
+
+    if let Some(req) = requested_spec
+        && require_pinned_digest
+        && (file_len != req.ckpt_bytes || !sha.eq_ignore_ascii_case(req.ckpt_sha256))
+    {
         return Err(CoreError::ArtifactVerify(
-            "JAM model.ckpt byte size mismatch against pinned 792,926,642 B release snapshot",
+            "JAM model.ckpt size/SHA-256 mismatch against requested `--profile`",
         ));
     }
-    let sha = hex_sha256_file(ckpt_path)?;
-    if require_pinned_digest && sha != PINNED_JAM_CKPT_SHA256 {
+    if require_pinned_digest && detected_profile.is_none() {
         return Err(CoreError::ArtifactVerify(
-            "JAM model.ckpt SHA-256 mismatch against pinned release digest",
+            "JAM model.ckpt size/SHA-256 mismatch against pinned JAM-LIBERO-Small / JAM-RoboTwin-Base snapshots",
         ));
     }
 
@@ -934,7 +1221,8 @@ pub fn inspect_jam_pytorch_ckpt(
     };
 
     let mut format_version: Option<u32> = None;
-    let mut has_jam_config = false;
+    let mut action_prefix_version: Option<u32> = None;
+    let mut jam_cfg_val: Option<PklVal> = None;
     let mut ema_entries: Option<Vec<(PklVal, PklVal)>> = None;
     for (k, v) in top_kv {
         match k.as_str() {
@@ -945,9 +1233,17 @@ pub fn inspect_jam_pytorch_ckpt(
                     .ok_or(CoreError::ArtifactCorrupted("invalid jam_format_version"))?;
                 format_version = Some(ver);
             }
+            Some("jam_action_prefix_version") => {
+                if !matches!(v, PklVal::None) {
+                    let ver = v.as_i64().and_then(|n| u32::try_from(n).ok()).ok_or(
+                        CoreError::ArtifactCorrupted("invalid jam_action_prefix_version"),
+                    )?;
+                    action_prefix_version = Some(ver);
+                }
+            }
             Some("jam_config") => {
                 if matches!(v, PklVal::Dict(_)) {
-                    has_jam_config = true;
+                    jam_cfg_val = Some(v);
                 }
             }
             Some("jam_ema_state") => {
@@ -968,17 +1264,35 @@ pub fn inspect_jam_pytorch_ckpt(
             "unsupported `jam_format_version` (expected jam_format_version == 2)",
         ));
     }
-    if !has_jam_config {
+    let raw_cfg = jam_cfg_val.ok_or(CoreError::ArtifactVerify(
+        "checkpoint missing required `jam_config` dictionary",
+    ))?;
+    let parsed_cfg = extract_predictor_config_from_pkl(&raw_cfg, action_prefix_version)?;
+
+    if let Some(req) = requested_spec
+        && parsed_cfg.config != req.config
+    {
         return Err(CoreError::ArtifactVerify(
-            "checkpoint missing required `jam_config` dictionary",
+            "checkpoint `jam_config` architecture does not match requested `--profile`",
         ));
     }
+    if let Some(det) = detected_profile
+        && parsed_cfg.config != det.config
+    {
+        return Err(CoreError::ArtifactVerify(
+            "pinned JAM checkpoint `jam_config` disagrees with pinned profile specification",
+        ));
+    }
+
     let ema_kv = ema_entries.ok_or(CoreError::ArtifactVerify(
         "checkpoint missing required `jam_ema_state` dictionary",
     ))?;
-    if require_pinned_digest && ema_kv.len() != PINNED_JAM_EMA_TOTAL_TENSORS {
+    if require_pinned_digest
+        && let Some(det) = detected_profile
+        && ema_kv.len() != det.ema_total_tensors
+    {
         return Err(CoreError::ArtifactVerify(
-            "pinned JAM-LIBERO-Small checkpoint must contain exact 718 EMA state tensors",
+            "pinned JAM checkpoint EMA tensor count mismatch against profile manifest",
         ));
     }
 
@@ -1004,22 +1318,52 @@ pub fn inspect_jam_pytorch_ckpt(
         }
     }
 
+    let act_dim = parsed_cfg.config.action_dim;
     let action_norm_bounds = match (
         ema_tensors.get("action_head.action_min"),
         ema_tensors.get("action_head.action_max"),
     ) {
-        (Some(min_ref), Some(max_ref)) if min_ref.shape == [7] && max_ref.shape == [7] => {
-            let mn = read_f32_tensor_from_zip(&mut file, file_len, &entries, &prefix, min_ref)?;
-            let mx = read_f32_tensor_from_zip(&mut file, file_len, &entries, &prefix, max_ref)?;
-            let mut action_min = [0.0_f32; 7];
-            let mut action_max = [0.0_f32; 7];
-            action_min.copy_from_slice(&mn);
-            action_max.copy_from_slice(&mx);
+        (Some(min_ref), Some(max_ref))
+            if min_ref.shape == [act_dim] && max_ref.shape == [act_dim] =>
+        {
+            let action_min =
+                read_f32_tensor_from_zip(&mut file, file_len, &entries, &prefix, min_ref)?;
+            let action_max =
+                read_f32_tensor_from_zip(&mut file, file_len, &entries, &prefix, max_ref)?;
+            let (mode, action_center, action_scale) =
+                if matches!(parsed_cfg.norm_mode.as_str(), "quantile" | "mean_std") {
+                    let c_ref = ema_tensors.get("action_head.action_center").ok_or(
+                        CoreError::ArtifactVerify(
+                            "quantile/mean_std JAM checkpoint missing action_head.action_center",
+                        ),
+                    )?;
+                    let s_ref = ema_tensors.get("action_head.action_scale").ok_or(
+                        CoreError::ArtifactVerify(
+                            "quantile/mean_std JAM checkpoint missing action_head.action_scale",
+                        ),
+                    )?;
+                    if c_ref.shape != [act_dim] || s_ref.shape != [act_dim] {
+                        return Err(CoreError::InvalidLayout(
+                            "action_head.action_center/action_scale shape mismatch",
+                        ));
+                    }
+                    let center =
+                        read_f32_tensor_from_zip(&mut file, file_len, &entries, &prefix, c_ref)?;
+                    let scale =
+                        read_f32_tensor_from_zip(&mut file, file_len, &entries, &prefix, s_ref)?;
+                    (Some(parsed_cfg.norm_mode), Some(center), Some(scale))
+                } else {
+                    (None, None, None)
+                };
+            let _ = parsed_cfg.adapter;
             let b = JamActionNormBounds {
                 action_min,
                 action_max,
-                clip: 5.0,
-                eps: 1e-6,
+                clip: parsed_cfg.norm_clip,
+                eps: parsed_cfg.norm_eps,
+                mode,
+                action_center,
+                action_scale,
             };
             b.validate()?;
             Some(b)
@@ -1032,21 +1376,45 @@ pub fn inspect_jam_pytorch_ckpt(
         source_sha256: sha,
         archive_prefix: prefix,
         format_version: ver,
+        action_prefix_version,
+        detected_profile: detected_profile.or(requested_spec),
+        config: parsed_cfg.config,
         ema_tensors,
         action_norm_bounds,
     })
 }
 
-/// Extracts and validates the exact 129 `predictor.*` tensors (`strip_prefix("predictor.")` ONCE,
-/// `39,013,056` FP32 elements) from a JAM PyTorch `.ckpt` file in pure safe Rust (`D04`).
+/// Extracts and validates all `predictor.*` tensors (`strip_prefix("predictor.")` ONCE:
+/// `129` tensors / `39,013,056` elements on `JAM-LIBERO-Small`, `244` tensors / `155,935,680`
+/// elements on `JAM-RoboTwin-Base`) from a JAM PyTorch `.ckpt` file in pure safe Rust (`D04`).
 pub fn extract_jam_predictor_from_ckpt(
     ckpt_path: &Path,
     require_pinned_digest: bool,
     include_action_bounds: bool,
 ) -> CoreResult<ExtractedJamPredictorPayload> {
-    let parsed = inspect_jam_pytorch_ckpt(ckpt_path, require_pinned_digest)?;
-    let cfg = JamPredictorConfig::jam_libero_small();
+    extract_jam_predictor_from_ckpt_with_profile(
+        ckpt_path,
+        require_pinned_digest,
+        include_action_bounds,
+        None,
+    )
+}
+
+/// Profile-constrained variant of [`extract_jam_predictor_from_ckpt`].
+pub fn extract_jam_predictor_from_ckpt_with_profile(
+    ckpt_path: &Path,
+    require_pinned_digest: bool,
+    include_action_bounds: bool,
+    expected_profile: Option<&str>,
+) -> CoreResult<ExtractedJamPredictorPayload> {
+    let parsed =
+        inspect_jam_pytorch_ckpt_with_profile(ckpt_path, require_pinned_digest, expected_profile)?;
+    let cfg = parsed.config;
     let expected_specs = expected_predictor_tensor_specs(&cfg);
+    let expected_total_elems: usize = expected_specs
+        .iter()
+        .map(|(_, s)| s.iter().product::<usize>())
+        .sum();
     let expected_map: BTreeMap<&str, &[usize]> = expected_specs
         .iter()
         .map(|(n, s)| (n.as_str(), s.as_slice()))
@@ -1068,7 +1436,7 @@ pub fn extract_jam_predictor_from_ckpt(
             ));
         }
         let exp_shape = expected_map.get(stripped).ok_or(CoreError::ArtifactVerify(
-            "unexpected `predictor.*` tensor key not in 129-tensor SharedCausalPredictor schema",
+            "unexpected `predictor.*` tensor key not in SharedCausalPredictor schema",
         ))?;
         if tref.shape.as_slice() != *exp_shape {
             return Err(CoreError::InvalidLayout(
@@ -1090,18 +1458,16 @@ pub fn extract_jam_predictor_from_ckpt(
         });
     }
 
-    if tensors.len() != PINNED_JAM_PREDICTOR_TENSOR_COUNT
-        || total_elems != PINNED_JAM_PREDICTOR_TOTAL_ELEMENTS
-    {
+    if tensors.len() != expected_specs.len() || total_elems != expected_total_elems {
         return Err(CoreError::ArtifactVerify(
-            "JAM checkpoint missing required `predictor.*` tensors (expected 129 tensors / 39,013,056 elements)",
+            "JAM checkpoint missing required `predictor.*` tensors for declared profile schema",
         ));
     }
     tensors.sort_by(|a, b| a.name.cmp(&b.name));
 
     let action_norm_bounds = if include_action_bounds {
         Some(parsed.action_norm_bounds.ok_or(CoreError::ArtifactVerify(
-            "requested raw LIBERO action bounds, but `action_head.action_min/action_max` missing from checkpoint",
+            "requested raw action normalization bounds, but `action_head` normalization tensors missing from checkpoint",
         ))?)
     } else {
         parsed.action_norm_bounds
@@ -1112,25 +1478,26 @@ pub fn extract_jam_predictor_from_ckpt(
         source_sha256: parsed.source_sha256,
         format_version: parsed.format_version,
         total_ema_tensors: parsed.ema_tensors.len(),
+        profile_spec: parsed.detected_profile,
         config: cfg,
         action_norm_bounds,
         tensors,
     })
 }
 
-/// Verifies full 718-tensor inverse mapping (`D04` item 5): given the preserved parent `model.ckpt`
-/// (589 non-predictor EMA items + metadata) and a standalone 129-tensor predictor set, verifies the
-/// parent digest, re-maps `name -> predictor.<name>`, and checks every single tensor across all 718
-/// EMA items for exact shape and IEEE-754 byte equality.
+/// Verifies full parent EMA inverse mapping (`D04` item 5): `718` tensors (`589 + 129`) on
+/// `JAM-LIBERO-Small` and `875` tensors (`631 + 244`) on `JAM-RoboTwin-Base`, checking every
+/// predictor tensor for exact shape and IEEE-754 byte equality against `jam_ema_state`.
 pub fn verify_parent_ema_reconstruction(
     parent_ckpt_path: &Path,
     predictor_tensors: &[HeadTensorEntry],
     require_pinned_digest: bool,
 ) -> CoreResult<usize> {
     let parsed = inspect_jam_pytorch_ckpt(parent_ckpt_path, require_pinned_digest)?;
-    if predictor_tensors.len() != PINNED_JAM_PREDICTOR_TENSOR_COUNT {
+    let expected_specs = expected_predictor_tensor_specs(&parsed.config);
+    if predictor_tensors.len() != expected_specs.len() {
         return Err(CoreError::ArtifactVerify(
-            "predictor reconstruction requires exact 129 predictor tensors",
+            "predictor reconstruction tensor count does not match parent checkpoint schema",
         ));
     }
     let non_pred_count = parsed
@@ -1138,9 +1505,12 @@ pub fn verify_parent_ema_reconstruction(
         .keys()
         .filter(|k| !k.starts_with("predictor."))
         .count();
-    if require_pinned_digest && non_pred_count != 589 {
+    if require_pinned_digest
+        && let Some(det) = parsed.detected_profile
+        && non_pred_count != det.non_predictor_ema_tensors()
+    {
         return Err(CoreError::ArtifactVerify(
-            "parent JAM checkpoint missing preserved 589 non-predictor EMA tensors",
+            "parent JAM checkpoint missing preserved non-predictor EMA tensors",
         ));
     }
     let mut file = File::open(parent_ckpt_path)

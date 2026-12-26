@@ -67,9 +67,12 @@ impl ComposeFamilyId {
             "inkling2_varloop" => Self::Inkling2VarLoop,
             "dense_hf" | "qwen2" | "qwen2.5" | "qwen3" | "llama" | "smollm2" => Self::DenseHf,
             "dense_gguf_direct" => Self::DenseGgufDirect,
-            "jam" | "jam_world_predictor" | "jam-libero-small" | "jam_libero_small" => {
-                Self::JamWorldPredictor
-            }
+            "jam"
+            | "jam_world_predictor"
+            | "jam-libero-small"
+            | "jam_libero_small"
+            | "jam-robotwin-base"
+            | "jam_robotwin_base" => Self::JamWorldPredictor,
             "sensenova_loop" => Self::Generic(GenericModelFamily::SenseNovaLoop),
             "gemma3" => Self::Generic(GenericModelFamily::Gemma3),
             "mistral" => Self::Generic(GenericModelFamily::Mistral),

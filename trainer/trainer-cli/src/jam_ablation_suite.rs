@@ -139,8 +139,11 @@ pub fn build_random_jam_predictor(cfg: &JamPredictorConfig, seed: u64) -> JamSha
         });
     }
 
+    let n_ent = cfg.num_action_entities();
+    let action_entity_pos = (n_ent > 1).then(|| vec_init(n_ent * d, 0.05));
+
     JamSharedCausalPredictor {
-        config: cfg.clone(),
+        config: *cfg,
         container_sha256: format!("random_jam_seed_{seed:016x}_{:0>40}", 0),
         action_norm_bounds: None,
         layers,
@@ -158,6 +161,7 @@ pub fn build_random_jam_predictor(cfg: &JamPredictorConfig, seed: u64) -> JamSha
         rate_3_b: vec![0.0; d],
         action_proj_w: vec_init(d * cfg.action_entity_dim, 0.25),
         action_proj_b: vec![0.0; d],
+        action_entity_pos,
         condition_type_w: vec_init(2 * d, 0.05),
         backend: None,
     }
@@ -487,9 +491,10 @@ fn train_composite_quick(
         1,
         "cpu",
     )?;
-    let adapters = JamCompositeAdapterWeights::try_new_seeded(
+    let adapters = JamCompositeAdapterWeights::try_new_seeded_with_jam_dim(
         s0_head.latent_dim,
         s0_head.action_dim,
+        jam.config.dim,
         bridge_rank,
         seed,
     )?;
@@ -889,7 +894,13 @@ pub fn run_jam_jev_ablation_suite(
     let a_model = last_s0_head.ok_or(CoreError::Config("missing Group A model"))?;
     let neg_controls = evaluate_negative_controls(&f_model, &a_model, &blind_wins, &clock)?;
 
-    let descriptions = [
+    let jam_arch_tag = format!(
+        "JAM ({}D/{}L)",
+        pretrained_jam.config.dim, pretrained_jam.config.depth
+    );
+    let desc_d = format!("Pretrained frozen {jam_arch_tag} + trained bridge (S1 pretrained)");
+    let desc_f = format!("Pretrained {jam_arch_tag} + LoRA joint update (S2 pretrained)");
+    let descriptions: [(&str, &str); 6] = [
         ("A", "Repaired JEV v3 linear head (S0 baseline)"),
         (
             "B",
@@ -899,18 +910,12 @@ pub fn run_jam_jev_ablation_suite(
             "C",
             "Same-architecture random frozen JAM + trained bridge (S1 random)",
         ),
-        (
-            "D",
-            "Pretrained frozen JAM-LIBERO-Small + trained bridge (S1 pretrained)",
-        ),
+        ("D", desc_d.as_str()),
         (
             "E",
             "Same-architecture random JAM + LoRA joint update (S2 random)",
         ),
-        (
-            "F",
-            "Pretrained JAM-LIBERO-Small + LoRA joint update (S2 pretrained)",
-        ),
+        ("F", desc_f.as_str()),
     ];
     let a_hits = group_hits.get("A").cloned().unwrap_or_default();
     let mut groups = BTreeMap::new();
@@ -961,7 +966,10 @@ pub fn run_jam_jev_ablation_suite(
         && f_sum.mean_blind_branched_top1 > e_sum.mean_blind_branched_top1;
     let default_enable = real_business_prx_data_used && gain_ok && latency_ok;
     let rationale = if !real_business_prx_data_used {
-        "Deliver JAM as verified optional backend (default OFF): real production PRX counterfactual logs have not yet been evaluated in N5, and full 6-layer 39M JAM carries higher CPU latency than linear JEV.".to_string()
+        format!(
+            "Deliver JAM as verified optional backend (default OFF): real production PRX counterfactual logs have not yet been evaluated in N5, and full {}-layer {}D JAM carries higher CPU latency than linear JEV.",
+            pretrained_jam.config.depth, pretrained_jam.config.dim
+        )
     } else if default_enable {
         "All N5 blind-test gain, random-control superiority, and P95 latency criteria met."
             .to_string()
@@ -1095,8 +1103,10 @@ fn evaluate_negative_controls(
     }
 
     // 3. `wrong_dt`: changing `dt` from `0.05s` to `0.20s` changes JAM World predicted delta!
-    let z_jam = vec![0.15_f32; 384];
-    let act7 = [0.25_f32; 7];
+    let jam_d = f_model.jam.config.dim;
+    let act_d = f_model.jam.config.action_dim;
+    let z_jam = vec![0.15_f32; jam_d];
+    let act_vec = vec![0.25_f32; act_d];
     let m1 = [true];
     let out_dt05 = f_model.jam.forward_world(
         &z_jam,
@@ -1106,7 +1116,7 @@ fn evaluate_negative_controls(
         &[true],
         &[0],
         &JamWorldCondition::NormalizedRobotActions {
-            actions: &act7,
+            actions: &act_vec,
             mask: &m1,
             action_time: &[0.05],
             horizon: 1,
@@ -1121,7 +1131,7 @@ fn evaluate_negative_controls(
         &[true],
         &[0],
         &JamWorldCondition::NormalizedRobotActions {
-            actions: &act7,
+            actions: &act_vec,
             mask: &m1,
             action_time: &[0.20],
             horizon: 1,
@@ -1145,17 +1155,17 @@ fn evaluate_negative_controls(
         &[true],
         &[0],
         &JamWorldCondition::NormalizedRobotActions {
-            actions: &act7,
+            actions: &act_vec,
             mask: &m1,
             action_time: &[0.05],
             horizon: 1,
         },
         None,
     )?;
-    let mut two_z = vec![0.85_f32; 384];
+    let mut two_z = vec![0.85_f32; jam_d];
     two_z.extend_from_slice(&z_jam);
-    let mut two_act = vec![-0.9_f32; 7];
-    two_act.extend_from_slice(&act7);
+    let mut two_act = vec![-0.9_f32; act_d];
+    two_act.extend_from_slice(&act_vec);
     let cross_ep = f_model.jam.forward_world(
         &two_z,
         1,
@@ -1174,7 +1184,7 @@ fn evaluate_negative_controls(
     let cross_ep_diff = single_ep
         .delta
         .iter()
-        .zip(cross_ep.delta[384..768].iter())
+        .zip(cross_ep.delta[jam_d..2 * jam_d].iter())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
 
@@ -1252,6 +1262,7 @@ mod tests {
             context_length: 12,
             reference_dt: 0.05,
             policy_horizon_seconds: 0.4,
+            transition_loss_reference_dt: 0.05,
             qk_rms_norm_self: true,
             qk_rms_norm_cross: true,
             qk_rms_norm_eps: 1e-6,

@@ -16,13 +16,16 @@ use tensvode_model_ir::{
     HeadTensorEntry, TV_JAM_PREDICTOR_SCHEMA_V1, reject_duplicate_json_keys, sha256_hex,
 };
 
-use crate::jam_ckpt_parser::{ExtractedJamPredictorPayload, extract_jam_predictor_from_ckpt};
+use crate::jam_ckpt_parser::{
+    ExtractedJamPredictorPayload, extract_jam_predictor_from_ckpt_with_profile,
+};
 use crate::jam_schema::{
     JAM_LICENSE_NOTE, JAM_MODEL_CARD_URL, JamPredictorConfig, JamPredictorManifest,
     JamTensorIndexEntry, PINNED_JAM_CODE_REPO, PINNED_JAM_CODE_REVISION,
     PINNED_JAM_PREDICTOR_CANONICAL_SAFETENSORS_BYTES,
     PINNED_JAM_PREDICTOR_CANONICAL_SAFETENSORS_SHA256, PINNED_JAM_PROFILE_ID,
-    PINNED_JAM_WEIGHTS_REPO, PINNED_JAM_WEIGHTS_REVISION, expected_predictor_tensor_specs,
+    PINNED_JAM_ROBOTWIN_PROFILE_ID, PINNED_JAM_WEIGHTS_REPO, PINNED_JAM_WEIGHTS_REVISION,
+    expected_predictor_tensor_specs, lookup_pinned_jam_profile,
 };
 
 pub const PREDICTOR_MANIFEST_FILE: &str = "predictor.json";
@@ -190,22 +193,55 @@ pub fn encode_canonical_predictor_safetensors(
 }
 
 /// Transactionally materializes a standalone `tv-jam-predictor/v1` (`jam.predictor`) bundle from
-/// either a raw `JAM-LIBERO-Small` `model.ckpt` file/directory or an already-converted SafeTensors
-/// directory, verifying every tensor before atomically committing `out_dir` (`D04`).
+/// either a raw `JAM-LIBERO-Small` / `JAM-RoboTwin-Base` `model.ckpt` file/directory or an
+/// already-converted SafeTensors directory, verifying every tensor before atomically committing `out_dir`.
 pub fn materialize_jam_predictor_from_source(
     source_path: &Path,
     out_dir: &Path,
     require_pinned_digest: bool,
     require_action_bounds: bool,
 ) -> CoreResult<JamBundleVerifyReceipt> {
+    materialize_jam_predictor_from_source_with_profile(
+        source_path,
+        out_dir,
+        require_pinned_digest,
+        require_action_bounds,
+        None,
+    )
+}
+
+/// Profile-constrained variant of [`materialize_jam_predictor_from_source`].
+pub fn materialize_jam_predictor_from_source_with_profile(
+    source_path: &Path,
+    out_dir: &Path,
+    require_pinned_digest: bool,
+    require_action_bounds: bool,
+    expected_profile: Option<&str>,
+) -> CoreResult<JamBundleVerifyReceipt> {
+    if let Some(p) = expected_profile
+        && lookup_pinned_jam_profile(p).is_none()
+    {
+        return Err(CoreError::Config(
+            "unknown JAM `--profile`; expected `jam-libero-small` or `jam-robotwin-base`",
+        ));
+    }
     if source_path.is_dir() && source_path.join(PREDICTOR_MANIFEST_FILE).is_file() {
         let loaded = JamStandaloneBundle::load_verified(source_path)?;
+        if let Some(req) = expected_profile
+            && !loaded.manifest.profile.eq_ignore_ascii_case(req.trim())
+        {
+            return Err(CoreError::ArtifactVerify(
+                "existing standalone JAM bundle profile disagrees with requested `--profile`",
+            ));
+        }
+        let prof_spec = lookup_pinned_jam_profile(&loaded.manifest.profile);
         let tensors: Vec<HeadTensorEntry> = loaded.tensors.into_values().collect();
         let payload = ExtractedJamPredictorPayload {
             source_bytes: loaded.manifest.source_ckpt_bytes,
             source_sha256: loaded.manifest.source_ckpt_sha256,
             format_version: loaded.manifest.source_format_version,
-            total_ema_tensors: 718,
+            total_ema_tensors: prof_spec.map_or(718, |p| p.ema_total_tensors),
+            profile_spec: prof_spec,
             config: loaded.manifest.config,
             action_norm_bounds: loaded.manifest.action_norm_bounds,
             tensors,
@@ -225,8 +261,12 @@ pub fn materialize_jam_predictor_from_source(
         source_path.to_path_buf()
     };
 
-    let payload =
-        extract_jam_predictor_from_ckpt(&ckpt_file, require_pinned_digest, require_action_bounds)?;
+    let payload = extract_jam_predictor_from_ckpt_with_profile(
+        &ckpt_file,
+        require_pinned_digest,
+        require_action_bounds,
+        expected_profile,
+    )?;
     write_jam_predictor_bundle_atomic(&payload, out_dir, require_pinned_digest)
 }
 
@@ -239,13 +279,27 @@ pub fn write_jam_predictor_bundle_atomic(
 ) -> CoreResult<JamBundleVerifyReceipt> {
     let (st_bytes, index_entries) = encode_canonical_predictor_safetensors(&payload.tensors)?;
     let container_sha256 = sha256_hex(&st_bytes);
-    if require_pinned_digest
-        && (st_bytes.len() as u64 != PINNED_JAM_PREDICTOR_CANONICAL_SAFETENSORS_BYTES
-            || container_sha256 != PINNED_JAM_PREDICTOR_CANONICAL_SAFETENSORS_SHA256)
-    {
-        return Err(CoreError::ArtifactVerify(
-            "emitted predictor.safetensors does not match pinned 156,064,728 B canonical SHA-256",
-        ));
+    let resolved_spec = payload.profile_spec.or_else(|| {
+        if payload.config == JamPredictorConfig::jam_robotwin_base() {
+            lookup_pinned_jam_profile(PINNED_JAM_ROBOTWIN_PROFILE_ID)
+        } else if payload.config == JamPredictorConfig::jam_libero_small() {
+            lookup_pinned_jam_profile(PINNED_JAM_PROFILE_ID)
+        } else {
+            None
+        }
+    });
+
+    if require_pinned_digest {
+        let spec = resolved_spec.ok_or(CoreError::ArtifactVerify(
+            "pinned digest verification requested, but payload does not match any pinned JAM profile",
+        ))?;
+        if st_bytes.len() as u64 != spec.canonical_safetensors_bytes
+            || container_sha256 != spec.canonical_safetensors_sha256
+        {
+            return Err(CoreError::ArtifactVerify(
+                "emitted predictor.safetensors does not match pinned profile canonical byte size / SHA-256",
+            ));
+        }
     }
     let total_elements: usize = index_entries.iter().map(|e| e.elements).sum();
     let raw_tensor_bytes = total_elements * 4;
@@ -253,19 +307,46 @@ pub fn write_jam_predictor_bundle_atomic(
         .map_err(|e| CoreError::IoError(format!("serialize tensor_index.json: {e}")))?;
     let tensor_index_sha256 = sha256_hex(index_json.as_bytes());
 
-    let input_contract = if payload.action_norm_bounds.is_some() {
-        "pre_encoded_state_384 + (normalized_action_7dof | raw_libero_7dof_with_bound_minmax | pre_encoded_text_384)"
+    let d = payload.config.dim;
+    let act_d = payload.config.action_dim;
+    let input_contract = if d == 384 && act_d == 7 {
+        if payload.action_norm_bounds.is_some() {
+            "pre_encoded_state_384 + (normalized_action_7dof | raw_libero_7dof_with_bound_minmax | pre_encoded_text_384)".to_string()
+        } else {
+            "pre_encoded_state_384 + (normalized_action_7dof | pre_encoded_text_384)".to_string()
+        }
+    } else if payload.action_norm_bounds.is_some() {
+        format!(
+            "pre_encoded_state_{d} + (normalized_action_{act_d}dof | raw_robotwin_{act_d}dof_with_bound_quantile | pre_encoded_text_{d})"
+        )
     } else {
-        "pre_encoded_state_384 + (normalized_action_7dof | pre_encoded_text_384)"
+        format!("pre_encoded_state_{d} + (normalized_action_{act_d}dof | pre_encoded_text_{d})")
+    };
+
+    let (profile_id, weights_repo, weights_rev, card_url, lic_note) = match resolved_spec {
+        Some(s) => (
+            s.profile_id,
+            s.weights_repo,
+            s.weights_revision,
+            s.model_card_url,
+            s.license_note,
+        ),
+        None => (
+            PINNED_JAM_PROFILE_ID,
+            PINNED_JAM_WEIGHTS_REPO,
+            PINNED_JAM_WEIGHTS_REVISION,
+            JAM_MODEL_CARD_URL,
+            JAM_LICENSE_NOTE,
+        ),
     };
 
     let manifest = JamPredictorManifest {
         schema: TV_JAM_PREDICTOR_SCHEMA_V1.to_string(),
-        profile: PINNED_JAM_PROFILE_ID.to_string(),
+        profile: profile_id.to_string(),
         upstream_code_repo: PINNED_JAM_CODE_REPO.to_string(),
         upstream_code_revision: PINNED_JAM_CODE_REVISION.to_string(),
-        upstream_weights_repo: PINNED_JAM_WEIGHTS_REPO.to_string(),
-        upstream_weights_revision: PINNED_JAM_WEIGHTS_REVISION.to_string(),
+        upstream_weights_repo: weights_repo.to_string(),
+        upstream_weights_revision: weights_rev.to_string(),
         source_format_version: payload.format_version,
         source_ckpt_bytes: payload.source_bytes,
         source_ckpt_sha256: payload.source_sha256.clone(),
@@ -277,11 +358,11 @@ pub fn write_jam_predictor_bundle_atomic(
         tensor_count: index_entries.len(),
         total_elements,
         raw_tensor_bytes,
-        input_contract: input_contract.to_string(),
+        input_contract,
         action_norm_bounds: payload.action_norm_bounds.clone(),
-        model_card_url: JAM_MODEL_CARD_URL.to_string(),
-        license_attribution: JAM_LICENSE_NOTE.to_string(),
-        config: payload.config.clone(),
+        model_card_url: card_url.to_string(),
+        license_attribution: lic_note.to_string(),
+        config: payload.config,
     };
     manifest.validate()?;
     let manifest_json = serde_json::to_string_pretty(&manifest)
@@ -483,9 +564,17 @@ impl JamStandaloneBundle {
 /// Strictly verifies a standalone `tv-jam-predictor/v1` directory offline (`parent_reads == 0`).
 pub fn verify_jam_predictor_bundle(bundle_dir: &Path) -> CoreResult<JamBundleVerifyReceipt> {
     let loaded = JamStandaloneBundle::load_verified(bundle_dir)?;
-    let matches_canonical = loaded.manifest.safetensors_bytes
-        == PINNED_JAM_PREDICTOR_CANONICAL_SAFETENSORS_BYTES
-        && loaded.manifest.container_sha256 == PINNED_JAM_PREDICTOR_CANONICAL_SAFETENSORS_SHA256;
+    let matches_canonical = match lookup_pinned_jam_profile(&loaded.manifest.profile) {
+        Some(spec) => {
+            loaded.manifest.safetensors_bytes == spec.canonical_safetensors_bytes
+                && loaded.manifest.container_sha256 == spec.canonical_safetensors_sha256
+        }
+        None => {
+            loaded.manifest.safetensors_bytes == PINNED_JAM_PREDICTOR_CANONICAL_SAFETENSORS_BYTES
+                && loaded.manifest.container_sha256
+                    == PINNED_JAM_PREDICTOR_CANONICAL_SAFETENSORS_SHA256
+        }
+    };
     Ok(JamBundleVerifyReceipt {
         schema: loaded.manifest.schema.clone(),
         profile: loaded.manifest.profile.clone(),

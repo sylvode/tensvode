@@ -375,6 +375,11 @@ pub fn compute_jam_frozen_digest(jam: &JamSharedCausalPredictor) -> String {
             }
         }
     }
+    if let Some(ref ent_pos) = jam.action_entity_pos {
+        for &v in ent_pos {
+            raw.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+    }
     for s in [
         jam.final_norm_w.as_slice(),
         jam.final_norm_b.as_slice(),

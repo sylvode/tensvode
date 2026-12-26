@@ -366,6 +366,12 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
         &s0_head.predictor.bias,
     ]);
 
+    let serve_backend_lbl = match idx.family_hint {
+        tensvode_model_ir::ComposeFamilyId::Inkling2Fixed
+        | tensvode_model_ir::ComposeFamilyId::Inkling2VarLoop => "inkling2-gguf",
+        tensvode_model_ir::ComposeFamilyId::Qwen4Production => "qwen4-gguf",
+        _ => "compose",
+    };
     let serve_receipt = tensvode_engine_sdk::compute_model_identity_receipt(
         if is_fixture {
             None
@@ -373,11 +379,17 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
             Some(Path::new(model_arg))
         },
         "compose",
-        "cpu",
+        serve_backend_lbl,
         None,
         None,
     )?;
-    let (obs_feature_mode, obs_layers, obs_passes) = if is_fixture {
+    let (obs_feature_mode, obs_layers, obs_passes) = if let (Some(fm), Some(le), Some(lp)) = (
+        feats.obs_feature_mode.as_deref(),
+        feats.obs_layers_executed,
+        feats.obs_loop_passes_executed,
+    ) {
+        (fm, le, lp)
+    } else if is_fixture {
         ("tier0_final_norm", 1_usize, 1_usize)
     } else {
         match idx.family_hint {
@@ -397,6 +409,9 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
                     .saturating_add(loop_nodes.saturating_mul(loop_passes.saturating_sub(1)));
                 ("epilogue.post_mix_norm", eff_layers, loop_passes)
             }
+            tensvode_model_ir::ComposeFamilyId::Qwen4Production => {
+                ("qwen4_post_mix_norm", idx.num_layers.max(1), 1_usize)
+            }
             _ => ("tier0_final_norm", 1_usize, 1_usize),
         }
     };
@@ -411,9 +426,10 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
     let feat_contract_digest = obs_contract.feature_contract_digest();
     let feat_contract_json = obs_contract.to_json_string();
 
-    let adapters_init = JamCompositeAdapterWeights::try_new_seeded(
+    let adapters_init = JamCompositeAdapterWeights::try_new_seeded_with_jam_dim(
         latent_dim,
         action_dim,
+        jam_arc.config.dim,
         recipe.bridge_rank,
         recipe.seed,
     )?;
@@ -872,8 +888,8 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
     {
         let mut disabled_lora = lora.clone();
         disabled_lora.enabled = false;
-        let z_probe = vec![0.02_f32; 384];
-        let act_probe = [0.05_f32; 7];
+        let z_probe = vec![0.02_f32; composite.jam.config.dim];
+        let act_probe = vec![0.05_f32; composite.jam.config.action_dim];
         let mask_probe = [true];
         let time_probe = [0.05_f32];
         let cond = JamWorldCondition::NormalizedRobotActions {
@@ -910,15 +926,22 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
             "adapters.p_cond".to_string(),
             "adapters.bridge.{u,v,bias,gate}".to_string(),
         ];
+        let base_tensor_cnt = composite.jam.layers.len() * 19
+            + 15
+            + usize::from(composite.jam.action_entity_pos.is_some());
         let mut frozen = vec![
-            "jam.129_base_tensors".to_string(),
+            format!("jam.{base_tensor_cnt}_base_tensors"),
             "jev.state_proj".to_string(),
             "jev.target_encoder".to_string(),
             "jev.linear_predictor".to_string(),
         ];
         if stage == CompositeTrainingStage::S2 {
             whitelist.push("jev.compute_value.{w_value,b_value,w_gain,b_gain}".to_string());
-            whitelist.push("jam.lora.layers_[4,5]".to_string());
+            let layers_tag = composite
+                .lora
+                .as_ref()
+                .map_or_else(|| "last2".to_string(), |l| format!("{:?}", l.target_layers));
+            whitelist.push(format!("jam.lora.layers_{layers_tag}"));
         } else {
             frozen.push("jev.compute_value".to_string());
         }
@@ -1123,10 +1146,18 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
         "head_schema_resolution".into(),
         DocValue::Str("explicit_v3".into()),
     );
-    if let Some(ref r384) = jam_repr_384 {
+    if let Some(ref r_jam) = jam_repr_384 {
         summary.insert(
             "jam_384_effective_rank".into(),
-            DocValue::Float(r384.effective_rank),
+            DocValue::Float(r_jam.effective_rank),
+        );
+        summary.insert(
+            "jam_effective_rank".into(),
+            DocValue::Float(r_jam.effective_rank),
+        );
+        summary.insert(
+            "jam_dim".into(),
+            DocValue::Int(composite.jam.config.dim as i64),
         );
     }
     summary.insert(

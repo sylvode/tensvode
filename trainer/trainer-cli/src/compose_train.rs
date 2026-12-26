@@ -103,6 +103,9 @@ pub struct FeatureSource {
     pub hidden_dim: usize,
     pub fixture_only: bool,
     pub source_family: String,
+    pub obs_feature_mode: Option<String>,
+    pub obs_layers_executed: Option<usize>,
+    pub obs_loop_passes_executed: Option<usize>,
     pub rows: Vec<ExtractedFeatureRow>,
 }
 
@@ -327,6 +330,15 @@ impl FeatureSource {
                 DocValue::Str(self.source_family.clone()),
             );
         }
+        if let Some(ref fm) = self.obs_feature_mode {
+            meta.insert("obs_feature_mode".into(), DocValue::Str(fm.clone()));
+        }
+        if let Some(le) = self.obs_layers_executed {
+            meta.insert("obs_layers_executed".into(), DocValue::Int(le as i64));
+        }
+        if let Some(lp) = self.obs_loop_passes_executed {
+            meta.insert("obs_loop_passes_executed".into(), DocValue::Int(lp as i64));
+        }
         let mut lines = String::new();
         for row in &self.rows {
             let mut m = BTreeMap::new();
@@ -492,6 +504,15 @@ impl FeatureSource {
             .and_then(DocValue::as_str)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let obs_feature_mode = meta
+            .get("obs_feature_mode")
+            .and_then(DocValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let obs_layers_executed = meta.get("obs_layers_executed").and_then(DocValue::as_usize);
+        let obs_loop_passes_executed = meta
+            .get("obs_loop_passes_executed")
+            .and_then(DocValue::as_usize);
         let mut source = Self {
             base_content_sha256: req("base_content_sha256")?,
             graph_semantic_digest: req("graph_semantic_digest")?,
@@ -500,6 +521,9 @@ impl FeatureSource {
             hidden_dim,
             fixture_only,
             source_family,
+            obs_feature_mode,
+            obs_layers_executed,
+            obs_loop_passes_executed,
             rows,
         };
         source.check_rows(false)?;
@@ -686,6 +710,9 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
             hidden_dim: model.config.hidden_dim,
             fixture_only: true,
             source_family: idx.family_hint.as_str().to_string(),
+            obs_feature_mode: Some("tier0_final_norm".to_string()),
+            obs_layers_executed: Some(1),
+            obs_loop_passes_executed: Some(1),
             rows,
         };
         (src, calls, "cpu_fixture".to_string())
@@ -703,6 +730,9 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
             hidden_dim: outcome.hidden_dim,
             fixture_only: false,
             source_family: outcome.source_family,
+            obs_feature_mode: outcome.obs_feature_mode,
+            obs_layers_executed: outcome.obs_layers_executed,
+            obs_loop_passes_executed: outcome.obs_loop_passes_executed,
             rows: outcome.rows,
         };
         (src, outcome.lm_head_gemv_calls, outcome.extraction_backend)

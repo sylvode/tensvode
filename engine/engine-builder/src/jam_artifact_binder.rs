@@ -12,12 +12,12 @@ use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreRe
 use tensvode_loader_manifest::sha2::{Sha256Stream, hex_lower, sha256_file};
 use tensvode_model_ir::{ArtifactTensorInfo, ComposeFamilyId, sha256_hex};
 use tensvode_model_jam::{
-    JAM_LICENSE_NOTE, JAM_MODEL_CARD_URL, JamStandaloneBundle, PINNED_JAM_CKPT_BYTES,
-    PINNED_JAM_CKPT_SHA256, PINNED_JAM_CODE_REPO, PINNED_JAM_CODE_REVISION,
-    PINNED_JAM_FORMAT_VERSION, PINNED_JAM_PREDICTOR_TENSOR_COUNT, PINNED_JAM_PROFILE_ID,
-    PINNED_JAM_WEIGHTS_REPO, PINNED_JAM_WEIGHTS_REVISION, PREDICTOR_MANIFEST_FILE,
-    PREDICTOR_SAFETENSORS_FILE, PREDICTOR_TENSOR_INDEX_FILE, expected_predictor_tensor_specs,
-    inspect_jam_pytorch_ckpt,
+    JAM_LICENSE_NOTE, JAM_MODEL_CARD_URL, JamStandaloneBundle, PINNED_JAM_CODE_REPO,
+    PINNED_JAM_CODE_REVISION, PINNED_JAM_FORMAT_VERSION, PINNED_JAM_PROFILE_ID,
+    PINNED_JAM_PROFILES, PINNED_JAM_WEIGHTS_REPO, PINNED_JAM_WEIGHTS_REVISION,
+    PREDICTOR_MANIFEST_FILE, PREDICTOR_SAFETENSORS_FILE, PREDICTOR_TENSOR_INDEX_FILE,
+    expected_predictor_tensor_specs, inspect_jam_pytorch_ckpt, lookup_pinned_jam_profile,
+    lookup_pinned_jam_profile_by_ckpt,
 };
 
 use crate::artifact_binder::{
@@ -74,7 +74,12 @@ pub fn is_jam_artifact_path(path: &Path) -> bool {
                 let has_rate = entries
                     .iter()
                     .any(|e| e.name == "latent_rate_head.3.weight");
-                if has_act && has_rate && entries.len() == PINNED_JAM_PREDICTOR_TENSOR_COUNT {
+                if has_act
+                    && has_rate
+                    && PINNED_JAM_PROFILES
+                        .iter()
+                        .any(|p| p.predictor_tensor_count == entries.len())
+                {
                     return true;
                 }
             }
@@ -188,7 +193,7 @@ fn inspect_jam_predictor_bundle_dir(
         });
 
     let loaded_res = JamStandaloneBundle::load_verified(dir);
-    let (hidden_dim, num_layers, decl_ctx, bindable) = match loaded_res {
+    let (hidden_dim, num_layers, decl_ctx, loaded_prof, bindable) = match loaded_res {
         Ok(ref bundle) => {
             for entry in &bundle.tensor_index {
                 tensors.push(ArtifactTensorInfo {
@@ -202,12 +207,19 @@ fn inspect_jam_predictor_bundle_dir(
                 Some(bundle.manifest.config.dim),
                 Some(bundle.manifest.config.depth),
                 Some(bundle.manifest.config.context_length),
+                bundle.manifest.profile.clone(),
                 true,
             )
         }
         Err(e) => {
             missing_reasons.push(format!("standalone JAM bundle verification failed: {e}"));
-            (Some(384), Some(6), Some(12), false)
+            (
+                Some(384),
+                Some(6),
+                Some(12),
+                PINNED_JAM_PROFILE_ID.to_string(),
+                false,
+            )
         }
     };
 
@@ -233,7 +245,7 @@ fn inspect_jam_predictor_bundle_dir(
         "artifact_readiness".to_string(),
         readiness.as_str().to_string(),
     );
-    md.insert("profile".to_string(), PINNED_JAM_PROFILE_ID.to_string());
+    md.insert("profile".to_string(), loaded_prof);
     md.insert(
         "runtime_context_budget".to_string(),
         binder.runtime_context_budget.to_string(),
@@ -274,15 +286,19 @@ fn inspect_standalone_jam_safetensors_file(
         .map_err(|e| CoreError::IoError(format!("hash {}: {e}", file.display())))?;
     let hex = hex_lower(&dig);
     let entries = validate_safetensors_shard_strict(file, flen)?;
-    let expected = expected_predictor_tensor_specs(
-        &tensvode_model_jam::JamPredictorConfig::jam_libero_small(),
-    );
     let mut actual_specs: Vec<(String, Vec<usize>)> = entries
         .iter()
         .map(|e| (e.name.clone(), e.dims.clone()))
         .collect();
     actual_specs.sort_by(|a, b| a.0.cmp(&b.0));
-    let exact_129 = actual_specs == expected;
+    let matched_profile = PINNED_JAM_PROFILES
+        .iter()
+        .find(|p| expected_predictor_tensor_specs(&p.config) == actual_specs);
+    let exact_schema = matched_profile.is_some();
+    let cfg_ref = matched_profile.map_or_else(
+        tensvode_model_jam::JamPredictorConfig::jam_libero_small,
+        |p| p.config,
+    );
     let tensors: Vec<ArtifactTensorInfo> = entries
         .iter()
         .map(|e| ArtifactTensorInfo {
@@ -300,19 +316,20 @@ fn inspect_standalone_jam_safetensors_file(
         "single SafeTensors file lacks predictor.json and tensor_index.json bundle metadata"
             .to_string(),
     ];
-    if !exact_129 {
-        missing_items.push("129-tensor-schema-mismatch".to_string());
-        missing_reasons
-            .push("SafeTensors tensor set does not match 129-tensor JAM schema".to_string());
+    if !exact_schema {
+        missing_items.push("jam-tensor-schema-mismatch".to_string());
+        missing_reasons.push(
+            "SafeTensors tensor set does not match any pinned JAM predictor schema".to_string(),
+        );
     }
     let four = FourStateArtifactReadiness {
         cache_ready: false,
         parseable: true,
-        bindable: exact_129,
+        bindable: exact_schema,
         executable: false,
         missing_items,
     };
-    let readiness = if exact_129 {
+    let readiness = if exact_schema {
         ArtifactReadiness::TensorsBound
     } else {
         ArtifactReadiness::MetadataOnly
@@ -323,6 +340,9 @@ fn inspect_standalone_jam_safetensors_file(
         "artifact_readiness".to_string(),
         readiness.as_str().to_string(),
     );
+    if let Some(p) = matched_profile {
+        md.insert("profile".to_string(), p.profile_id.to_string());
+    }
     md.insert(
         "runtime_context_budget".to_string(),
         binder.runtime_context_budget.to_string(),
@@ -335,10 +355,10 @@ fn inspect_standalone_jam_safetensors_file(
         family: ComposeFamilyId::JamWorldPredictor,
         model_name: path_model_name(file, "predictor.safetensors"),
         readiness,
-        hidden_dim: Some(384),
-        num_layers: Some(6),
+        hidden_dim: Some(cfg_ref.dim),
+        num_layers: Some(cfg_ref.depth),
         vocab_size: None,
-        declared_context_len: Some(12),
+        declared_context_len: Some(cfg_ref.context_length),
         runtime_context_budget: binder.runtime_context_budget,
         shard_count: 1,
         shards: vec![BoundShardInfo {
@@ -399,6 +419,15 @@ fn inspect_jam_source_snapshot(
     let mut ckpt_parseable = false;
     let mut ckpt_bindable = false;
     let mut ckpt_digest_ok = false;
+    let mut detected_prof = lookup_pinned_jam_profile(PINNED_JAM_PROFILE_ID);
+    let mut parsed_cfg = tensvode_model_jam::JamPredictorConfig::jam_libero_small();
+    if let Some(dir) = dir_opt
+        && let Ok(raw) = fs::read_to_string(dir.join("config.json"))
+        && raw.contains("\"robotwin\"")
+    {
+        detected_prof = lookup_pinned_jam_profile("jam-robotwin-base");
+        parsed_cfg = tensvode_model_jam::JamPredictorConfig::jam_robotwin_base();
+    }
 
     if ckpt_path.is_file() {
         // D03 / F02: ALWAYS compute full-file SHA-256 on JAM checkpoints (never 192 KiB sampled!).
@@ -407,20 +436,24 @@ fn inspect_jam_source_snapshot(
         let ckpt_hex = hex_lower(&dig);
         agg_entries.push(("model.ckpt".to_string(), flen, ckpt_hex.clone()));
 
-        if flen == PINNED_JAM_CKPT_BYTES && ckpt_hex == PINNED_JAM_CKPT_SHA256 {
+        if let Some(spec) = lookup_pinned_jam_profile_by_ckpt(flen, &ckpt_hex) {
             ckpt_digest_ok = true;
+            detected_prof = Some(spec);
+            parsed_cfg = spec.config;
         } else {
             missing_reasons.push(format!(
-                "model.ckpt failed pinned JAM-LIBERO-Small size/SHA-256 check (got {flen} B sha256={ckpt_hex}, expected {PINNED_JAM_CKPT_BYTES} B sha256={PINNED_JAM_CKPT_SHA256})"
+                "model.ckpt failed pinned JAM-LIBERO-Small / JAM-RoboTwin-Base size/SHA-256 check (got {flen} B sha256={ckpt_hex})"
             ));
         }
 
         match inspect_jam_pytorch_ckpt(&ckpt_path, false) {
             Ok(parsed) => {
+                parsed_cfg = parsed.config;
+                if parsed.detected_profile.is_some() {
+                    detected_prof = parsed.detected_profile;
+                }
                 ckpt_parseable = parsed.format_version == PINNED_JAM_FORMAT_VERSION;
-                let expected = expected_predictor_tensor_specs(
-                    &tensvode_model_jam::JamPredictorConfig::jam_libero_small(),
-                );
+                let expected = expected_predictor_tensor_specs(&parsed_cfg);
                 let mut got = Vec::new();
                 for (k, tref) in &parsed.ema_tensors {
                     if let Some(stripped) = k.strip_prefix("predictor.") {
@@ -438,7 +471,7 @@ fn inspect_jam_source_snapshot(
                 ckpt_bindable = ckpt_parseable && ckpt_digest_ok && got == expected;
                 if !ckpt_bindable {
                     missing_reasons.push(
-                        "JAM model.ckpt predictor tensor closure did not match 129-tensor schema or pinned digest"
+                        "JAM model.ckpt predictor tensor closure did not match profile schema or pinned digest"
                             .to_string(),
                     );
                 }
@@ -500,15 +533,35 @@ fn inspect_jam_source_snapshot(
         ArtifactReadiness::MetadataOnly
     };
 
+    let (prof_id, w_repo, w_rev, card_url, lic_note) = match detected_prof {
+        Some(p) => (
+            p.profile_id,
+            p.weights_repo,
+            p.weights_revision,
+            p.model_card_url,
+            p.license_note,
+        ),
+        None => (
+            PINNED_JAM_PROFILE_ID,
+            PINNED_JAM_WEIGHTS_REPO,
+            PINNED_JAM_WEIGHTS_REVISION,
+            JAM_MODEL_CARD_URL,
+            JAM_LICENSE_NOTE,
+        ),
+    };
     let mut md = BTreeMap::new();
     md.insert("architecture".to_string(), "JAM".to_string());
     md.insert(
         "artifact_readiness".to_string(),
         readiness.as_str().to_string(),
     );
-    md.insert("declared_context_len".to_string(), "12".to_string());
-    md.insert("hidden_dim".to_string(), "384".to_string());
-    md.insert("num_layers".to_string(), "6".to_string());
+    md.insert("profile".to_string(), prof_id.to_string());
+    md.insert(
+        "declared_context_len".to_string(),
+        parsed_cfg.context_length.to_string(),
+    );
+    md.insert("hidden_dim".to_string(), parsed_cfg.dim.to_string());
+    md.insert("num_layers".to_string(), parsed_cfg.depth.to_string());
     md.insert(
         "upstream_code_repo".to_string(),
         PINNED_JAM_CODE_REPO.to_string(),
@@ -517,19 +570,10 @@ fn inspect_jam_source_snapshot(
         "upstream_code_revision".to_string(),
         PINNED_JAM_CODE_REVISION.to_string(),
     );
-    md.insert(
-        "upstream_weights_repo".to_string(),
-        PINNED_JAM_WEIGHTS_REPO.to_string(),
-    );
-    md.insert(
-        "upstream_weights_revision".to_string(),
-        PINNED_JAM_WEIGHTS_REVISION.to_string(),
-    );
-    md.insert("model_card_url".to_string(), JAM_MODEL_CARD_URL.to_string());
-    md.insert(
-        "license_attribution".to_string(),
-        JAM_LICENSE_NOTE.to_string(),
-    );
+    md.insert("upstream_weights_repo".to_string(), w_repo.to_string());
+    md.insert("upstream_weights_revision".to_string(), w_rev.to_string());
+    md.insert("model_card_url".to_string(), card_url.to_string());
+    md.insert("license_attribution".to_string(), lic_note.to_string());
     md.insert(
         "runtime_context_budget".to_string(),
         binder.runtime_context_budget.to_string(),
@@ -544,12 +588,12 @@ fn inspect_jam_source_snapshot(
         root_path: path.to_path_buf(),
         format: "jam_pytorch_ckpt_v2".to_string(),
         family: ComposeFamilyId::JamWorldPredictor,
-        model_name: path_model_name(path, PINNED_JAM_PROFILE_ID),
+        model_name: path_model_name(path, prof_id),
         readiness,
-        hidden_dim: Some(384),
-        num_layers: Some(6),
+        hidden_dim: Some(parsed_cfg.dim),
+        num_layers: Some(parsed_cfg.depth),
         vocab_size: None,
-        declared_context_len: Some(12),
+        declared_context_len: Some(parsed_cfg.context_length),
         runtime_context_budget: binder.runtime_context_budget,
         shard_count: shards.len(),
         shards,

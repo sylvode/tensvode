@@ -190,7 +190,15 @@ pub(super) fn load_serve_backend_and_receipt(
             .to_string();
         (id, ServeBackend::Gemma4(Box::new(engine)))
     } else if is_qwen4exp_gguf(path) {
-        let engine = Qwen4ExpGgufEngine::open(path)?;
+        let wants_jev_tap = opts.jev_head_path.is_some()
+            || std::env::var("TV_JEV_HEAD_PATH")
+                .ok()
+                .is_some_and(|s| !s.trim().is_empty());
+        let engine = if wants_jev_tap {
+            Qwen4ExpGgufEngine::open_for_compose_tap(path)?
+        } else {
+            Qwen4ExpGgufEngine::open(path)?
+        };
         let id = path
             .file_name()
             .and_then(|s| s.to_str())

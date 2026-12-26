@@ -479,7 +479,14 @@ impl JamSharedCausalPredictor {
         let (cond_tokens, cond_mask, horizon_ends, any_act_valid) =
             self.build_world_conditions(b, t, cond)?;
         let hp1 = cond_mask.len() / bt;
-        let horizon = hp1 - 1;
+        let cond_entities = match cond {
+            JamWorldCondition::PreProjectedTokens384 { .. } => 1,
+            JamWorldCondition::NormalizedRobotActions { .. }
+            | JamWorldCondition::RawLiberoRobotActions { .. } => {
+                self.config.num_action_entities().max(1)
+            }
+        };
+        let horizon = (hp1 - 1) / cond_entities;
 
         let mut x = vec![0.0_f32; bt * d];
         for i in 0..bt {
@@ -914,7 +921,10 @@ impl JamSharedCausalPredictor {
         // Propagate `d_cond_tokens` back to condition inputs (`detach_actions = false`!)
         let d_condition_input = match cond {
             JamWorldCondition::NormalizedRobotActions { mask, .. } => {
-                let mut d_act = vec![0.0_f32; bt * horizon * 7];
+                let act_dim = self.config.action_dim;
+                let act_ent = self.config.action_entity_dim;
+                let num_ent = self.config.num_action_entities();
+                let mut d_act = vec![0.0_f32; bt * horizon * act_dim];
                 for row in 0..bt {
                     if !any_act_valid[row] {
                         continue;
@@ -923,13 +933,19 @@ impl JamSharedCausalPredictor {
                         if !mask[row * horizon + s] {
                             continue;
                         }
-                        let dc = &d_cond_tokens[(row * hp1 + s) * d..(row * hp1 + s + 1) * d];
-                        for a_idx in 0..7 {
-                            let mut sum = 0.0_f64;
-                            for o in 0..d {
-                                sum += f64::from(self.action_proj_w[o * 7 + a_idx]) * dc[o];
+                        for e in 0..num_ent {
+                            let slot = s * num_ent + e;
+                            let dc =
+                                &d_cond_tokens[(row * hp1 + slot) * d..(row * hp1 + slot + 1) * d];
+                            for c_idx in 0..act_ent {
+                                let mut sum = 0.0_f64;
+                                for o in 0..d {
+                                    sum +=
+                                        f64::from(self.action_proj_w[o * act_ent + c_idx]) * dc[o];
+                                }
+                                d_act[(row * horizon + s) * act_dim + e * act_ent + c_idx] =
+                                    sum as f32;
                             }
-                            d_act[(row * horizon + s) * 7 + a_idx] = sum as f32;
                         }
                     }
                 }
@@ -937,9 +953,12 @@ impl JamSharedCausalPredictor {
             }
             JamWorldCondition::RawLiberoRobotActions { mask, .. } => {
                 let bounds = self.action_norm_bounds.as_ref().ok_or(CoreError::Config(
-                    "missing action_norm_bounds in raw LIBERO backward",
+                    "missing action_norm_bounds in raw action backward",
                 ))?;
-                let mut d_raw = vec![0.0_f32; bt * horizon * 7];
+                let act_dim = self.config.action_dim;
+                let act_ent = self.config.action_entity_dim;
+                let num_ent = self.config.num_action_entities();
+                let mut d_raw = vec![0.0_f32; bt * horizon * act_dim];
                 for row in 0..bt {
                     if !any_act_valid[row] {
                         continue;
@@ -948,16 +967,21 @@ impl JamSharedCausalPredictor {
                         if !mask[row * horizon + s] {
                             continue;
                         }
-                        let dc = &d_cond_tokens[(row * hp1 + s) * d..(row * hp1 + s + 1) * d];
-                        for a_idx in 0..7 {
-                            let mut sum = 0.0_f64;
-                            for o in 0..d {
-                                sum += f64::from(self.action_proj_w[o * 7 + a_idx]) * dc[o];
+                        for e in 0..num_ent {
+                            let slot = s * num_ent + e;
+                            let dc =
+                                &d_cond_tokens[(row * hp1 + slot) * d..(row * hp1 + slot + 1) * d];
+                            for c_idx in 0..act_ent {
+                                let coord = e * act_ent + c_idx;
+                                let mut sum = 0.0_f64;
+                                for o in 0..d {
+                                    sum +=
+                                        f64::from(self.action_proj_w[o * act_ent + c_idx]) * dc[o];
+                                }
+                                let g_scale = bounds.raw_grad_scale(coord)?;
+                                d_raw[(row * horizon + s) * act_dim + coord] =
+                                    (sum * g_scale) as f32;
                             }
-                            let span = (f64::from(bounds.action_max[a_idx])
-                                - f64::from(bounds.action_min[a_idx]))
-                            .max(f64::from(bounds.eps));
-                            d_raw[(row * horizon + s) * 7 + a_idx] = (sum * (2.0 / span)) as f32;
                         }
                     }
                 }

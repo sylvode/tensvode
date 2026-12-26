@@ -332,8 +332,8 @@ pub fn check_repr_collapse_d16(latents: &[Vec<f32>]) -> CoreResult<ReprCollapseD
     let zero_variance_dims = var.iter().filter(|&&v| v < 1e-10).count();
     let dead_channels = max_abs.iter().filter(|&&m| m < 1e-6).count();
 
-    // Exact centered covariance / sample Gram spectrum (raised budget >= 512 so 384-D JAM runs exact!).
-    let max_gram_dim = n.min(d).max(512);
+    // Exact centered covariance / sample Gram spectrum (raised budget >= 1024 so 384-D & 768-D JAM run exact!).
+    let max_gram_dim = n.min(d).max(1024);
     let max_gram_work = 536_870_912_usize.max(n.saturating_mul(d).saturating_mul(n.min(d)));
     let (_eigs, rank_opt, cov_trace) =
         exact_centered_covariance_spectrum(latents, max_gram_dim, max_gram_work)?;

@@ -85,8 +85,17 @@ impl JamCompositeAdapterWeights {
         bridge_rank: usize,
         seed: u64,
     ) -> CoreResult<Self> {
-        let jam_dim = 384_usize;
-        if jev_latent_dim == 0 || action_dim == 0 || bridge_rank == 0 {
+        Self::try_new_seeded_with_jam_dim(jev_latent_dim, action_dim, 384, bridge_rank, seed)
+    }
+
+    pub fn try_new_seeded_with_jam_dim(
+        jev_latent_dim: usize,
+        action_dim: usize,
+        jam_dim: usize,
+        bridge_rank: usize,
+        seed: u64,
+    ) -> CoreResult<Self> {
+        if jev_latent_dim == 0 || action_dim == 0 || jam_dim == 0 || bridge_rank == 0 {
             return Err(CoreError::InvalidLayout(
                 "JamCompositeAdapterWeights requires positive dimensions",
             ));
@@ -126,7 +135,7 @@ impl JamCompositeAdapterWeights {
     }
 
     pub fn validate(&self) -> CoreResult<()> {
-        if self.jam_dim != 384
+        if self.jam_dim == 0
             || self.jev_latent_dim == 0
             || self.action_dim == 0
             || self.p_in_weight.len() != self.jam_dim * self.jev_latent_dim
@@ -320,9 +329,10 @@ impl JamResidualPredictor {
         if jev_head.latent_dim != adapters.jev_latent_dim
             || jev_head.action_dim != adapters.action_dim
             || jev_head.hidden_dim != feature_contract.hidden_dim
+            || adapters.jam_dim != jam.config.dim
         {
             return Err(CoreError::InvalidLayout(
-                "JamResidualPredictor JEV/adapter/feature_contract dimension mismatch",
+                "JamResidualPredictor JEV/adapter/JAM/feature_contract dimension mismatch (cross-profile 384-D vs 768-D mount rejected)",
             ));
         }
         if let Some(ref l) = lora {

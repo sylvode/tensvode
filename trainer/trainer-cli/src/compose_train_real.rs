@@ -12,8 +12,8 @@ use std::path::Path;
 use tensvode_autodiff_tape::ranking_loss_and_grad;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
-    Inkling2GgufEngine, Inkling2HostTapCollector, SITE_EPILOGUE_POST_MIX_NORM,
-    load_hf_engine_with_any_lora, load_local_model_engine,
+    Inkling2GgufEngine, Qwen4ExpGgufEngine, is_qwen4exp_gguf, load_hf_engine_with_any_lora,
+    load_local_model_engine,
 };
 use tensvode_model_head::{
     BoundedDecisionRequest, JevMoRDecisionHead, NUM_BOUNDED_PREJUDGMENT_QUERIES,
@@ -40,6 +40,9 @@ pub struct RealExtractionOutcome {
     pub source_family: String,
     pub extraction_backend: String,
     pub adapter_content_sha256: Option<String>,
+    pub obs_feature_mode: Option<String>,
+    pub obs_layers_executed: Option<usize>,
+    pub obs_loop_passes_executed: Option<usize>,
 }
 
 /// Computes a deterministic SHA-256 content digest over all files in an adapter directory (`T07`).
@@ -130,19 +133,32 @@ pub fn extract_real_model_features(
             }
             extract_inkling2_features(idx, steps)
         }
+        ComposeFamilyId::Qwen4Production => {
+            if adapter_dir.is_some() {
+                return Err(CoreError::Unsupported(
+                    "compose extract --adapter is not supported for Qwen4 GGUF models yet",
+                ));
+            }
+            extract_qwen4_gguf_features(idx, steps)
+        }
         ComposeFamilyId::DenseHf | ComposeFamilyId::Qwen4Reference => {
-            extract_hf_eval_api_features(idx, steps, adapter_dir)
+            if is_qwen4exp_gguf(&idx.root_path) {
+                extract_qwen4_gguf_features(idx, steps)
+            } else {
+                extract_hf_eval_api_features(idx, steps, adapter_dir)
+            }
         }
         ComposeFamilyId::MicroSecHybrid => Err(CoreError::Config(
             "MicroSecHybrid fixture should use the Tier0 fixture path",
         )),
         _ => {
-            // Attempt generic local engine loading for HF SafeTensors directories or supported GGUFs.
-            if idx.root_path.is_dir() && idx.root_path.join("config.json").is_file() {
+            if is_qwen4exp_gguf(&idx.root_path) {
+                extract_qwen4_gguf_features(idx, steps)
+            } else if idx.root_path.is_dir() && idx.root_path.join("config.json").is_file() {
                 extract_hf_eval_api_features(idx, steps, adapter_dir)
             } else {
                 Err(CoreError::Unsupported(
-                    "compose feature extraction for this model family is not wired yet (supported: Inkling-2 GGUF, DenseHf / HF SafeTensors)",
+                    "compose feature extraction for this model family is not wired yet (supported: Inkling-2 GGUF, Qwen4 GGUF, DenseHf / HF SafeTensors)",
                 ))
             }
         }
@@ -161,55 +177,76 @@ fn extract_inkling2_features(
         ));
     }
     let mut rows = Vec::with_capacity(steps.len());
+    let mut obs_mode = "causal_full_depth_cpu_post_mix_norm";
+    let mut obs_layers = engine.effective_layer_count();
+    let mut obs_passes = engine.metadata().loop_count.max(1);
+    let mut used_gpu = false;
     for rec in steps {
         if rec.prompt_text.is_empty() {
             return Err(CoreError::Config("prompt_text must be non-empty"));
         }
-        let tokens = engine.encode_text(&rec.prompt_text)?;
-        if tokens.is_empty() {
-            return Err(CoreError::Config(
-                "Inkling-2 tokenizer produced zero tokens for prompt_text",
-            ));
-        }
-        let mut session = engine.start_chat_session();
-        let mut collector = Inkling2HostTapCollector::new(
-            Vec::new(),
-            idx.content_sha256.clone(),
-            h_dim
-                .saturating_mul(std::mem::size_of::<f32>())
-                .saturating_mul(tokens.len().max(1) + 4),
-        );
-        let mut last_hidden: Option<Vec<f32>> = None;
-        for (i, tok) in tokens.iter().enumerate() {
-            let is_last = i + 1 == tokens.len();
-            let out = engine.compose_step_token(
-                &mut session,
-                tok.0,
-                is_last,
-                false, // skip_lm_head: zero LM-head GEMV invocations
-                Some(&mut collector),
-            )?;
-            if is_last {
-                last_hidden = out.post_mix_norm;
-            }
-        }
-        let hidden = last_hidden
-            .or_else(|| {
-                collector
-                    .captured()
-                    .iter()
-                    .rev()
-                    .find(|t| t.site.node_id == SITE_EPILOGUE_POST_MIX_NORM)
-                    .map(|t| t.data_f32.clone())
-            })
-            .ok_or(CoreError::InvalidLayout(
-                "Inkling-2 compose_step_token did not produce post_mix_norm",
-            ))?;
-        if hidden.len() != h_dim || !hidden.iter().all(|v| v.is_finite()) {
+        let out = engine.extract_loop1_decision_hidden_with_zone_a(&[], &rec.prompt_text)?;
+        if out.hidden.len() != h_dim || !out.hidden.iter().all(|v| v.is_finite()) {
             return Err(CoreError::InvalidLayout(
-                "Inkling-2 extracted final_hidden has invalid shape or non-finite values",
+                "Inkling-2 extracted decision hidden has invalid shape or non-finite values",
             ));
         }
+        obs_mode = out.feature_mode;
+        obs_layers = out.layers_executed;
+        obs_passes = out.loop_passes_executed as usize;
+        used_gpu = out.used_resident_gpu;
+        rows.push(ExtractedFeatureRow {
+            step_id: rec.step_id.clone(),
+            episode_id: rec.episode_id.clone(),
+            split: rec.split.clone(),
+            chosen_index: rec.chosen_index,
+            candidate_count: rec.candidate_actions.len(),
+            candidate_actions: rec.candidate_actions.clone(),
+            outcome_reward: rec.outcome_reward,
+            hidden: out.hidden,
+            next_state_id: rec.next_state_id.clone(),
+            next_hidden: None,
+        });
+    }
+    Ok(RealExtractionOutcome {
+        hidden_dim: h_dim,
+        rows,
+        lm_head_gemv_calls: 0,
+        source_family: idx.family_hint.as_str().to_string(),
+        extraction_backend: if used_gpu {
+            "inkling2_resident_gpu_loop1".to_string()
+        } else {
+            "inkling2_host_tap".to_string()
+        },
+        adapter_content_sha256: None,
+        obs_feature_mode: Some(obs_mode.to_string()),
+        obs_layers_executed: Some(obs_layers),
+        obs_loop_passes_executed: Some(obs_passes),
+    })
+}
+
+fn extract_qwen4_gguf_features(
+    idx: &ArtifactIndex,
+    steps: &[DecisionStepRecord],
+) -> CoreResult<RealExtractionOutcome> {
+    let engine = Qwen4ExpGgufEngine::open_for_compose_tap(&idx.root_path)?;
+    let h_dim = engine.hidden_dim();
+    if h_dim == 0 || (idx.hidden_dim != 0 && h_dim != idx.hidden_dim) {
+        return Err(CoreError::InvalidLayout(
+            "Qwen4 GGUF hidden_dim mismatch against ArtifactIndex",
+        ));
+    }
+    let mut rows = Vec::with_capacity(steps.len());
+    let mut obs_mode = "qwen4_post_mix_norm";
+    let mut obs_layers = engine.main_layer_count();
+    for rec in steps {
+        if rec.prompt_text.is_empty() {
+            return Err(CoreError::Config("prompt_text must be non-empty"));
+        }
+        let (hidden, _dev, _gpu, fmode, layers_exec, _passes) =
+            engine.extract_post_mix_norm_hidden_for_prompt(&rec.prompt_text)?;
+        obs_mode = fmode;
+        obs_layers = layers_exec;
         rows.push(ExtractedFeatureRow {
             step_id: rec.step_id.clone(),
             episode_id: rec.episode_id.clone(),
@@ -228,8 +265,11 @@ fn extract_inkling2_features(
         rows,
         lm_head_gemv_calls: 0,
         source_family: idx.family_hint.as_str().to_string(),
-        extraction_backend: "inkling2_host_tap".to_string(),
+        extraction_backend: format!("qwen4_gguf_{:?}", engine.memory_mode()).to_ascii_lowercase(),
         adapter_content_sha256: None,
+        obs_feature_mode: Some(obs_mode.to_string()),
+        obs_layers_executed: Some(obs_layers),
+        obs_loop_passes_executed: Some(1),
     })
 }
 
@@ -304,6 +344,9 @@ fn extract_hf_eval_api_features(
         source_family: idx.family_hint.as_str().to_string(),
         extraction_backend,
         adapter_content_sha256,
+        obs_feature_mode: Some("tier0_final_norm".to_string()),
+        obs_layers_executed: Some(1),
+        obs_loop_passes_executed: Some(1),
     })
 }
 

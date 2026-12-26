@@ -23,9 +23,11 @@ use tensvode_model_ir::{
 };
 use tensvode_model_jam::{
     JamExecutionReceipt, JamSharedCausalPredictor, JamStandaloneBundle, JamWorldCondition,
-    PREDICTOR_MANIFEST_FILE, load_composite_release_strict, materialize_jam_predictor_from_source,
-    resolve_composite_release_dir, run_fixed_composite_candidate_probe,
-    verify_jam_predictor_bundle, verify_parent_ema_reconstruction,
+    PINNED_JAM_CODE_REPO, PINNED_JAM_CODE_REVISION, PREDICTOR_MANIFEST_FILE,
+    load_composite_release_strict, lookup_pinned_jam_profile,
+    materialize_jam_predictor_from_source_with_profile, resolve_composite_release_dir,
+    run_fixed_composite_candidate_probe, verify_jam_predictor_bundle,
+    verify_parent_ema_reconstruction,
 };
 
 use crate::component_cli::{flag_val, write_json_file};
@@ -53,8 +55,8 @@ pub struct JamComponentRunFixture {
     /// Optional raw LIBERO 7-DoF World robot actions `[B * T * H * 7]` (requires `action_norm_bounds`).
     #[serde(default)]
     pub raw_actions: Option<Vec<f32>>,
-    /// Optional mutually exclusive PRX 384-D condition tokens `[B * T * H * 384]`.
-    #[serde(default)]
+    /// Optional mutually exclusive PRX `dim`-D condition tokens `[B * T * H * dim]`.
+    #[serde(default, alias = "condition_tokens")]
     pub condition_tokens_384: Option<Vec<f32>>,
     /// World condition mask `[B * T * H]`.
     #[serde(default)]
@@ -109,7 +111,7 @@ pub fn is_jam_component_selector(comp_arg: Option<&str>) -> bool {
     })
 }
 
-/// `tv component materialize --input "$SRC" --component jam.predictor --out "$PRED" [--include-action-bounds] [--allow-unpinned]`
+/// `tv component materialize --input "$SRC" --component jam.predictor --out "$PRED" [--profile <jam-libero-small|jam-robotwin-base>] [--include-action-bounds] [--allow-unpinned]`
 pub fn run_jam_component_materialize(
     args: &[String],
     input: &str,
@@ -119,6 +121,14 @@ pub fn run_jam_component_materialize(
     let out_p = Path::new(out_dir);
     let include_action_bounds = has_flag(args, "--include-action-bounds");
     let require_pinned = !has_flag(args, "--allow-unpinned");
+    let requested_profile = flag_val(args, "--profile");
+    if let Some(p) = requested_profile
+        && lookup_pinned_jam_profile(p).is_none()
+    {
+        return Err(CoreError::Config(
+            "unknown JAM `--profile`; expected `jam-libero-small` or `jam-robotwin-base`",
+        ));
+    }
 
     // Guard output path against input aliasing and non-empty directories BEFORE writing any bytes.
     let input_identity = InputArtifactIdentity::collect(input_path)?;
@@ -135,6 +145,15 @@ pub fn run_jam_component_materialize(
     let env = EnvSnapshot::capture_from_process();
     let (idx, parent_graph) = inspect_model_path(input, &env)?;
     let verified_parent = verify_graph(&parent_graph)?;
+    let attr_weights = idx
+        .metadata
+        .get("profile")
+        .and_then(|p| lookup_pinned_jam_profile(p))
+        .or_else(|| requested_profile.and_then(lookup_pinned_jam_profile))
+        .map_or_else(
+            || "Mengmouxu/JAM-LIBERO-Small@b85d02a585c7e2b1f5acf85c1b42408b9354f490".to_string(),
+            |s| format!("{}@{}", s.weights_repo, s.weights_revision),
+        );
     let cut_spec = CutSpec {
         cut_id: "jam.predictor".to_string(),
         mode: ComponentMode::StandaloneModel,
@@ -148,8 +167,8 @@ pub fn run_jam_component_materialize(
             allow_training: true,
             allow_redistribution: false,
             attribution_chain: vec![
-                "Mengmouxu/JAM-LIBERO-Small@b85d02a585c7e2b1f5acf85c1b42408b9354f490".to_string(),
-                "Mengmouxu/JAM@ac0b960aee6094338eafd2398bc810e922ea742d".to_string(),
+                attr_weights,
+                format!("{PINNED_JAM_CODE_REPO}@{PINNED_JAM_CODE_REVISION}"),
             ],
         },
         parent_reads_observed: 0,
@@ -159,11 +178,12 @@ pub fn run_jam_component_materialize(
     let cut_manifest = ComponentCutValidator::extract_and_validate(&verified_parent, &cut_spec)?;
 
     // Execute pure-Rust atomic decomposition + reload check (`parent_reads == 0`, zero partial bundle on failure).
-    let receipt = materialize_jam_predictor_from_source(
+    let receipt = materialize_jam_predictor_from_source_with_profile(
         input_path,
         out_p,
         require_pinned,
         include_action_bounds,
+        requested_profile,
     )?;
 
     let mut out = BTreeMap::new();
@@ -244,7 +264,7 @@ pub fn run_component_verify(args: &[String]) -> CoreResult<String> {
 
     let receipt = verify_jam_predictor_bundle(dir)?;
     if strict {
-        // Strict verification loads all 129 tensors and binds the full 6-layer predictor offline (`parent_reads == 0`).
+        // Strict verification loads all tensors and binds the full predictor offline (`parent_reads == 0`).
         let loaded = JamStandaloneBundle::load_verified(dir)?;
         if loaded.parent_reads() != 0 {
             return Err(CoreError::ArtifactVerify(
@@ -254,7 +274,7 @@ pub fn run_component_verify(args: &[String]) -> CoreResult<String> {
         let predictor = JamSharedCausalPredictor::from_bundle(&loaded)?;
         // Deterministic minimal self-check forward (`B=1, T=1, H=1`) proving weights are finite and executable.
         let z = vec![0.01_f32; predictor.config.dim];
-        let act = [0.05_f32; 7];
+        let act = vec![0.05_f32; predictor.config.action_dim];
         let mask = [true];
         let atime = [0.05_f32];
         let cond = JamWorldCondition::NormalizedRobotActions {

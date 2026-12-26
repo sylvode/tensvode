@@ -7,10 +7,9 @@ use std::process::Command;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_loader_manifest::sha2::{hex_lower, sha256_file};
 use tensvode_model_jam::{
-    JAM_LICENSE_NOTE, JAM_MODEL_CARD_URL, PINNED_JAM_CKPT_BYTES, PINNED_JAM_CKPT_SHA256,
     PINNED_JAM_CODE_REPO, PINNED_JAM_CODE_REVISION, PINNED_JAM_FORMAT_VERSION,
-    PINNED_JAM_PROFILE_ID, PINNED_JAM_WEIGHTS_REPO, PINNED_JAM_WEIGHTS_REVISION,
-    inspect_jam_pytorch_ckpt,
+    PINNED_JAM_ROBOTWIN_WEIGHTS_REPO, PINNED_JAM_WEIGHTS_REPO, PinnedJamProfileSpec,
+    inspect_jam_pytorch_ckpt, lookup_pinned_jam_profile, lookup_pinned_jam_profile_by_ckpt,
 };
 
 /// Curated model catalog entry supporting short-name `tv pull <alias>`.
@@ -91,7 +90,15 @@ pub const CURATED_MODELS: &[CuratedModelSpec] = &[
         files: &["checkpoint_manifest.json", "config.json", "model.ckpt"],
         approx_gib: 0.74,
         min_ram_gb: 4,
-        summary: "Pinned JAM-LIBERO-Small EMA snapshot (b85d02a, 718 EMA tensors, 39.01M standalone causal predictor)",
+        summary: "Pinned JAM-LIBERO-Small EMA snapshot (b85d02a, 718 EMA tensors, 39.01M 384-D 6-layer standalone causal predictor)",
+    },
+    CuratedModelSpec {
+        alias: "jam-robotwin-base",
+        repo_id: PINNED_JAM_ROBOTWIN_WEIGHTS_REPO,
+        files: &["checkpoint_manifest.json", "config.json", "model.ckpt"],
+        approx_gib: 1.80,
+        min_ram_gb: 6,
+        summary: "Pinned JAM-RoboTwin-Base EMA snapshot (558a7f2, 875 EMA tensors, 155.94M 768-D 12-layer standalone causal predictor)",
     },
 ];
 
@@ -130,13 +137,12 @@ pub fn compute_jam_immutable_cache_slug(
 }
 
 fn is_jam_repo_or_alias(spec: &str) -> bool {
-    let low = spec.trim().to_ascii_lowercase();
-    low == "jam-libero-small" || low == "mengmouxu/jam-libero-small"
+    lookup_pinned_jam_profile(spec).is_some()
 }
 
 /// Inspects a local JAM cache or source directory, verifying `config.json`, `checkpoint_manifest.json`,
-/// and full-file `model.ckpt` size (`792,926,642 B`) + SHA-256 (`86d841...`), and separating
-/// `cache_ready`, `parseable`, `bindable`, and `executable` (`D03`, `F01`).
+/// and full-file `model.ckpt` size + SHA-256 against pinned `JAM-LIBERO-Small` / `JAM-RoboTwin-Base`,
+/// and separating `cache_ready`, `parseable`, `bindable`, and `executable` (`D03`, `F01`).
 pub fn inspect_jam_cache_dir(dir: &Path, cache_key: &str) -> JamCacheReadiness {
     // Check if this is already a materialized standalone `tv-jam-predictor/v1` bundle.
     if dir.join("predictor.json").is_file() {
@@ -202,20 +208,24 @@ pub fn inspect_jam_cache_dir(dir: &Path, cache_key: &str) -> JamCacheReadiness {
         };
     };
     let ckpt_hex = hex_lower(&digest_bytes);
-    let exact_source_ok = ckpt_len == PINNED_JAM_CKPT_BYTES && ckpt_hex == PINNED_JAM_CKPT_SHA256;
+    let matched_profile = lookup_pinned_jam_profile_by_ckpt(ckpt_len, &ckpt_hex);
+    let exact_source_ok = matched_profile.is_some();
     let parsed_ckpt = if exact_source_ok {
         inspect_jam_pytorch_ckpt(&ckpt_path, true).ok()
     } else {
         None
     };
-    let bindable = parsed_ckpt.as_ref().is_some_and(|p| {
-        p.format_version == PINNED_JAM_FORMAT_VERSION
-            && p.ema_tensors
-                .keys()
-                .filter(|k| k.starts_with("predictor."))
-                .count()
-                == 129
-    });
+    let bindable = match (&parsed_ckpt, matched_profile) {
+        (Some(p), Some(spec)) => {
+            p.format_version == spec.format_version
+                && p.ema_tensors
+                    .keys()
+                    .filter(|k| k.starts_with("predictor."))
+                    .count()
+                    == spec.predictor_tensor_count
+        }
+        _ => false,
+    };
     let mut bad = Vec::new();
     if !exact_source_ok {
         bad.push(format!(
@@ -289,12 +299,12 @@ pub fn resolve_model_path(spec: &str) -> PathBuf {
     if direct.exists() {
         return direct;
     }
-    if is_jam_repo_or_alias(spec)
+    if let Some(jam_spec) = lookup_pinned_jam_profile(spec)
         && let Ok(jam_slug) = compute_jam_immutable_cache_slug(
-            PINNED_JAM_WEIGHTS_REPO,
-            PINNED_JAM_WEIGHTS_REVISION,
-            PINNED_JAM_PROFILE_ID,
-            PINNED_JAM_FORMAT_VERSION,
+            jam_spec.weights_repo,
+            jam_spec.weights_revision,
+            jam_spec.profile_id,
+            jam_spec.format_version,
         )
     {
         let jam_dir = models_cache_dir().join(&jam_slug);
@@ -585,8 +595,7 @@ pub fn run_cli_pull_with_options(
     revision: Option<&str>,
     profile: Option<&str>,
 ) -> CoreResult<String> {
-    if is_jam_repo_or_alias(spec)
-        || profile.is_some_and(|p| p.eq_ignore_ascii_case(PINNED_JAM_PROFILE_ID))
+    if is_jam_repo_or_alias(spec) || profile.is_some_and(|p| lookup_pinned_jam_profile(p).is_some())
     {
         return run_cli_pull_jam_pinned(spec, revision, profile);
     }
@@ -706,42 +715,43 @@ fn run_cli_pull_jam_pinned(
     revision: Option<&str>,
     profile: Option<&str>,
 ) -> CoreResult<String> {
-    if !is_jam_repo_or_alias(spec) {
+    let target_spec: &PinnedJamProfileSpec = lookup_pinned_jam_profile(spec).ok_or(
+        CoreError::Config(
+            "JAM `--profile` is only valid for `Mengmouxu/JAM-LIBERO-Small` (`jam-libero-small`) or `Mengmouxu/JAM-RoboTwin-Base` (`jam-robotwin-base`)",
+        ),
+    )?;
+    if let Some(prof) = profile
+        && !prof.trim().eq_ignore_ascii_case(target_spec.profile_id)
+    {
         return Err(CoreError::Config(
-            "profile `jam-libero-small` is only valid for `Mengmouxu/JAM-LIBERO-Small` or `jam-libero-small`",
+            "JAM `--profile` does not match requested JAM repository/alias",
         ));
     }
     let rev = revision
         .map(str::trim)
-        .unwrap_or(PINNED_JAM_WEIGHTS_REVISION);
-    if !rev.eq_ignore_ascii_case(PINNED_JAM_WEIGHTS_REVISION) {
+        .unwrap_or(target_spec.weights_revision);
+    if !rev.eq_ignore_ascii_case(target_spec.weights_revision) {
         return Err(CoreError::Config(
-            "unsupported JAM-LIBERO-Small revision; only pinned revision b85d02a585c7e2b1f5acf85c1b42408b9354f490 is accepted",
-        ));
-    }
-    let prof = profile.map(str::trim).unwrap_or(PINNED_JAM_PROFILE_ID);
-    if !prof.eq_ignore_ascii_case(PINNED_JAM_PROFILE_ID) {
-        return Err(CoreError::Config(
-            "unsupported JAM profile; expected `--profile jam-libero-small`",
+            "unsupported JAM revision; only the pinned 40-hex snapshot revision for the selected JAM profile is accepted",
         ));
     }
     let slug = compute_jam_immutable_cache_slug(
-        PINNED_JAM_WEIGHTS_REPO,
-        PINNED_JAM_WEIGHTS_REVISION,
-        PINNED_JAM_PROFILE_ID,
-        PINNED_JAM_FORMAT_VERSION,
+        target_spec.weights_repo,
+        target_spec.weights_revision,
+        target_spec.profile_id,
+        target_spec.format_version,
     )?;
     let root = models_cache_dir();
     let dest_dir = root.join(&slug);
     std::fs::create_dir_all(&dest_dir).map_err(|e| CoreError::IoError(e.to_string()))?;
 
-    // Check historical config-only legacy cache dir (`mengmouxu-jam-libero-small`) and salvage
-    // non-empty `config.json` if target lacks it, while explicitly logging missing weights (`D03`).
-    let legacy_dir = root.join("mengmouxu-jam-libero-small");
-    if legacy_dir.is_dir() && !dest_dir.join("config.json").is_file() {
-        let leg_cfg = legacy_dir.join("config.json");
-        if leg_cfg.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
-            let _ = std::fs::copy(&leg_cfg, dest_dir.join("config.json"));
+    if target_spec.profile_id == "jam-libero-small" {
+        let legacy_dir = root.join("mengmouxu-jam-libero-small");
+        if legacy_dir.is_dir() && !dest_dir.join("config.json").is_file() {
+            let leg_cfg = legacy_dir.join("config.json");
+            if leg_cfg.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                let _ = std::fs::copy(&leg_cfg, dest_dir.join("config.json"));
+            }
         }
     }
 
@@ -753,7 +763,11 @@ fn run_cli_pull_jam_pinned(
             .sum();
         let gib = (total_cached as f64) / (1024.0 * 1024.0 * 1024.0);
         return Ok(format!(
-            "cache_hit={slug} repo={PINNED_JAM_WEIGHTS_REPO} revision={PINNED_JAM_WEIGHTS_REVISION} profile={PINNED_JAM_PROFILE_ID} format_version={PINNED_JAM_FORMAT_VERSION} files=3 size_gib={gib:.2} cache_ready=true parseable={} bindable={} executable={} path={}",
+            "cache_hit={slug} repo={} revision={} profile={} format_version={} files=3 size_gib={gib:.2} cache_ready=true parseable={} bindable={} executable={} path={}",
+            target_spec.weights_repo,
+            target_spec.weights_revision,
+            target_spec.profile_id,
+            target_spec.format_version,
             check.parseable,
             check.bindable,
             check.executable,
@@ -776,7 +790,7 @@ fn run_cli_pull_jam_pinned(
             !target.is_file()
                 || sha256_file(&target)
                     .map(|(len, dig)| {
-                        len != PINNED_JAM_CKPT_BYTES || hex_lower(&dig) != PINNED_JAM_CKPT_SHA256
+                        len != target_spec.ckpt_bytes || hex_lower(&dig) != target_spec.ckpt_sha256
                     })
                     .unwrap_or(true)
         } else {
@@ -787,10 +801,12 @@ fn run_cli_pull_jam_pinned(
                 let _ = std::fs::remove_file(&target);
             }
             let url = format!(
-                "{base_url}/{PINNED_JAM_WEIGHTS_REPO}/resolve/{PINNED_JAM_WEIGHTS_REVISION}/{rel_file}"
+                "{base_url}/{}/resolve/{}/{rel_file}",
+                target_spec.weights_repo, target_spec.weights_revision
             );
             eprintln!(
-                "[tv pull] {PINNED_JAM_WEIGHTS_REPO}@{PINNED_JAM_WEIGHTS_REVISION} -> {rel_file}"
+                "[tv pull] {}@{} -> {rel_file}",
+                target_spec.weights_repo, target_spec.weights_revision
             );
             let _ = download_resumable_file(&url, &target)?;
         }
@@ -799,7 +815,7 @@ fn run_cli_pull_jam_pinned(
     let post = inspect_jam_cache_dir(&dest_dir, &slug);
     if !post.cache_ready || !post.bindable {
         return Err(CoreError::ArtifactVerify(
-            "pulled JAM-LIBERO-Small failed full-file 792,926,642 B / SHA-256 or 129-tensor binding check",
+            "pulled JAM snapshot failed full-file byte/SHA-256 or predictor tensor binding check",
         ));
     }
     let total_bytes: u64 = files
@@ -807,18 +823,34 @@ fn run_cli_pull_jam_pinned(
         .filter_map(|rel| dest_dir.join(rel).metadata().ok().map(|m| m.len()))
         .sum();
     let prov = format!(
-        "{{\n  \"cache_key\": \"{slug}\",\n  \"upstream_code_repo\": \"{PINNED_JAM_CODE_REPO}\",\n  \"upstream_code_revision\": \"{PINNED_JAM_CODE_REVISION}\",\n  \"upstream_weights_repo\": \"{PINNED_JAM_WEIGHTS_REPO}\",\n  \"upstream_weights_revision\": \"{PINNED_JAM_WEIGHTS_REVISION}\",\n  \"profile\": \"{PINNED_JAM_PROFILE_ID}\",\n  \"format_version\": {PINNED_JAM_FORMAT_VERSION},\n  \"ckpt_bytes\": {PINNED_JAM_CKPT_BYTES},\n  \"ckpt_sha256\": \"{PINNED_JAM_CKPT_SHA256}\",\n  \"model_card_url\": \"{JAM_MODEL_CARD_URL}\",\n  \"license_attribution\": \"{JAM_LICENSE_NOTE}\"\n}}\n"
+        "{{\n  \"cache_key\": \"{slug}\",\n  \"upstream_code_repo\": \"{PINNED_JAM_CODE_REPO}\",\n  \"upstream_code_revision\": \"{PINNED_JAM_CODE_REVISION}\",\n  \"upstream_weights_repo\": \"{}\",\n  \"upstream_weights_revision\": \"{}\",\n  \"profile\": \"{}\",\n  \"format_version\": {},\n  \"ckpt_bytes\": {},\n  \"ckpt_sha256\": \"{}\",\n  \"model_card_url\": \"{}\",\n  \"license_attribution\": \"{}\"\n}}\n",
+        target_spec.weights_repo,
+        target_spec.weights_revision,
+        target_spec.profile_id,
+        target_spec.format_version,
+        target_spec.ckpt_bytes,
+        target_spec.ckpt_sha256,
+        target_spec.model_card_url,
+        target_spec.license_note
     );
     let _ = std::fs::write(dest_dir.join("jam_source_provenance.json"), prov);
     let manifest_body = format!(
-        "slug={slug}\nrepo={PINNED_JAM_WEIGHTS_REPO}\nrevision={PINNED_JAM_WEIGHTS_REVISION}\nprofile={PINNED_JAM_PROFILE_ID}\nformat_version={PINNED_JAM_FORMAT_VERSION}\nfiles={}\ntotal_bytes={total_bytes}\nckpt_sha256={PINNED_JAM_CKPT_SHA256}\n",
-        files.join(",")
+        "slug={slug}\nrepo={}\nrevision={}\nprofile={}\nformat_version={}\nfiles={}\ntotal_bytes={total_bytes}\nckpt_sha256={}\n",
+        target_spec.weights_repo,
+        target_spec.weights_revision,
+        target_spec.profile_id,
+        target_spec.format_version,
+        files.join(","),
+        target_spec.ckpt_sha256
     );
     let _ = std::fs::write(dest_dir.join("tensvode-pull.meta"), manifest_body);
 
     let gib = (total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
     Ok(format!(
-        "pulled={slug} repo={PINNED_JAM_WEIGHTS_REPO} revision={PINNED_JAM_WEIGHTS_REVISION} profile={PINNED_JAM_PROFILE_ID} format_version={PINNED_JAM_FORMAT_VERSION} files=3 size_gib={gib:.2} cache_ready=true parseable={} bindable={} executable={} path={}",
+        "pulled={slug} repo={} revision={} profile={} format_version={PINNED_JAM_FORMAT_VERSION} files=3 size_gib={gib:.2} cache_ready=true parseable={} bindable={} executable={} path={}",
+        target_spec.weights_repo,
+        target_spec.weights_revision,
+        target_spec.profile_id,
         post.parseable,
         post.bindable,
         post.executable,
@@ -917,6 +949,7 @@ pub fn run_cli_rm(spec: &str) -> CoreResult<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use tensvode_model_jam::{PINNED_JAM_PROFILE_ID, PINNED_JAM_WEIGHTS_REVISION};
 
     #[test]
     fn curated_aliases_and_slug_normalization_reject_traversal() {

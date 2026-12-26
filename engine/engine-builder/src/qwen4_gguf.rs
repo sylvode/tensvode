@@ -152,6 +152,21 @@ impl Qwen4ExpGgufEngine {
     /// Opens a single or sharded `qwen4exp` GGUF model directory with an explicit
     /// `Qwen4MemoryMode` residency policy.
     pub fn open_with_mode(path: &Path, memory_mode: Qwen4MemoryMode) -> CoreResult<Self> {
+        Self::open_with_mode_inner(path, memory_mode, true)
+    }
+
+    /// Opens a single or sharded `qwen4exp` GGUF model directory retaining host quantized layers
+    /// (never moving them into a GPU-resident session) so `extract_post_mix_norm_hidden_for_prompt`
+    /// and `Qwen4CpuEvalSession` can observe exact `epilogue.post_mix_norm` hidden vectors.
+    pub fn open_for_compose_tap(path: &Path) -> CoreResult<Self> {
+        Self::open_with_mode_inner(path, Qwen4MemoryMode::from_env(), false)
+    }
+
+    fn open_with_mode_inner(
+        path: &Path,
+        memory_mode: Qwen4MemoryMode,
+        allow_resident_gpu: bool,
+    ) -> CoreResult<Self> {
         let t_load = Instant::now();
         let reader = ShardedGgufReader::open(path)?;
         let hyperparams = reader.extract_model_hyperparams()?;
@@ -258,12 +273,16 @@ impl Qwen4ExpGgufEngine {
             deltanet_silu_gate,
             deltanet_grouped_k_heads,
         );
-        let resident_gpu = try_build_resident_gpu_driver(
-            &resident_params,
-            &mut layers,
-            &mut output_hc_module,
-            &mut output_head,
-        )?;
+        let resident_gpu = if allow_resident_gpu {
+            try_build_resident_gpu_driver(
+                &resident_params,
+                &mut layers,
+                &mut output_hc_module,
+                &mut output_head,
+            )?
+        } else {
+            None
+        };
 
         let model_fingerprint =
             compute_model_fingerprint(&reader, &hyperparams.architecture, main_layers, vocab_size);
@@ -537,6 +556,57 @@ impl Qwen4ExpGgufEngine {
     #[must_use]
     pub fn memory_mode(&self) -> Qwen4MemoryMode {
         self.memory_mode
+    }
+
+    /// Extracts the last-token post-mix normalized hidden vector (`epilogue.post_mix_norm`,
+    /// `[hidden_dim]`, zero LM-head GEMV invocations) across all `main_layers` for `prompt_text`,
+    /// returning `(hidden, device, gpu_resident, feature_mode, layers_executed, loop_passes)`.
+    #[allow(clippy::type_complexity)]
+    pub fn extract_post_mix_norm_hidden_for_prompt(
+        &self,
+        prompt_text: &str,
+    ) -> CoreResult<(Vec<f32>, &'static str, bool, &'static str, usize, u8)> {
+        if prompt_text.is_empty() {
+            return Err(CoreError::Config("prompt_text must be non-empty"));
+        }
+        if self.is_resident_gpu_active()
+            || self.layers.is_empty()
+            || self.layers.len() != self.main_layers
+        {
+            return Err(CoreError::Unsupported(
+                "Qwen4 GPU-resident session does not expose pre-LM-head post_mix_norm tap; launch with TV_LOW_MEM_32G=1 or TV_QWEN4_CPU_REF=1",
+            ));
+        }
+        let encoded = self
+            .tokenizer
+            .encode_bytes(prompt_text.as_bytes(), Some(prompt_text))?;
+        if encoded.tokens.is_empty() {
+            return Err(CoreError::Config(
+                "Qwen4 tokenizer produced zero tokens for prompt_text",
+            ));
+        }
+        let mut layer_states = self.init_layer_states();
+        let last_idx = encoded.tokens.len() - 1;
+        let mut last_hidden = Vec::new();
+        for (pos, &tok) in encoded.tokens.iter().enumerate() {
+            let out = self.forward_token_compose_hidden(tok, pos, &mut layer_states, false)?;
+            if pos == last_idx {
+                last_hidden = out.post_mix_norm;
+            }
+        }
+        if last_hidden.len() != self.hidden_dim || !last_hidden.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::InvalidLayout(
+                "Qwen4 extracted post_mix_norm hidden vector has invalid shape or non-finite values",
+            ));
+        }
+        Ok((
+            last_hidden,
+            "cpu",
+            false,
+            "qwen4_post_mix_norm",
+            self.main_layers,
+            1_u8,
+        ))
     }
 
     /// Returns `(resident_bytes, streamed_on_demand_bytes)` accounting for all loaded
