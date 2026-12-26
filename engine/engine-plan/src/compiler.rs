@@ -1164,3 +1164,34 @@ pub fn compile_tap_budget_plan(
     }
     TapBudgetPlanner::plan(&requests, available_sites, seq_len, valid_tokens, limits)
 }
+
+/// Compiler entry point assembling a multi-head single-trunk native composite graph (`D03`).
+/// Delegates to [`crate::native::compile_native_composite_graph`].
+pub fn compile_native_composite(
+    base: &GraphSpec,
+    recipe: &tensvode_model_ir::NativeRecipeV1,
+    head_digests: &BTreeMap<String, String>,
+) -> CoreResult<(VerifiedGraph, crate::native::NativeCompiledGraphMeta)> {
+    crate::native::compile_native_composite_graph(base, recipe, head_digests)
+}
+
+/// Compiler entry point deriving unified mathematical (`NativeTrainPlan`) and physical
+/// (`StreamPlan`) training plans while preserving legacy `compile_training` rejections (`D03`, `V12`).
+pub fn compile_native_stream_training(
+    verified: &VerifiedGraph,
+    run_cfg: &tensvode_model_ir::StreamRunConfigV1,
+    available_vjps: &BTreeSet<tensvode_model_ir::CapabilityKey>,
+    param_lengths: &BTreeMap<String, usize>,
+    alias_groups: &BTreeMap<String, Vec<String>>,
+) -> CoreResult<(
+    tensvode_model_ir::NativeTrainPlan,
+    tensvode_model_ir::StreamPlan,
+)> {
+    crate::train_stream::compile_native_training(
+        verified,
+        run_cfg,
+        available_vjps,
+        param_lengths,
+        alias_groups,
+    )
+}

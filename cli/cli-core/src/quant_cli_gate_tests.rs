@@ -644,7 +644,7 @@ fn t_q01_pos() {
         );
     }
 
-    // 2. Root Cargo.toml declares exact 229 unique workspace members including all 13 `quant/*` crates.
+    // 2. Root Cargo.toml declares exact 231 unique workspace members including all 13 `quant/*` crates.
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let members: Vec<&str> = cargo_toml
         .lines()
@@ -658,7 +658,7 @@ fn t_q01_pos() {
                 .strip_suffix('"')
         })
         .collect();
-    assert_eq!(members.len(), 229);
+    assert_eq!(members.len(), 231);
     let quant_members: Vec<&&str> = members.iter().filter(|m| m.starts_with("quant/")).collect();
     assert_eq!(quant_members.len(), 13);
 
@@ -681,9 +681,9 @@ fn t_q01_pos() {
         vec!["tensvode-quant-bench", "tensvode-quant-pack"]
     );
 
-    // 4. `scripts/check_dep_dag.py` declares EXPECTED_WORKSPACE_MEMBERS = 229 and <= 40 whitelist cap.
+    // 4. `scripts/check_dep_dag.py` declares EXPECTED_WORKSPACE_MEMBERS = 231 and <= 40 whitelist cap.
     let dag_py = fs::read_to_string(root.join("scripts/check_dep_dag.py")).unwrap();
-    assert!(dag_py.contains("EXPECTED_WORKSPACE_MEMBERS = 229"));
+    assert!(dag_py.contains("EXPECTED_WORKSPACE_MEMBERS = 231"));
     assert!(dag_py.contains("(\"tensvode-cli-core\", \"tensvode-quant-bench\")"));
     assert!(dag_py.contains("(\"tensvode-cli-core\", \"tensvode-quant-pack\")"));
 }

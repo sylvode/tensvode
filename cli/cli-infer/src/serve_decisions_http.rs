@@ -642,7 +642,7 @@ fn parse_optional_unit_threshold(root: &Value, key: &'static str) -> CoreResult<
 ///
 /// Fails closed with `CoreError::Unsupported` whenever the mounted backend cannot expose real
 /// weight-dependent hidden states (`P02`).
-fn extract_single_pass_hidden(
+pub(crate) fn extract_single_pass_hidden(
     backend: &ServeBackend,
     prompt_text: &str,
     target_dim: usize,
@@ -745,6 +745,12 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
             return;
         }
     };
+    if root.get("questions").is_some() || state.native_runtime().is_some() {
+        crate::serve_decisions_multiquery::handle_decisions_or_system_one_http(
+            stream, state, body, &root,
+        );
+        return;
+    }
 
     let prompt_text = if let Some(p) = root.get("prompt").and_then(Value::as_str) {
         p.to_string()

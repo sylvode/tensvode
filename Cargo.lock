@@ -1381,8 +1381,12 @@ dependencies = [
 name = "tensvode-backend-rocm"
 version = "0.6.6"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "tensvode-backend-core",
  "tensvode-backend-device",
+ "tensvode-backend-event",
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1594,6 +1598,8 @@ dependencies = [
  "tensvode-engine-plan",
  "tensvode-engine-sdk",
  "tensvode-loader-gguf",
+ "tensvode-loader-safetensors",
+ "tensvode-loader-tokenizer",
  "tensvode-model-core",
  "tensvode-model-head",
  "tensvode-model-ir",
@@ -1615,6 +1621,7 @@ dependencies = [
  "tensvode-core-types",
  "tensvode-decode-core",
  "tensvode-decode-dflash",
+ "tensvode-engine-builder",
  "tensvode-engine-core",
  "tensvode-engine-plan",
  "tensvode-engine-sdk",
@@ -1940,6 +1947,10 @@ dependencies = [
 name = "tensvode-cuda-kernels"
 version = "0.6.6"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-backend-event",
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
@@ -2033,9 +2044,13 @@ dependencies = [
 name = "tensvode-dataset-jsonl"
 version = "0.6.6"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "tensvode-core-error",
  "tensvode-core-types",
  "tensvode-dataset-core",
+ "tensvode-model-ir",
 ]
 
 [[package]]
@@ -2514,6 +2529,9 @@ dependencies = [
 name = "tensvode-engine-plan"
 version = "0.6.6"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "tensvode-backend-core",
  "tensvode-core-config",
  "tensvode-core-dtype",
@@ -3078,6 +3096,10 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-backend-event",
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
@@ -3227,6 +3249,9 @@ dependencies = [
 name = "tensvode-model-head"
 version = "0.6.6"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "tensvode-backend-core",
  "tensvode-core-config",
  "tensvode-core-error",
@@ -3241,6 +3266,9 @@ dependencies = [
 name = "tensvode-model-ir"
 version = "0.6.6"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "tensvode-backend-core",
  "tensvode-core-config",
  "tensvode-core-dtype",
@@ -3848,9 +3876,11 @@ version = "0.6.6"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
+ "tensvode-model-ir",
  "tensvode-optimizer-state",
  "tensvode-trainer-rng",
 ]
@@ -3861,10 +3891,13 @@ version = "0.6.6"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "tensvode-autodiff-check",
+ "tensvode-autodiff-checkpoint",
  "tensvode-autodiff-core",
  "tensvode-autodiff-tape",
  "tensvode-backend-core",
+ "tensvode-backend-rocm",
  "tensvode-core-config",
  "tensvode-core-error",
  "tensvode-core-traits",
@@ -3872,6 +3905,7 @@ dependencies = [
  "tensvode-cpu-core",
  "tensvode-cuda-core",
  "tensvode-cuda-device",
+ "tensvode-cuda-kernels",
  "tensvode-dataset-collate",
  "tensvode-dataset-core",
  "tensvode-dataset-jsonl",
@@ -3905,6 +3939,7 @@ dependencies = [
  "tensvode-loader-safetensors",
  "tensvode-loader-tokenizer",
  "tensvode-metal-core",
+ "tensvode-metal-kernels",
  "tensvode-model-config",
  "tensvode-model-core",
  "tensvode-model-head",
@@ -3925,6 +3960,8 @@ dependencies = [
  "tensvode-trainer-loop",
  "tensvode-trainer-loss",
  "tensvode-trainer-rng",
+ "tensvode-trainer-store",
+ "tensvode-trainer-stream",
 ]
 
 [[package]]
@@ -3967,13 +4004,21 @@ dependencies = [
 name = "tensvode-trainer-loop"
 version = "0.6.6"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-autodiff-checkpoint",
  "tensvode-autodiff-core",
+ "tensvode-autodiff-tape",
  "tensvode-core-error",
  "tensvode-core-types",
  "tensvode-dataset-collate",
  "tensvode-dataset-core",
  "tensvode-distributed-core",
  "tensvode-distributed-ddp",
+ "tensvode-model-head",
+ "tensvode-model-ir",
+ "tensvode-model-jam",
  "tensvode-optimizer-adamw",
  "tensvode-optimizer-clip",
  "tensvode-optimizer-core",
@@ -3987,6 +4032,8 @@ dependencies = [
  "tensvode-trainer-loss",
  "tensvode-trainer-metrics",
  "tensvode-trainer-rng",
+ "tensvode-trainer-store",
+ "tensvode-trainer-stream",
 ]
 
 [[package]]
@@ -4021,6 +4068,41 @@ version = "0.6.6"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
+]
+
+[[package]]
+name = "tensvode-trainer-store"
+version = "0.6.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-autodiff-tape",
+ "tensvode-backend-core",
+ "tensvode-backend-event",
+ "tensvode-core-dtype",
+ "tensvode-core-error",
+ "tensvode-core-types",
+ "tensvode-loader-safetensors",
+ "tensvode-model-ir",
+ "tensvode-optimizer-adamw",
+]
+
+[[package]]
+name = "tensvode-trainer-stream"
+version = "0.6.6"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-autodiff-checkpoint",
+ "tensvode-backend-event",
+ "tensvode-core-dtype",
+ "tensvode-core-error",
+ "tensvode-core-types",
+ "tensvode-distributed-core",
+ "tensvode-model-ir",
+ "tensvode-trainer-store",
 ]
 
 [[package]]

@@ -1,14 +1,23 @@
 //! `tensvode-model-head` — All 5 security model output heads: LM generation, calibrated classification
 //! & anomaly scoring, token sequence labeling, L2-normalized embedding (`embedding_space_id`), and reranking.
 
+pub mod choice_calibration;
 pub mod compose_heads;
 pub mod compute_value;
+pub mod direct_policy;
 pub mod gated_bridge;
 pub mod jepa_action;
 pub mod jev_forecast;
 pub mod jev_mor;
 pub mod readout_io;
+pub mod route_policy;
 pub mod successor_predictor;
+pub use choice_calibration::{
+    CalibratedSliceEntry, CalibrationApplyOutcome, CalibrationFitSample, CalibrationSliceKey,
+    CascadeCalibrationStage, CascadeChoiceCalibrator, GoalCalibrationMode,
+    PredictorCalibrationKind, UncalibratedStageScores, canonical_k_bucket,
+    compute_cost_spec_digest, verify_single_cascade_temperature,
+};
 pub use compose_heads::{
     BOUNDED_QUERY_NAMES, BoundedDecisionRequest, BoundedQueryScores, CalibratedActionProbs,
     CalibratedConfidenceOutput, CalibratedDecisionOutput, DECISION_CONFIG_FILE, DecisionConfig,
@@ -22,8 +31,15 @@ pub use compose_heads::{
     save_head_bundle_dir, verify_single_temperature_calibration,
 };
 pub use compute_value::{
-    ComputeBudget, ComputePlan, ComputeValueHead, ComputeValuePrediction, ForecastMode,
-    ForecastSupervisionTargets, SeparatedLossBreakdown,
+    ComputeBudget, ComputePlan, ComputeValueHead, ComputeValuePrediction, ComputeValuePureBackward,
+    ForecastMode, ForecastSupervisionTargets, SeparatedLossBreakdown, TaskLossTerm,
+};
+pub use direct_policy::{
+    ActionEmbeddingCacheKey, CandidateTokenSpans, ChoiceHeadBackward, DEFAULT_CHOICE_TIE_EPS,
+    DirectChoiceEvaluation, JevAgentImportProvenance, JevAgentPaddingSide, JevAgentReferenceConfig,
+    JevAgentReferenceImporter, JevAgentReferenceReceipt, JointChoiceHeadC1,
+    PermutationOrderStabilityReport, SingleTokenChoiceBaseline, SpanPooledSemanticHeadC0,
+    VersionedActionEmbeddingCache, remap_acceptable_indices_under_permutation,
 };
 pub use gated_bridge::{GatedBridgeBackward, GatedLowRankBridgeKernel, SpanAlignmentSpec};
 pub use jepa_action::{
@@ -37,9 +53,19 @@ pub use jev_forecast::{
     encode_mor_t_observable_writeback_16d, forecast_next, validate_candidate_bindings,
 };
 pub use jev_mor::ZeroInitGatedWritebackModule;
+pub use route_policy::{
+    ALL_COMPUTE_ROUTES, BatchRowSlot, BranchExecutionOutput, BranchedRouteSubBatch,
+    FrozenRouteCostTable, InitialRouteDecision, NUM_COMPUTE_ROUTES, NUM_ROUTE_SCALAR_FEATURES,
+    PairedRouteSupervision, PostForecastGateDecision, PostForecastGateInput, RejoinedBatchRow,
+    RouteBatchBucketKey, RouteBucketBatcher, RouteCostEntry, RouteObservationFeatures,
+    RoutePolicyGradients, RoutePolicyHead, RoutePolicyPureBackward, RouteUtilityAccounting,
+    route_to_index,
+};
 pub use successor_predictor::{
-    CausalHistory, LinearSuccessorPredictor, PastExecutedAction, PredictorExecutionReceipt,
-    Successor, SuccessorPredictor, align_and_verify_successors, forecast_next_with_predictor,
+    CausalHistory, CostAwareCandidateRow, CostAwareForecastEvaluation, LinearSuccessorPredictor,
+    PastExecutedAction, PredictorExecutionReceipt, Successor, SuccessorPredictor,
+    align_and_verify_successors, align_successors_with_valid_mask,
+    evaluate_candidates_with_cost_spec, forecast_next_with_predictor,
 };
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};

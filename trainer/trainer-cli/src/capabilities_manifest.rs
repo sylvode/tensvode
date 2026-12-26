@@ -264,6 +264,51 @@ pub const CANONICAL_CAPABILITIES: &[CapabilityRow] = &[
         notes: "ABI- and host-unit-verified streaming, real-time truncation, iOS Jetsam, and Android onTrimMemory adapters; prebuilt mobile SDK artifacts and physical phone benchmarks are planned.",
     },
     CapabilityRow {
+        model: "Native Composite Single-Trunk Models (Inkling-2-Mini Fixed 3-Loop, Inkling-2 VarLoop, Qwen4, Dense HF + JAM-Small/Base)",
+        device: "CPU / Apple Silicon Metal; NVIDIA CUDA & AMD ROCm runtime contracts",
+        operation: "native_composite_single_trunk_build_calibrate_seal_verify_rollback_and_serve",
+        format: "tv-native-composite/v1, tv-native-recipe/v1, tv-native-request/v1, tv-action-request/v1, tv-action-response/v1, action-event/v1",
+        actual_backend: "model-ir + model-head + model-jam + engine-plan + engine-builder + runtime-scheduler + cli-core + cli-infer",
+        artifact_kind: "NativeCompositeBundle (tv-native-composite/v1)",
+        loadable_by: &[
+            "tv compose native",
+            "tv serve --native-bundle",
+            "tv-train stream verify",
+            "tv-train tv26-bench",
+        ],
+        verified_level: "unit_verified",
+        notes: "Single-trunk causal dual-tap (h_state / h_choice) packaging, C0/C1 direct choice heads, linear v3 & JAM-Small/Base successor subgraphs, dynamic compute router, pass 2->3 gated writeback, single-temperature CascadeChoiceCalibrator, offline parent_reads=0 probes, CAS generation rollback, and PRX multi-question/action wire adapters at the 1M context baseline; formal N8-N10 end-to-end release freeze remains pending.",
+    },
+    CapabilityRow {
+        model: "Unified Stream & Joint Multi-Task Post-Training (Dense HF & Inkling-2 Looped MoE + C0/C1 + JAM + Value + Route, S0-S4 & Action GRPO)",
+        device: "CPU (macOS/Linux) & Apple Silicon (M2..M5, --features metal)",
+        operation: "stream_plan_run_resume_export_verify_and_joint_multitask_s0_s4_grpo",
+        format: "tv-stream-run/v1, tv-native-train-plan/v1, tv-stream-plan/v1, tv-native-stream-ckpt/v1 (TVSHMF02)",
+        actual_backend: "trainer-store + trainer-stream + trainer-loop + trainer-checkpoint + metal-kernels (metal_native_stream) + trainer-cli",
+        artifact_kind: "NativeStreamCheckpoint / NativeCandidateBundle",
+        loadable_by: &[
+            "tv-train stream plan",
+            "tv-train stream run",
+            "tv-train stream resume",
+            "tv-train stream export",
+            "tv-train stream verify",
+            "tv-train tv26-bench",
+        ],
+        verified_level: "hardware_measured",
+        notes: "Mode-invariant NativeTrainPlan (Resident == StreamSync == StreamAsync math_plan_digest), per-task global valid denominators, 20 == 7 + 13 bit-exact sharded checkpoint resume with V10 durability_unconfirmed guard, tied-alias fold-once LoRA export, Action GRPO (100% / uniform 25% / importance 25%), and live Apple Silicon Metal MSL dual-tap/backward compute shaders with completion-fenced StorageModeShared UMA page pools.",
+    },
+    CapabilityRow {
+        model: "Unified Stream & Joint Multi-Task Post-Training (CUDA 3-Timeline & AMD ROCm/HIP Stream Backward)",
+        device: "NVIDIA CUDA (SM70+ Volta/Ampere/Hopper) & AMD ROCm/HIP (wave32/wave64, awaiting physical GPU hardware verification)",
+        operation: "cuda_and_rocm_native_stream_backward_and_multigpu_collectives",
+        format: "tv-stream-run/v1, Header-Free NVRTC/HIPRTC Kernels, NCCL/RCCL Collectives",
+        actual_backend: "cuda-kernels (cuda_stream_train) + backend-rocm (rocm_stream_train) + distributed-ddp",
+        artifact_kind: "NativeStreamCheckpoint",
+        loadable_by: &["tv-train stream plan", "tv-train stream run"],
+        verified_level: "unit_verified",
+        notes: "Compile- and unit-verified 3-timeline upload/compute/D2H async stream sessions, header-free backward kernels (rmsnorm_dgamma, embedding_scatter_add, linear_lora_bwd, gated_bridge_bwd, chunked_ce_lse_bwd), and fail-closed SM70 BF16 / unregistered ROCm backward / missing hipMemcpyAsync gates with zero silent CPU fallback; awaiting physical NVIDIA and AMD GPU benchmark runs.",
+    },
+    CapabilityRow {
         model: "Any Model",
         device: "AMD ROCm/HIP, Huawei Ascend CANN, Intel Level Zero/XMX, Vulkan SPIR-V, WebGPU WGSL, Apple Neural Engine (ANE)",
         operation: "runtime_dlopen_accelerator_backend",
@@ -314,4 +359,30 @@ pub fn render_capabilities_manifest_json() -> String {
     }
     out.push_str("\n  ]\n}\n");
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn capabilities_manifest_includes_tv26_native_composite_and_stream_rows_and_matches_docs_byte_for_byte()
+     {
+        let rendered = render_capabilities_manifest_json();
+        assert!(rendered.contains("tv-native-composite/v1"));
+        assert!(rendered.contains("tv-action-request/v1"));
+        assert!(rendered.contains("tv-stream-run/v1"));
+        assert!(rendered.contains("tv-train stream plan"));
+        assert!(rendered.contains("metal_native_stream"));
+
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/CAPABILITIES.json");
+        let on_disk = std::fs::read_to_string(&manifest_path).unwrap();
+        assert_eq!(
+            on_disk, rendered,
+            "docs/CAPABILITIES.json must match render_capabilities_manifest_json() byte-for-byte"
+        );
+    }
 }

@@ -221,6 +221,8 @@ members = [
     "trainer/trainer-metrics",
     "trainer/trainer-earlystop",
     "trainer/trainer-profiler",
+    "trainer/trainer-store",
+    "trainer/trainer-stream",
     "trainer/trainer-cli",
     "export/export-core",
     "export/export-safetensors",
@@ -473,6 +475,8 @@ tensvode-trainer-rng = { path = "trainer/trainer-rng", version = "0.6.6" }
 tensvode-trainer-metrics = { path = "trainer/trainer-metrics", version = "0.6.6" }
 tensvode-trainer-earlystop = { path = "trainer/trainer-earlystop", version = "0.6.6" }
 tensvode-trainer-profiler = { path = "trainer/trainer-profiler", version = "0.6.6" }
+tensvode-trainer-store = { path = "trainer/trainer-store", version = "0.6.6" }
+tensvode-trainer-stream = { path = "trainer/trainer-stream", version = "0.6.6" }
 tensvode-trainer-cli = { path = "trainer/trainer-cli", version = "0.6.6" }
 tensvode-export-core = { path = "export/export-core", version = "0.6.6" }
 tensvode-export-safetensors = { path = "export/export-safetensors", version = "0.6.6" }

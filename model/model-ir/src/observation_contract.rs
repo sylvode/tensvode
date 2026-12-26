@@ -22,6 +22,10 @@ pub const OBS_SITE_EPILOGUE_POST_MIX_NORM: &str = "epilogue.post_mix_norm";
 pub const OBS_SITE_CAUSAL_LOOP1_GPU: &str = "loop1.output_norm";
 /// Canonical observation site identifier for Inkling-2 fused TVQPACK Loop-1 raw probe (`causal_h1`).
 pub const OBS_SITE_FUSED_CAUSAL_H1: &str = "loop1.raw_h1";
+/// Canonical token-selection tag for state boundary prior to candidate span (`§3.2`).
+pub const OBS_TOKEN_STATE_BOUNDARY: &str = "boundary.h_state";
+/// Canonical token-selection tag for choice boundary after full candidate span (`§3.2`).
+pub const OBS_TOKEN_CHOICE_BOUNDARY: &str = "boundary.h_choice";
 
 /// Event-clock profile recorded in training and serving contracts (`D06` §6.3).
 #[derive(Clone, Debug, PartialEq)]
@@ -86,16 +90,80 @@ pub struct ObservationSiteContract {
     pub site_name: String,
     pub pass_index: usize,
     pub layer_index: usize,
+    pub physical_visits: usize,
     pub norm_stage: String,
     pub token_selection: String,
     pub hidden_dim: usize,
     pub device: String,
     pub precision: String,
+    pub accum_precision: String,
     pub preprocess_sha256: String,
+    pub template_sha256: String,
+    pub truncation_policy: String,
+    pub mask_kind: String,
+    pub time_unit: String,
     pub clock_profile: ClockProfileSpec,
 }
 
 impl ObservationSiteContract {
+    /// Strict native release constructor forbidding zero-placeholder preprocess/template digests (`§3.3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_native(
+        model_sha256: impl Into<String>,
+        site_name: impl Into<String>,
+        pass_index: usize,
+        layer_index: usize,
+        physical_visits: usize,
+        norm_stage: impl Into<String>,
+        token_selection: impl Into<String>,
+        hidden_dim: usize,
+        device: impl Into<String>,
+        precision: impl Into<String>,
+        accum_precision: impl Into<String>,
+        preprocess_sha256: impl Into<String>,
+        template_sha256: impl Into<String>,
+        truncation_policy: impl Into<String>,
+        mask_kind: impl Into<String>,
+        time_unit: impl Into<String>,
+        clock_profile: ClockProfileSpec,
+    ) -> CoreResult<Self> {
+        let prep = preprocess_sha256.into();
+        let tmpl = template_sha256.into();
+        let zero64 = "0".repeat(64);
+        if prep == zero64 || tmpl == zero64 {
+            return Err(CoreError::Config(
+                "native ObservationSiteContract forbids all-zero placeholder preprocess/template digests",
+            ));
+        }
+        let c = Self {
+            schema: TV_OBSERVATION_CONTRACT_SCHEMA_V1.to_string(),
+            model_sha256: model_sha256.into(),
+            site_name: site_name.into(),
+            pass_index,
+            layer_index,
+            physical_visits,
+            norm_stage: norm_stage.into(),
+            token_selection: token_selection.into(),
+            hidden_dim,
+            device: device.into(),
+            precision: precision.into(),
+            accum_precision: accum_precision.into(),
+            preprocess_sha256: prep,
+            template_sha256: tmpl,
+            truncation_policy: truncation_policy.into(),
+            mask_kind: mask_kind.into(),
+            time_unit: time_unit.into(),
+            clock_profile,
+        };
+        c.validate()?;
+        if c.physical_visits == 0 {
+            return Err(CoreError::InvalidLayout(
+                "native ObservationSiteContract requires physical_visits >= 1",
+            ));
+        }
+        Ok(c)
+    }
+
     /// Builds a validated observation-site contract from a runtime `feature_mode` label.
     pub fn from_runtime_feature_mode(
         model_sha256: impl Into<String>,
@@ -128,12 +196,18 @@ impl ObservationSiteContract {
             site_name: site_name.to_string(),
             pass_index: loop_passes_executed.max(1),
             layer_index: layers_executed.saturating_sub(1),
+            physical_visits: layers_executed.max(1),
             norm_stage: norm_stage.to_string(),
             token_selection: "last_valid_causal".to_string(),
             hidden_dim,
             device: device.into(),
             precision: "fp32".to_string(),
+            accum_precision: "fp32".to_string(),
             preprocess_sha256: "0".repeat(64),
+            template_sha256: "legacy_v1".to_string(),
+            truncation_policy: "drop_oldest_history_preserve_candidates".to_string(),
+            mask_kind: "causal_prefix".to_string(),
+            time_unit: "seconds".to_string(),
             clock_profile: ClockProfileSpec::default(),
         };
         contract.validate()?;
@@ -229,9 +303,14 @@ impl ObservationSiteContract {
         if self.site_name != actual.site_name
             || self.pass_index != actual.pass_index
             || self.layer_index != actual.layer_index
+            || self.physical_visits != actual.physical_visits
             || self.norm_stage != actual.norm_stage
             || self.token_selection != actual.token_selection
             || self.preprocess_sha256 != actual.preprocess_sha256
+            || self.template_sha256 != actual.template_sha256
+            || self.truncation_policy != actual.truncation_policy
+            || self.mask_kind != actual.mask_kind
+            || self.time_unit != actual.time_unit
         {
             return Err(CoreError::ArtifactVerify(
                 "incompatible observation site contract: post_mix_norm, causal_loop1_gpu, and causal_h1 cannot be mixed by width alone",
@@ -244,6 +323,10 @@ impl ObservationSiteContract {
     #[must_use]
     pub fn to_json_string(&self) -> String {
         let mut m = BTreeMap::new();
+        m.insert(
+            "accum_precision".to_string(),
+            DocValue::Str(self.accum_precision.clone()),
+        );
         m.insert("clock_profile".to_string(), self.clock_profile.to_doc());
         m.insert("device".to_string(), DocValue::Str(self.device.clone()));
         m.insert(
@@ -253,6 +336,10 @@ impl ObservationSiteContract {
         m.insert(
             "layer_index".to_string(),
             DocValue::Int(self.layer_index as i64),
+        );
+        m.insert(
+            "mask_kind".to_string(),
+            DocValue::Str(self.mask_kind.clone()),
         );
         m.insert(
             "model_sha256".to_string(),
@@ -265,6 +352,10 @@ impl ObservationSiteContract {
         m.insert(
             "pass_index".to_string(),
             DocValue::Int(self.pass_index as i64),
+        );
+        m.insert(
+            "physical_visits".to_string(),
+            DocValue::Int(self.physical_visits as i64),
         );
         m.insert(
             "precision".to_string(),
@@ -280,8 +371,20 @@ impl ObservationSiteContract {
             DocValue::Str(self.site_name.clone()),
         );
         m.insert(
+            "template_sha256".to_string(),
+            DocValue::Str(self.template_sha256.clone()),
+        );
+        m.insert(
+            "time_unit".to_string(),
+            DocValue::Str(self.time_unit.clone()),
+        );
+        m.insert(
             "token_selection".to_string(),
             DocValue::Str(self.token_selection.clone()),
+        );
+        m.insert(
+            "truncation_policy".to_string(),
+            DocValue::Str(self.truncation_policy.clone()),
         );
         DocValue::Table(m).to_canonical_json()
     }
@@ -313,18 +416,49 @@ impl ObservationSiteContract {
         let step_seconds = cp.get("step_seconds").and_then(DocValue::as_f64).ok_or(
             CoreError::ArtifactCorrupted("missing step_seconds in clock_profile"),
         )? as f32;
+        let layer_index = req_u(&doc, "layer_index")?;
+        let precision = req_s(&doc, "precision")?;
         let parsed = Self {
             schema: req_s(&doc, "schema")?,
             model_sha256: req_s(&doc, "model_sha256")?,
             site_name: req_s(&doc, "site_name")?,
             pass_index: req_u(&doc, "pass_index")?,
-            layer_index: req_u(&doc, "layer_index")?,
+            layer_index,
+            physical_visits: doc
+                .get("physical_visits")
+                .and_then(DocValue::as_usize)
+                .unwrap_or(layer_index + 1),
             norm_stage: req_s(&doc, "norm_stage")?,
             token_selection: req_s(&doc, "token_selection")?,
             hidden_dim: req_u(&doc, "hidden_dim")?,
             device: req_s(&doc, "device")?,
-            precision: req_s(&doc, "precision")?,
+            accum_precision: doc
+                .get("accum_precision")
+                .and_then(DocValue::as_str)
+                .unwrap_or(precision.as_str())
+                .to_string(),
+            precision,
             preprocess_sha256: req_s(&doc, "preprocess_sha256")?,
+            template_sha256: doc
+                .get("template_sha256")
+                .and_then(DocValue::as_str)
+                .unwrap_or("legacy_v1")
+                .to_string(),
+            truncation_policy: doc
+                .get("truncation_policy")
+                .and_then(DocValue::as_str)
+                .unwrap_or("drop_oldest_history_preserve_candidates")
+                .to_string(),
+            mask_kind: doc
+                .get("mask_kind")
+                .and_then(DocValue::as_str)
+                .unwrap_or("causal_prefix")
+                .to_string(),
+            time_unit: doc
+                .get("time_unit")
+                .and_then(DocValue::as_str)
+                .unwrap_or("seconds")
+                .to_string(),
             clock_profile: ClockProfileSpec {
                 profile_id: req_s(cp, "profile_id")?,
                 step_seconds,

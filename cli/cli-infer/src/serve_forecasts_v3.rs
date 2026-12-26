@@ -891,6 +891,16 @@ pub(crate) fn handle_forecasts_rollback_http(
     state: &ServerState,
     body: &[u8],
 ) {
+    if state.native_runtime().is_some() {
+        write_json_error(
+            stream,
+            409,
+            "Conflict",
+            "partial forecast/ sub-package rollback is forbidden when a tv-native-composite/v1 bundle is mounted; use whole-bundle POST /v1/native/rollback or `tv compose native rollback`",
+            "whole_bundle_rollback_required",
+        );
+        return;
+    }
     let root: Value = if body.is_empty() {
         json!({})
     } else {
@@ -931,6 +941,56 @@ pub(crate) fn handle_forecasts_rollback_http(
                 "rollback_failed",
             );
         }
+    }
+}
+
+pub(crate) fn handle_native_forecasts_compat(
+    stream: &mut TcpStream,
+    native_rt: &crate::serve_native_http::NativeBundleRuntime,
+    body: &[u8],
+) {
+    let Ok(raw) = std::str::from_utf8(body) else {
+        return write_json_error(stream, 400, "Bad Request", "invalid UTF-8", "invalid_req");
+    };
+    if tensvode_model_ir::reject_duplicate_json_keys(raw).is_err() {
+        return write_json_error(stream, 400, "Bad Request", "duplicate key", "invalid_req");
+    }
+    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+        return write_json_error(stream, 400, "Bad Request", "bad JSON", "invalid_req");
+    };
+    let goal = root
+        .get("prompt")
+        .or_else(|| root.get("goal"))
+        .and_then(Value::as_str)
+        .unwrap_or("forecast");
+    let cands: Vec<String> = root
+        .get("candidates")
+        .or_else(|| root.get("options"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_str().unwrap_or("cand").to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    match native_rt.evaluate_forecasts_compat(goal, &cands) {
+        Ok(val) => write_http_response(
+            stream,
+            200,
+            "OK",
+            "application/json",
+            val.to_string().as_bytes(),
+        ),
+        Err(CoreError::ResourceExhausted(m)) => {
+            write_json_error(stream, 503, "Service Unavailable", m, "draining")
+        }
+        Err(e) => write_json_error(
+            stream,
+            422,
+            "Unprocessable Entity",
+            &e.to_string(),
+            "forecast_error",
+        ),
     }
 }
 

@@ -8,12 +8,15 @@ pub mod edit_ops;
 pub mod edit_txn;
 pub mod executor;
 pub mod hybrid_exec;
+pub mod native;
 pub mod step_txn;
 pub mod tap_runtime;
+pub mod train_stream;
 
 pub use compiler::{
-    CompileOptions, apply_patch_set, compile_inference, compile_tap_budget_plan, compile_training,
-    verify_graph, verify_runtime_bundle,
+    CompileOptions, apply_patch_set, compile_inference, compile_native_composite,
+    compile_native_stream_training, compile_tap_budget_plan, compile_training, verify_graph,
+    verify_runtime_bundle,
 };
 pub use edit_ops::{
     AttachBranchRequest, AttachObserverRequest, BypassNodeRequest, DetachObserverRequest,
@@ -35,6 +38,13 @@ pub use hybrid_exec::{
     compute_live_nodes_backward, find_first_divergence, reconcile_active_outputs,
     tensor_f32_sha256,
 };
+pub use native::{
+    NATIVE_INPUT_CANDIDATE_EMBEDDINGS, NATIVE_INPUT_CANDIDATE_LEGAL_MASK, NATIVE_PORT_H_CHOICE,
+    NATIVE_PORT_H_STATE, NativeBranchVisibility, NativeCompiledGraphMeta,
+    NativeGradientProducerPort, NativeGraphAssemblySpec, NativeReadoutBinding,
+    NativeWritableEdgeSpec, compile_native_composite_graph,
+    compile_native_composite_graph_with_spec,
+};
 pub use step_txn::{
     CommitPrefixReceipt, SpeculativeSessionState, StageStepRequest, StepHandle, StepTxnExecutor,
 };
@@ -45,6 +55,7 @@ pub use tap_runtime::{
 pub use tensvode_model_ir::{
     TV_COMPOSE_APPROVAL_SCHEMA_V1, TV_COMPOSE_HEAD_SCHEMA_V1, TV_COMPOSE_SCHEMA_V1,
 };
+pub use train_stream::{compile_native_training, required_capabilities_for_training};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

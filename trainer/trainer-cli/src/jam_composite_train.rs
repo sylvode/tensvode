@@ -41,8 +41,9 @@ pub use crate::jam_composite_grad::{
     AdamWSlotState, CausalCompositeWindow, CompositeGradCheckReceipt, CompositeLossWeights,
     CompositeTrainingStage, JamCompositeRecipe, JamCompositeTrainCheckpoint,
     TV_JEV_JAM_TRAIN_CKPT_SCHEMA_V1, build_episode_windows_from_rows,
+    build_episode_windows_from_rows_with_supervision, calibrate_composite_predictor_replay,
     composite_window_loss_and_grads, compute_f32_slices_sha256, compute_jam_frozen_digest,
-    make_causal_history_for_window, verify_composite_gradients_two_stage,
+    default_cost_lambda, make_causal_history_for_window, verify_composite_gradients_two_stage,
 };
 
 /// Dispatches `tv-train compose train --head-schema v3 ...` (`S0` linear or `S1`/`S2` `jam-residual`).
@@ -137,9 +138,9 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
     let raw_test: Vec<&ExtractedFeatureRow> =
         feats.rows.iter().filter(|r| r.split == "test").collect();
 
-    if raw_train.is_empty() || (raw_val.is_empty() && raw_test.is_empty()) {
+    if raw_train.is_empty() || raw_val.is_empty() {
         return Err(CoreError::Config(
-            "v3 training requires both `train` and disjoint held-out (`val` or `test`) feature splits before writing output",
+            "v3/JAM composite training requires both non-empty `train` and disjoint `val` splits; `test` split is never borrowed as `val`",
         ));
     }
     if !raw_train.iter().any(|r| r.next_hidden.is_some()) {
@@ -190,17 +191,34 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
     let latent_dim = recipe.jev_latent_dim.min(feats.hidden_dim.max(4)).max(4);
     let clock = ClockProfileSpec::default();
 
-    let (fit_v3, fit_windows) =
-        build_episode_windows_from_rows(&fit_rows, action_dim, clock.step_seconds)?;
-    let (cal_v3, _cal_windows) =
-        build_episode_windows_from_rows(&cal_rows, action_dim, clock.step_seconds)?;
-    let eval_source = if !raw_val.is_empty() {
-        &raw_val
-    } else {
-        &raw_test
-    };
-    let (val_v3, val_windows) =
-        build_episode_windows_from_rows(eval_source, action_dim, clock.step_seconds)?;
+    let action_costs_opt =
+        (!recipe.action_cost_estimates_ms.is_empty()).then_some(&recipe.action_cost_estimates_ms);
+    let paired_gains_opt =
+        (!recipe.paired_step_compute_gains.is_empty()).then_some(&recipe.paired_step_compute_gains);
+    let (fit_v3, fit_windows) = build_episode_windows_from_rows_with_supervision(
+        &fit_rows,
+        action_dim,
+        clock.step_seconds,
+        action_costs_opt,
+        &recipe.cost_spec,
+        paired_gains_opt,
+    )?;
+    let (cal_v3, cal_windows) = build_episode_windows_from_rows_with_supervision(
+        &cal_rows,
+        action_dim,
+        clock.step_seconds,
+        action_costs_opt,
+        &recipe.cost_spec,
+        paired_gains_opt,
+    )?;
+    let (val_v3, val_windows) = build_episode_windows_from_rows_with_supervision(
+        &raw_val,
+        action_dim,
+        clock.step_seconds,
+        action_costs_opt,
+        &recipe.cost_spec,
+        paired_gains_opt,
+    )?;
 
     let provenance_tag = if is_fixture {
         FIXTURE_PROVENANCE
@@ -218,7 +236,7 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
         sha256_hex(eps.join(",").as_bytes())
     };
     let train_group_digest = group_digest(&fit_rows);
-    let val_group_digest = group_digest(eval_source);
+    let val_group_digest = group_digest(&raw_val);
     let blind_group_digest = if !raw_test.is_empty() {
         Some(group_digest(&raw_test))
     } else {
@@ -288,10 +306,7 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
             "eval_rows".into(),
             DocValue::Int(eval_rep.eval_samples as i64),
         );
-        summary.insert(
-            "eval_split".into(),
-            DocValue::Str(if !raw_val.is_empty() { "val" } else { "test" }.into()),
-        );
+        summary.insert("eval_split".into(), DocValue::Str("val".into()));
         summary.insert(
             "eval_successor_mse".into(),
             DocValue::Float(eval_rep.successor_mse),
@@ -1038,8 +1053,13 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
         None
     };
 
-    let (cal_temp, cal_ece) = if !cal_v3.is_empty() {
-        let (t, e) = calibrate_forecast_v3(&composite.jev_head, &cal_v3, recipe.cost_lambda)?;
+    let (cal_temp, cal_ece) = if !cal_windows.is_empty() {
+        let (t, e) = calibrate_composite_predictor_replay(
+            &composite,
+            &cal_windows,
+            recipe.cost_lambda,
+            &clock,
+        )?;
         (Some(t), Some(e))
     } else {
         (None, None)
@@ -1047,12 +1067,12 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
     let cal_doc = CompositeCalibrationDoc {
         schema: "tv-jev-jam-calibration/v1".to_string(),
         calibration_temp: cal_temp,
-        calibration_split: if cal_v3.is_empty() {
+        calibration_split: if cal_windows.is_empty() {
             "uncalibrated".to_string()
         } else {
             "calibrate_episode_holdout".to_string()
         },
-        sample_count: cal_v3.len(),
+        sample_count: cal_windows.len(),
         ece: cal_ece,
     };
     let prov_doc = CompositeProvenanceDoc {
@@ -1177,4 +1197,141 @@ pub fn run_compose_train_v3_cli(args: &[String]) -> CoreResult<String> {
     );
     summary.insert("val_group_digest".into(), DocValue::Str(val_group_digest));
     Ok(DocValue::Table(summary).to_canonical_json())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::compose_train::execute_tv_train_compose;
+    use crate::jam_ablation_suite::build_random_jam_predictor;
+    use std::path::PathBuf;
+    use tensvode_model_head::{ForecastHeadV3, TargetEncoderMode};
+    use tensvode_model_jam::JamPredictorConfig;
+
+    #[test]
+    fn a_n3_02_refuses_borrowing_test_split_when_val_is_missing_and_a_n4_03_matches_predictor_cal()
+    {
+        let root: PathBuf =
+            std::env::temp_dir().join(format!("tv_p0_8_val_cal_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. A-N3-02: Dataset with `train` and `test` ONLY (`val` missing) MUST fail closed before creating out_dir!
+        let steps_no_val = concat!(
+            "{\"schema\":\"tv-decision-step-v1\",\"step_id\":\"s1\",\"episode_id\":\"e1\",\"split\":\"train\",\"prompt_text\":\"inspect CI failure\",\"candidate_actions\":[\"read_logs\",\"run_tests\"],\"chosen_index\":0,\"outcome_reward\":0.9,\"next_state_id\":\"s2\"}\n",
+            "{\"schema\":\"tv-decision-step-v1\",\"step_id\":\"s2\",\"episode_id\":\"e1\",\"split\":\"train\",\"prompt_text\":\"apply patch\",\"candidate_actions\":[\"read_logs\",\"run_tests\"],\"chosen_index\":1,\"outcome_reward\":1.0}\n",
+            "{\"schema\":\"tv-decision-step-v1\",\"step_id\":\"s3\",\"episode_id\":\"e_test\",\"split\":\"test\",\"prompt_text\":\"blind test step\",\"candidate_actions\":[\"read_logs\",\"run_tests\"],\"chosen_index\":0,\"outcome_reward\":0.8}\n"
+        );
+        let steps_path = root.join("steps_no_val.jsonl");
+        fs::write(&steps_path, steps_no_val).unwrap();
+        let feat_dir = root.join("features_no_val");
+        let s_args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<String>>();
+        let (sp_s, fd_s) = (steps_path.to_string_lossy(), feat_dir.to_string_lossy());
+        execute_tv_train_compose(&s_args(&[
+            "tv-train", "compose", "extract", "--model", "tier0", "--steps", &sp_s, "--out", &fd_s,
+        ]))
+        .unwrap();
+
+        let bad_out = root.join("must_not_exist");
+        let bo_s = bad_out.to_string_lossy();
+        let err = execute_tv_train_compose(&s_args(&[
+            "tv-train",
+            "compose",
+            "train",
+            "--model",
+            "tier0",
+            "--features",
+            &fd_s,
+            "--head-schema",
+            "v3",
+            "--predictor",
+            "linear",
+            "--out",
+            &bo_s,
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("never borrowed as `val`"), "{err}");
+        assert!(!bad_out.exists());
+
+        // 2. A-N4-03: Predictor-matched replay calibration agrees with linear at gate == 0.0
+        //    and diverges when open JAM residual alters candidate scores!
+        let mk_row = |id: &str, ep: &str, ci: usize, rw: f32, h: Vec<f32>| ExtractedFeatureRow {
+            step_id: id.into(),
+            episode_id: ep.into(),
+            split: "train".into(),
+            chosen_index: ci,
+            candidate_count: 2,
+            candidate_actions: vec!["opt_a".into(), "opt_b".into()],
+            outcome_reward: rw,
+            hidden: h,
+            next_state_id: None,
+            next_hidden: None,
+        };
+        let r1 = mk_row(
+            "c1",
+            "cal_ep",
+            1,
+            1.0,
+            vec![0.4, -0.3, 0.7, 0.2, -0.5, 0.6, 0.1, -0.4],
+        );
+        let r2 = mk_row(
+            "c2",
+            "cal_ep2",
+            0,
+            0.2,
+            vec![-0.6, 0.5, -0.2, 0.8, 0.3, -0.7, 0.4, 0.1],
+        );
+        let clock = ClockProfileSpec::default();
+        let (cal_v3, cal_wins) =
+            build_episode_windows_from_rows(&[&r1, &r2], 6, clock.step_seconds).unwrap();
+        let mut s0 = ForecastHeadV3::try_new(8, 6, 6, TargetEncoderMode::Frozen, 77).unwrap();
+        s0.compute_value.w_value = vec![1.2, -0.9, 0.8, -1.1, 0.7, -0.6];
+        let mut jam_cfg = JamPredictorConfig::jam_libero_small();
+        (
+            jam_cfg.dim,
+            jam_cfg.depth,
+            jam_cfg.heads,
+            jam_cfg.dim_head,
+            jam_cfg.mlp_dim,
+        ) = (32, 2, 2, 16, 64);
+        jam_cfg.delta_hidden_dim = 64;
+        let jam = Arc::new(build_random_jam_predictor(&jam_cfg, 123));
+        let obs = ObservationSiteContract::from_runtime_feature_mode(
+            "a".repeat(64),
+            "tier0_final_norm",
+            8,
+            1,
+            1,
+            "cpu",
+        )
+        .unwrap();
+        let mut adapters =
+            JamCompositeAdapterWeights::try_new_seeded_with_jam_dim(6, 6, 32, 4, 99).unwrap();
+        adapters.bridge.gate = 0.0;
+        let mut comp =
+            JamResidualPredictor::try_new(s0, jam, adapters, None, "cal-test", obs).unwrap();
+
+        let (t_lin, e_lin) = calibrate_forecast_v3(&comp.jev_head, &cal_v3, 0.05).unwrap();
+        let (t_g0, e_g0) =
+            calibrate_composite_predictor_replay(&comp, &cal_wins, 0.05, &clock).unwrap();
+        assert_eq!(t_lin.to_bits(), t_g0.to_bits());
+        assert!((e_lin - e_g0).abs() < 1e-12);
+
+        comp.adapters.bridge.gate = 4.5;
+        for v in &mut comp.adapters.bridge.u_mat {
+            *v *= 6.0;
+        }
+        for v in &mut comp.adapters.bridge.v_mat {
+            *v *= 6.0;
+        }
+        let (t_jam, e_jam) =
+            calibrate_composite_predictor_replay(&comp, &cal_wins, 0.05, &clock).unwrap();
+        assert!(
+            t_jam.to_bits() != t_lin.to_bits() || (e_jam - e_lin).abs() > 1e-9,
+            "open JAM bridge residual must alter predictor-matched replay calibration"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

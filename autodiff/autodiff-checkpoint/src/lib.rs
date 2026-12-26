@@ -84,35 +84,81 @@ pub fn plan_activation_checkpoints(
             "invalid layer count or boundary bytes > full layer bytes",
         ));
     }
+    let scratch_delta =
+        bytes_per_layer_full
+            .checked_sub(bytes_per_boundary)
+            .ok_or(CoreError::InvalidLayout(
+                "boundary bytes exceeded full layer bytes",
+            ))?;
+    // Pre-check minimum possible all-checkpointed footprint BEFORE allocating `mask` (`V04`).
+    let min_retained =
+        num_layers
+            .checked_mul(bytes_per_boundary)
+            .ok_or(CoreError::ResourceExhausted(
+                "all-checkpointed boundary byte product overflowed usize",
+            ))?;
+    let min_peak = min_retained
+        .checked_add(scratch_delta)
+        .ok_or(CoreError::ResourceExhausted(
+            "all-checkpointed peak byte sum overflowed usize",
+        ))?;
+    if num_layers > 1_048_576 || min_peak > activation_budget_bytes {
+        return Err(CoreError::ResourceExhausted(
+            "activation budget insufficient even with all layers checkpointed",
+        ));
+    }
     let mut mask = vec![false; num_layers];
     // Peak memory = sum(retained per layer) + 1 recompute scratch window (`bytes_per_layer_full - bytes_per_boundary` if any checkpointed)
     for idx in (0..num_layers).rev() {
-        let retained: usize = mask
-            .iter()
-            .map(|&ckpt| {
-                if ckpt {
-                    bytes_per_boundary
-                } else {
-                    bytes_per_layer_full
-                }
-            })
-            .sum();
+        let mut retained = 0_usize;
+        for &ckpt in &mask {
+            let add = if ckpt {
+                bytes_per_boundary
+            } else {
+                bytes_per_layer_full
+            };
+            retained = retained
+                .checked_add(add)
+                .ok_or(CoreError::ResourceExhausted(
+                    "activation checkpoint byte accumulation overflowed usize",
+                ))?;
+        }
         let recompute_scratch = if mask.iter().any(|&c| c) {
-            bytes_per_layer_full - bytes_per_boundary
+            scratch_delta
         } else {
             0
         };
-        if retained + recompute_scratch <= activation_budget_bytes {
+        let candidate_peak =
+            retained
+                .checked_add(recompute_scratch)
+                .ok_or(CoreError::ResourceExhausted(
+                    "activation checkpoint peak calculation overflowed usize",
+                ))?;
+        if candidate_peak <= activation_budget_bytes {
             return Ok(CheckpointSegmentPlan {
                 num_layers,
                 checkpointed_layer_mask: mask,
-                estimated_peak_bytes: retained + recompute_scratch,
+                estimated_peak_bytes: candidate_peak,
             });
         }
         mask[idx] = true;
     }
-    let retained = num_layers * bytes_per_boundary;
-    let peak = retained + (bytes_per_layer_full - bytes_per_boundary);
+    let retained =
+        num_layers
+            .checked_mul(bytes_per_boundary)
+            .ok_or(CoreError::ResourceExhausted(
+                "all-checkpointed boundary byte product overflowed usize",
+            ))?;
+    let peak = retained
+        .checked_add(scratch_delta)
+        .ok_or(CoreError::ResourceExhausted(
+            "all-checkpointed peak byte sum overflowed usize",
+        ))?;
+    if peak > activation_budget_bytes {
+        return Err(CoreError::ResourceExhausted(
+            "activation budget insufficient even with all layers checkpointed",
+        ));
+    }
     Ok(CheckpointSegmentPlan {
         num_layers,
         checkpointed_layer_mask: mask,
@@ -203,5 +249,12 @@ mod tests {
         let plan = plan_activation_checkpoints(6, 1024, 128, 3000).unwrap();
         assert!(plan.estimated_peak_bytes <= 3000);
         assert!(plan.checkpointed_layer_mask.iter().any(|&c| c));
+
+        // V04 regression: (4, 100, 20, 100) has minimum possible peak 4*20 + (100 - 20) = 160 -> MUST reject!
+        assert!(plan_activation_checkpoints(4, 100, 20, 100).is_err());
+        let exact_160 = plan_activation_checkpoints(4, 100, 20, 160).unwrap();
+        assert_eq!(exact_160.estimated_peak_bytes, 160);
+        assert_eq!(exact_160.checkpointed_layer_mask, vec![true; 4]);
+        assert!(plan_activation_checkpoints(usize::MAX, 64, 32, usize::MAX).is_err());
     }
 }

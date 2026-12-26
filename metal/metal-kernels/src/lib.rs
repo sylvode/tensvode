@@ -56,6 +56,7 @@ pub mod metal_iq4_gpu;
 pub mod metal_kquant_gpu;
 mod metal_loop_nvfp4_msl;
 pub mod metal_lora_train;
+pub mod metal_native_stream;
 pub mod metal_nvfp4_gpu;
 pub mod metal_q3k_gpu;
 pub mod metal_qlora_train;
@@ -151,6 +152,15 @@ pub use metal_kquant_gpu::{
 pub use metal_lora_train::{
     MSL_TRAIN_BACKWARD_SOURCE, MetalTrainBackwardSession, MetalTrainBuffer,
     ensure_live_metal_training_session,
+};
+pub use metal_native_stream::{
+    MSL_NATIVE_STREAM_TRAIN_KERNELS, MSL_NATIVE_STREAM_TRAIN_SOURCE, MetalDualTapReadoutOutput,
+    MetalFencedSharedPagePool, MetalGatedBridgeBwdOutput, MetalLinearLoraBwdOutput,
+    MetalNativeStreamReceipt, MetalNativeStreamSession, MetalPendingCommandHandle,
+    MetalSharedPageLease, MetalStreamPageError, MetalUmaMemoryLedger, cpu_ref_dual_tap_readout_f32,
+    cpu_ref_metal_chunked_ce_lse_bwd_f32, cpu_ref_metal_embedding_scatter_add_f32,
+    cpu_ref_metal_gated_bridge_bwd_f32, cpu_ref_metal_linear_lora_bwd_f32,
+    cpu_ref_metal_rmsnorm_bwd_dx_dgamma_f32,
 };
 pub use metal_q3k_gpu::{
     gpu_gemv_q2_k, gpu_gemv_q3_k, gpu_moe_top_k_gemv_q2_k, gpu_moe_top_k_gemv_q3_k,

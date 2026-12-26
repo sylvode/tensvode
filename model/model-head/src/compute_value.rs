@@ -91,15 +91,45 @@ impl ComputeBudget {
 }
 
 /// Planned execution depth and writeback enablement produced from a forecast set.
+/// Explicitly separates `recommended_passes`, `scheduled_passes`, and `executed_passes` (`§2.2` row 4).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ComputePlan {
     pub mode: ForecastMode,
     pub recommended_passes: usize,
+    pub scheduled_passes: usize,
     pub executed_passes: usize,
     pub apply_writeback: bool,
     pub predicted_gain: f32,
     pub uncertainty: f32,
     pub reason: String,
+}
+
+/// Per-task numerator and valid supervision count (`§6.2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TaskLossTerm {
+    pub numerator: f64,
+    pub valid_count: usize,
+}
+
+/// Pure-function backward result for [`ComputeValueHead::loss_and_grads_pure`] (`D07`, `§6.2`).
+/// Mutates ZERO weights in place and returns exact parameter gradients plus input adjoint `d_z_t`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputeValuePureBackward {
+    pub prediction: ComputeValuePrediction,
+    pub value_term: TaskLossTerm,
+    pub completion_term: TaskLossTerm,
+    pub compute_gain_term: TaskLossTerm,
+    pub uncertainty_term: TaskLossTerm,
+    pub successor_term: TaskLossTerm,
+    pub d_w_value: Vec<f32>,
+    pub d_b_value: f32,
+    pub d_w_completion: Vec<f32>,
+    pub d_b_completion: f32,
+    pub d_w_gain: Vec<f32>,
+    pub d_b_gain: f32,
+    pub d_w_uncertainty: Vec<f32>,
+    pub d_b_uncertainty: f32,
+    pub d_z_t: Vec<f32>,
 }
 
 /// Strictly separated supervision targets for training task value, completion, successor residual,
@@ -309,53 +339,107 @@ impl ComputeValueHead {
         })
     }
 
-    /// Runs one strictly separated SGD step over the present targets in `targets`.
-    /// Any `None` target contributes exact `0.0` loss and leaves its weight slice untouched.
-    pub fn train_step_separated(
-        &mut self,
+    /// Pure-function separated loss and analytical gradients (`D07`, `§6.2`):
+    /// - `value`: quadratic/Huber regression (`None` -> `(0.0, 0)`).
+    /// - `completion`: binary cross-entropy (`None` -> `(0.0, 0)`).
+    /// - `compute_gain`: paired counterfactual smooth-L1 Huber (`None` -> `(0.0, 0)`, NEVER synthesized from reward!).
+    /// - `uncertainty`: residual-norm calibration against stop-grad successor error (`None` -> `(0.0, 0)`).
+    /// - Mutates ZERO parameters in place and returns input adjoint `d_z_t`.
+    pub fn loss_and_grads_pure(
+        &self,
         z_t: &[f32],
         targets: &ForecastSupervisionTargets,
         predicted_successor: Option<&[f32]>,
-        lr: f32,
-    ) -> CoreResult<SeparatedLossBreakdown> {
+    ) -> CoreResult<ComputeValuePureBackward> {
+        self.loss_and_grads_pure_with_huber_delta(z_t, targets, predicted_successor, 1.0)
+    }
+
+    pub fn loss_and_grads_pure_with_huber_delta(
+        &self,
+        z_t: &[f32],
+        targets: &ForecastSupervisionTargets,
+        predicted_successor: Option<&[f32]>,
+        huber_delta: f32,
+    ) -> CoreResult<ComputeValuePureBackward> {
         self.validate()?;
         targets.validate()?;
-        if !lr.is_finite() || lr <= 0.0 {
-            return Err(CoreError::Config("learning rate must be finite and > 0"));
+        if !huber_delta.is_finite() || huber_delta <= 0.0 {
+            return Err(CoreError::Config("huber_delta must be finite and > 0"));
         }
-        let pred = self.predict(z_t)?;
-        let mut br = SeparatedLossBreakdown::default();
+        let prediction = self.predict(z_t)?;
+        let d = self.latent_dim;
+        let delta64 = f64::from(huber_delta);
+
+        let mut value_term = TaskLossTerm::default();
+        let mut completion_term = TaskLossTerm::default();
+        let mut compute_gain_term = TaskLossTerm::default();
+        let mut uncertainty_term = TaskLossTerm::default();
+        let mut successor_term = TaskLossTerm::default();
+
+        let mut d_w_value = vec![0.0_f32; d];
+        let mut d_b_value = 0.0_f32;
+        let mut d_w_completion = vec![0.0_f32; d];
+        let mut d_b_completion = 0.0_f32;
+        let mut d_w_gain = vec![0.0_f32; d];
+        let mut d_b_gain = 0.0_f32;
+        let mut d_w_uncertainty = vec![0.0_f32; d];
+        let mut d_b_uncertainty = 0.0_f32;
+        let mut d_z_64 = vec![0.0_f64; d];
+
+        // Quadratic-matched C1 Huber (`L = diff^2` for `|diff| <= delta`, `2*delta*|diff| - delta^2` outside)
+        let quad_huber = |diff: f64| -> (f64, f64) {
+            let ad = diff.abs();
+            if ad <= delta64 {
+                (diff * diff, 2.0 * diff)
+            } else {
+                (
+                    2.0 * delta64 * ad - delta64 * delta64,
+                    2.0 * delta64 * diff.signum(),
+                )
+            }
+        };
 
         if let Some(y_val) = targets.task_value {
-            let diff = pred.task_value - y_val;
-            br.task_value_loss = diff * diff;
-            br.active_terms += 1;
-            let g = 2.0 * diff;
-            self.b_value -= lr * g;
-            for (w, &z) in self.w_value.iter_mut().zip(z_t.iter()) {
-                *w -= lr * g * z;
+            let diff = f64::from(prediction.task_value) - f64::from(y_val);
+            let (loss, g) = quad_huber(diff);
+            value_term = TaskLossTerm {
+                numerator: loss,
+                valid_count: 1,
+            };
+            d_b_value = g as f32;
+            for j in 0..d {
+                d_w_value[j] = (g * f64::from(z_t[j])) as f32;
+                d_z_64[j] += g * f64::from(self.w_value[j]);
             }
         }
 
         if let Some(y_comp) = targets.completion {
-            let p = pred.completion_prob.clamp(1e-6, 1.0 - 1e-6);
-            br.completion_loss = -(y_comp * p.ln() + (1.0 - y_comp) * (1.0 - p).ln());
-            br.active_terms += 1;
-            let g = pred.completion_prob - y_comp;
-            self.b_completion -= lr * g;
-            for (w, &z) in self.w_completion.iter_mut().zip(z_t.iter()) {
-                *w -= lr * g * z;
+            let p = f64::from(prediction.completion_prob).clamp(1e-6, 1.0 - 1e-6);
+            let yc = f64::from(y_comp);
+            let loss = -(yc * p.ln() + (1.0 - yc) * (1.0 - p).ln());
+            let g = f64::from(prediction.completion_prob) - yc;
+            completion_term = TaskLossTerm {
+                numerator: loss,
+                valid_count: 1,
+            };
+            d_b_completion = g as f32;
+            for j in 0..d {
+                d_w_completion[j] = (g * f64::from(z_t[j])) as f32;
+                d_z_64[j] += g * f64::from(self.w_completion[j]);
             }
         }
 
         if let Some(y_gain) = targets.compute_gain {
-            let diff = pred.compute_gain - y_gain;
-            br.compute_gain_loss = diff * diff;
-            br.active_terms += 1;
-            let g = 2.0 * diff;
-            self.b_gain -= lr * g;
-            for (w, &z) in self.w_gain.iter_mut().zip(z_t.iter()) {
-                *w -= lr * g * z;
+            let diff = f64::from(prediction.compute_gain) - f64::from(y_gain);
+            let (loss, g) = quad_huber(diff);
+            compute_gain_term = TaskLossTerm {
+                numerator: loss,
+                valid_count: 1,
+            };
+            d_b_gain = g as f32;
+            for j in 0..d {
+                d_w_gain[j] = (g * f64::from(z_t[j])) as f32;
+                d_z_64[j] += g * f64::from(self.w_gain[j]);
             }
         }
 
@@ -371,30 +455,114 @@ impl ComputeValueHead {
                 .iter()
                 .zip(tgt_succ.iter())
                 .map(|(&a, &b)| {
-                    let d = f64::from(a) - f64::from(b);
-                    d * d
+                    let df = f64::from(a) - f64::from(b);
+                    df * df
                 })
                 .sum::<f64>()
                 / (pred_succ.len() as f64);
-            br.successor_loss = mse as f32;
-            br.active_terms += 1;
+            successor_term = TaskLossTerm {
+                numerator: mse,
+                valid_count: 1,
+            };
 
-            // Train uncertainty head to predict successor residual magnitude (stop-grad residual target).
-            let raw_u_logit: f32 = self
+            let raw_u_logit: f64 = self
                 .w_uncertainty
                 .iter()
                 .zip(z_t.iter())
-                .map(|(&w, &z)| w * z)
-                .sum::<f32>()
-                + self.b_uncertainty;
-            let dsoftplus = sigmoid(raw_u_logit);
-            let resid = (mse.sqrt()) as f32;
-            let u_diff = pred.uncertainty - resid;
-            br.uncertainty_loss = u_diff * u_diff;
-            let g_u = 2.0 * u_diff * dsoftplus;
-            self.b_uncertainty -= lr * g_u;
-            for (w, &z) in self.w_uncertainty.iter_mut().zip(z_t.iter()) {
-                *w -= lr * g_u * z;
+                .map(|(&w, &z)| f64::from(w) * f64::from(z))
+                .sum::<f64>()
+                + f64::from(self.b_uncertainty);
+            let dsoftplus = f64::from(sigmoid(raw_u_logit as f32));
+            let resid = mse.sqrt();
+            let u_diff = f64::from(prediction.uncertainty) - resid;
+            let (u_loss, u_grad_out) = quad_huber(u_diff);
+            let g_u = u_grad_out * dsoftplus;
+            uncertainty_term = TaskLossTerm {
+                numerator: u_loss,
+                valid_count: 1,
+            };
+            d_b_uncertainty = g_u as f32;
+            for j in 0..d {
+                d_w_uncertainty[j] = (g_u * f64::from(z_t[j])) as f32;
+                d_z_64[j] += g_u * f64::from(self.w_uncertainty[j]);
+            }
+        }
+
+        Ok(ComputeValuePureBackward {
+            prediction,
+            value_term,
+            completion_term,
+            compute_gain_term,
+            uncertainty_term,
+            successor_term,
+            d_w_value,
+            d_b_value,
+            d_w_completion,
+            d_b_completion,
+            d_w_gain,
+            d_b_gain,
+            d_w_uncertainty,
+            d_b_uncertainty,
+            d_z_t: d_z_64.into_iter().map(|v| v as f32).collect(),
+        })
+    }
+
+    /// Runs one strictly separated SGD step over the present targets in `targets` by applying
+    /// outer parameter updates atop [`Self::loss_and_grads_pure`].
+    /// Any `None` target contributes exact `0.0` loss and leaves its weight slice untouched.
+    pub fn train_step_separated(
+        &mut self,
+        z_t: &[f32],
+        targets: &ForecastSupervisionTargets,
+        predicted_successor: Option<&[f32]>,
+        lr: f32,
+    ) -> CoreResult<SeparatedLossBreakdown> {
+        if !lr.is_finite() || lr <= 0.0 {
+            return Err(CoreError::Config("learning rate must be finite and > 0"));
+        }
+        let pure = self.loss_and_grads_pure_with_huber_delta(
+            z_t,
+            targets,
+            predicted_successor,
+            1.0e6, // pure quadratic MSE parity for legacy `train_step_separated` callers
+        )?;
+        let mut br = SeparatedLossBreakdown::default();
+
+        if pure.value_term.valid_count > 0 {
+            br.task_value_loss = pure.value_term.numerator as f32;
+            br.active_terms += 1;
+            self.b_value -= lr * pure.d_b_value;
+            for (w, &dw) in self.w_value.iter_mut().zip(pure.d_w_value.iter()) {
+                *w -= lr * dw;
+            }
+        }
+        if pure.completion_term.valid_count > 0 {
+            br.completion_loss = pure.completion_term.numerator as f32;
+            br.active_terms += 1;
+            self.b_completion -= lr * pure.d_b_completion;
+            for (w, &dw) in self.w_completion.iter_mut().zip(pure.d_w_completion.iter()) {
+                *w -= lr * dw;
+            }
+        }
+        if pure.compute_gain_term.valid_count > 0 {
+            br.compute_gain_loss = pure.compute_gain_term.numerator as f32;
+            br.active_terms += 1;
+            self.b_gain -= lr * pure.d_b_gain;
+            for (w, &dw) in self.w_gain.iter_mut().zip(pure.d_w_gain.iter()) {
+                *w -= lr * dw;
+            }
+        }
+        if pure.successor_term.valid_count > 0 {
+            br.successor_loss = pure.successor_term.numerator as f32;
+            br.uncertainty_loss = pure.uncertainty_term.numerator as f32;
+            br.active_terms += 1;
+            self.b_uncertainty -= lr * pure.d_b_uncertainty;
+            for (w, &dw) in self
+                .w_uncertainty
+                .iter_mut()
+                .zip(pure.d_w_uncertainty.iter())
+            {
+                *w -= lr * dw;
             }
         }
 
@@ -404,6 +572,104 @@ impl ComputeValueHead {
             + br.compute_gain_loss
             + br.uncertainty_loss;
         Ok(br)
+    }
+
+    /// Produces a compute plan separating `recommended_passes`, `scheduled_passes` (constrained by
+    /// device `allowed_depths` & `mode`), and `executed_passes` (actual runtime execution), while
+    /// reporting `apply_writeback = true` ONLY when consumed by pass 3 (`§2.2` row 4).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_compute_with_schedule(
+        &self,
+        pred: &ComputeValuePrediction,
+        top_confidence: Option<f32>,
+        budget: &ComputeBudget,
+        mode: ForecastMode,
+        allowed_depths: &[usize],
+        actual_executed_passes: Option<usize>,
+        writeback_consumed_by_next_pass: bool,
+    ) -> CoreResult<ComputePlan> {
+        budget.validate()?;
+        if allowed_depths.is_empty() || allowed_depths.contains(&0) {
+            return Err(CoreError::Config(
+                "plan_compute_with_schedule requires non-empty positive allowed_depths",
+            ));
+        }
+        if !pred.compute_gain.is_finite() || !pred.uncertainty.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "non-finite ComputeValuePrediction in plan_compute_with_schedule",
+            ));
+        }
+        let low_conf = top_confidence.is_some_and(|c| c < budget.min_confidence);
+        let recommended_passes = if pred.compute_gain > budget.min_gain_to_deepen || low_conf {
+            budget.max_passes
+        } else {
+            budget.min_passes
+        };
+        let (scheduled_passes, reason) = match mode {
+            ForecastMode::PredictOnly => {
+                let s = if allowed_depths.contains(&1) {
+                    1
+                } else {
+                    *allowed_depths.iter().min().unwrap_or(&1)
+                };
+                (s, "predict_only_loop1_readout".to_string())
+            }
+            ForecastMode::Shadow => {
+                if !allowed_depths.contains(&budget.baseline_passes) {
+                    return Err(CoreError::Unsupported(
+                        "baseline_passes not supported by device allowed_depths",
+                    ));
+                }
+                (
+                    budget.baseline_passes,
+                    "shadow_baseline_depth_preserved".to_string(),
+                )
+            }
+            ForecastMode::Adaptive | ForecastMode::AdaptiveWriteback => {
+                if allowed_depths.contains(&recommended_passes) {
+                    (
+                        recommended_passes,
+                        if recommended_passes > budget.min_passes {
+                            "adaptive_deepen_positive_gain".to_string()
+                        } else {
+                            "adaptive_shallow_sufficient".to_string()
+                        },
+                    )
+                } else if allowed_depths.contains(&budget.baseline_passes) {
+                    (
+                        budget.baseline_passes,
+                        "adaptive_fallback_fixed_baseline_depth".to_string(),
+                    )
+                } else {
+                    return Err(CoreError::Unsupported(
+                        "neither recommended_passes nor baseline_passes is in allowed_depths",
+                    ));
+                }
+            }
+        };
+        let executed_passes = actual_executed_passes.unwrap_or(scheduled_passes);
+        let apply_writeback = mode == ForecastMode::AdaptiveWriteback
+            && executed_passes >= 3
+            && writeback_consumed_by_next_pass;
+        let final_reason = if mode == ForecastMode::AdaptiveWriteback {
+            if apply_writeback {
+                "adaptive_writeback_pass2_to_pass3_consumed".to_string()
+            } else {
+                "adaptive_writeback_not_consumed".to_string()
+            }
+        } else {
+            reason
+        };
+        Ok(ComputePlan {
+            mode,
+            recommended_passes,
+            scheduled_passes,
+            executed_passes,
+            apply_writeback,
+            predicted_gain: pred.compute_gain,
+            uncertainty: pred.uncertainty,
+            reason: final_reason,
+        })
     }
 
     /// Produces a deterministic compute plan from time-`t` value/gain predictions and caller budget.
@@ -475,6 +741,7 @@ impl ComputeValueHead {
         Ok(ComputePlan {
             mode,
             recommended_passes,
+            scheduled_passes: executed_passes,
             executed_passes,
             apply_writeback,
             predicted_gain: pred.compute_gain,
@@ -616,5 +883,69 @@ mod tests {
             .unwrap();
         assert_eq!(plan_deep.executed_passes, 3);
         assert!(plan_deep.apply_writeback);
+    }
+
+    #[test]
+    fn loss_and_grads_pure_has_zero_in_place_mutation_and_matches_finite_difference_d_z_t() {
+        let head = ComputeValueHead::try_new(4, 51).unwrap();
+        let snapshot = head.clone();
+        let z = [0.35_f32, -0.5, 0.25, 0.6];
+        let pred_succ = [0.1_f32, -0.2, 0.4, 0.3];
+        let targets = ForecastSupervisionTargets {
+            task_value: Some(0.8),
+            completion: Some(0.75),
+            successor_latent: Some(vec![0.3, -0.1, 0.2, 0.5]),
+            compute_gain: Some(-0.15),
+            write_site_target_h2: None,
+        };
+        let bwd = head
+            .loss_and_grads_pure(&z, &targets, Some(&pred_succ))
+            .unwrap();
+        assert_eq!(head, snapshot, "pure backward must mutate zero weights");
+        assert_eq!(bwd.value_term.valid_count, 1);
+        assert_eq!(bwd.completion_term.valid_count, 1);
+        assert_eq!(bwd.compute_gain_term.valid_count, 1);
+        assert_eq!(bwd.uncertainty_term.valid_count, 1);
+
+        let total_loss = |z_in: &[f32]| -> f64 {
+            let r = head
+                .loss_and_grads_pure(z_in, &targets, Some(&pred_succ))
+                .unwrap();
+            r.value_term.numerator
+                + r.completion_term.numerator
+                + r.compute_gain_term.numerator
+                + r.uncertainty_term.numerator
+        };
+        let eps = 1e-3_f32;
+        for j in 0..4 {
+            let mut zp = z;
+            zp[j] += eps;
+            let mut zm = z;
+            zm[j] -= eps;
+            let fd = ((total_loss(&zp) - total_loss(&zm)) / (2.0 * f64::from(eps))) as f32;
+            assert!(
+                (bwd.d_z_t[j] - fd).abs() < 1e-3,
+                "{} vs {}",
+                bwd.d_z_t[j],
+                fd
+            );
+        }
+
+        // Separate recommended (2), scheduled (3 on fixed-depth Mini), and executed (1 early abort) (`§2.2` row 4)
+        let plan_sep = head
+            .plan_compute_with_schedule(
+                &bwd.prediction,
+                Some(0.95),
+                &ComputeBudget::default(),
+                ForecastMode::AdaptiveWriteback,
+                &[3],
+                Some(2),
+                false,
+            )
+            .unwrap();
+        assert_eq!(plan_sep.recommended_passes, 2);
+        assert_eq!(plan_sep.scheduled_passes, 3);
+        assert_eq!(plan_sep.executed_passes, 2);
+        assert!(!plan_sep.apply_writeback);
     }
 }

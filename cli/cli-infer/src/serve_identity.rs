@@ -36,6 +36,10 @@ pub struct ServeRuntimeOptions {
     /// Explicitly opts into the built-in calibrated dev JEV head (`--allow-builtin-jev` / `TV_ALLOW_BUILTIN_JEV=1`).
     /// Production default is `false` (fail-closed when no head bundle is mounted).
     pub allow_builtin_jev: bool,
+    /// Optional immutable `tv-native-composite/v1` release bundle directory or release root (`--native-bundle <dir>`).
+    pub native_bundle_path: Option<PathBuf>,
+    /// Enforces strict native execution (`--strict`): forbids silent device/model fallback.
+    pub strict_native: bool,
 }
 
 impl ServeRuntimeOptions {
@@ -72,6 +76,39 @@ impl ServeRuntimeOptions {
     pub fn effective_allow_builtin_jev(&self) -> bool {
         self.allow_builtin_jev || env_truthy("TV_ALLOW_BUILTIN_JEV")
     }
+}
+
+pub(super) fn build_native_serve_identity(
+    nrt: &crate::serve_native_http::NativeBundleRuntime,
+    bundle_dir: &Path,
+    opts: &ServeRuntimeOptions,
+) -> CoreResult<(String, ServeBackend, ModelIdentityReceipt)> {
+    let snap = nrt.active_snapshot().ok_or(CoreError::Config(
+        "opened NativeBundleRuntime has no active snapshot",
+    ))?;
+    let id = opts
+        .effective_alias()
+        .unwrap_or(&snap.manifest.release_id)
+        .to_string();
+    let mut rcpt = compute_model_identity_receipt(
+        None,
+        &id,
+        &snap.executed_backend_label,
+        None,
+        opts.effective_run_id().as_deref(),
+    )?;
+    rcpt.is_demo = false;
+    rcpt.model_source = bundle_dir.display().to_string();
+    rcpt.base_sha256 = snap.manifest.model_content_digest.clone();
+    rcpt.artifact_id = snap.manifest.bundle_digest.clone();
+    rcpt.quantization = snap.quant_label.clone();
+    rcpt.tokenizer_sha256 = snap.tokenizer_sha256.clone();
+    rcpt.template_sha256 = snap.generation.template.template_sha256.clone();
+    Ok((
+        id,
+        ServeBackend::Tier0(Box::new(create_tier0_engine())),
+        rcpt,
+    ))
 }
 
 fn env_truthy(key: &str) -> bool {
@@ -403,11 +440,36 @@ pub(super) fn format_models_json(state: &ServerState) -> String {
     body.push_str(",\"causal_decode_device\":");
     push_opt_str(&mut body, snap.backend.causal_decode_device());
     body.push_str(&format!(
-        ",\"context_length\":{ctx},\"max_model_len\":{ctx},\"is_demo\":{},\"is_demo_model\":{},\"tensvode_receipt\":{}}}]}}",
+        ",\"context_length\":{ctx},\"max_model_len\":{ctx},\"is_demo\":{},\"is_demo_model\":{},\"tensvode_receipt\":{}",
         r.is_demo,
         r.is_demo,
         r.to_json_string(),
     ));
+    if let Some(native_rt) = state.native_runtime()
+        && let Some(nb) = native_rt.active_snapshot()
+    {
+        body.push_str(",\"native_schema\":");
+        write_json_string(&mut body, &nb.manifest.schema);
+        body.push_str(",\"action_schema\":\"tv-action-request/v1\"");
+        body.push_str(&format!(
+            ",\"max_choices\":{},\"generation_id\":{},\"activation_epoch\":{}",
+            nb.direct_c1.k_max, nb.generation.generation_id, nb.generation.activation_epoch
+        ));
+        body.push_str(",\"profile_digest\":");
+        write_json_string(&mut body, &nb.profile_digest);
+        body.push_str(",\"executed_backend\":");
+        write_json_string(&mut body, &nb.executed_backend_label);
+        body.push_str(
+            ",\"supported_tasks\":[\"text\",\"choice\",\"forecast\",\"router\",\"system_one\"]",
+        );
+        body.push_str(",\"calibration_coverage\":{\"model_content_digest\":");
+        write_json_string(&mut body, &nb.calibrator.model_content_digest);
+        body.push_str(&format!(
+            ",\"min_required_samples\":{}}}",
+            nb.calibrator.min_required_samples
+        ));
+    }
+    body.push_str("}]}");
     body
 }
 
@@ -430,4 +492,103 @@ pub(super) fn format_startup_banner(
         receipt.quantization,
         receipt.is_demo,
     )
+}
+
+static SERVER_NATIVE_RUNTIMES: std::sync::OnceLock<
+    std::sync::RwLock<
+        std::collections::BTreeMap<usize, Arc<crate::serve_native_http::NativeBundleRuntime>>,
+    >,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn register_server_native_runtime(
+    key: usize,
+    rt: Arc<crate::serve_native_http::NativeBundleRuntime>,
+) {
+    if let Ok(mut g) = SERVER_NATIVE_RUNTIMES.get_or_init(Default::default).write() {
+        g.insert(key, rt);
+    }
+}
+
+pub(crate) fn lookup_server_native_runtime(
+    key: usize,
+) -> Option<Arc<crate::serve_native_http::NativeBundleRuntime>> {
+    SERVER_NATIVE_RUNTIMES
+        .get_or_init(Default::default)
+        .read()
+        .ok()?
+        .get(&key)
+        .cloned()
+}
+
+pub(crate) fn unregister_server_native_runtime(key: usize) {
+    if let Ok(mut g) = SERVER_NATIVE_RUNTIMES.get_or_init(Default::default).write() {
+        g.remove(&key);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeBundleLimits {
+    pub max_member_file_bytes: u64,
+    pub peak_dual_gen_memory_bytes: u64,
+    pub drain_timeout_ms: u64,
+    pub allow_example_recipe: bool,
+    pub run_probes_on_open: bool,
+}
+
+impl Default for NativeBundleLimits {
+    fn default() -> Self {
+        Self {
+            max_member_file_bytes: 64 << 30,
+            peak_dual_gen_memory_bytes: 32 << 30,
+            drain_timeout_ms: 2_000,
+            allow_example_recipe: false,
+            run_probes_on_open: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeOfflineVerifyReport {
+    pub release_id: String,
+    pub bundle_digest: String,
+    pub model_content_digest: String,
+    pub logical_trunks: usize,
+    pub parent_reads: u64,
+    pub external_model_calls: u64,
+    pub trunk_handle_id: usize,
+    pub same_trunk_handle_across_surfaces: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PreparedReleaseSwitch {
+    pub old_release_id: Option<String>,
+    pub new_release_id: String,
+    pub target_epoch: u64,
+    pub pointer_switched_unconfirmed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeReleaseJournal {
+    pub schema: String,
+    pub current_release_id: String,
+    pub previous_active_release_id: Option<String>,
+    pub activation_epoch: u64,
+    pub activation_history: Vec<(u64, String)>,
+    pub prepared: Option<PreparedReleaseSwitch>,
+}
+
+#[must_use]
+pub fn compute_native_profile_digest(
+    family: &str,
+    predictor: &str,
+    max_choices: usize,
+    readouts: &std::collections::BTreeMap<String, String>,
+    cost_spec_digest: &str,
+) -> String {
+    let rd: Vec<String> = readouts.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let tag = format!(
+        "tv-native-profile-v1|family={family}|pred={predictor}|kmax={max_choices}|readouts={}|cost={cost_spec_digest}",
+        rd.join(",")
+    );
+    tensvode_model_ir::sha256_hex(tag.as_bytes())
 }

@@ -9,6 +9,7 @@ pub mod graph_verify;
 pub mod handoff;
 mod handoff_codec;
 pub mod math_bindings;
+pub mod native;
 pub mod observation_contract;
 pub mod op_registry;
 pub mod plan;
@@ -16,6 +17,7 @@ pub mod port_quant;
 pub mod splice;
 pub mod supernet;
 mod supernet_codec;
+pub mod train_stream;
 
 pub use canonical::{
     ComposeApprovalManifest, aggregate_artifact_content_sha256, canonical_doc_sha256,
@@ -47,9 +49,25 @@ pub use handoff::{
     reject_duplicate_json_keys, resolve_handoff_targets, validate_handoff,
     validate_surgery_map_ref,
 };
+pub use native::{
+    ActionBackendUsed, ActionCandidateKind, ActionCandidateV1, ActionDecisionStatus,
+    ActionEventOutcome, ActionEventSource, ActionEventV1, ActionRequestMode, ActionRequestV1,
+    ActionResponseV1, ActionScoreRowV1, CapabilityKey, CapabilitySupportState, ComputeRoute,
+    DEFAULT_NATIVE_KMAX, MAX_ACTION_CANDIDATES_WIRE, MAX_SAFE_WIRE_UINT, NativeChatMessage,
+    NativeCompositeManifestV1, NativeMemberFileRecord, NativeOutputKind, NativeRecipeDirect,
+    NativeRecipeForecast, NativeRecipeRouting, NativeRecipeTaps, NativeRecipeTrunk, NativeRecipeV1,
+    NativeRecipeWriteback, NativeRequestInput, NativeRequestMode, NativeRequestV1,
+    NativeResponseV1, RouteCaps, RoutePlan, RouteReceipt, TV_ACTION_EVENT_SCHEMA_V1,
+    TV_ACTION_REQUEST_SCHEMA_V1, TV_ACTION_RESPONSE_SCHEMA_V1, TV_NATIVE_COMPOSITE_SCHEMA_V1,
+    TV_NATIVE_DIRECT_HEAD_SCHEMA_V1, TV_NATIVE_RECIPE_SCHEMA_V1, TV_NATIVE_REQUEST_SCHEMA_V1,
+    TV_NATIVE_RESPONSE_SCHEMA_V1, TV_NATIVE_ROUTER_HEAD_SCHEMA_V1, WritebackConsumptionStatus,
+    canonical_json_sha256_excluding, is_valid_lower_sha256, is_valid_wire_id_token,
+    validate_action_wire_triplet, write_canonical_compact_json,
+};
 pub use observation_contract::{
     ClockProfileSpec, OBS_SITE_CAUSAL_LOOP1_GPU, OBS_SITE_EPILOGUE_POST_MIX_NORM,
-    OBS_SITE_FUSED_CAUSAL_H1, ObservationSiteContract, TV_OBSERVATION_CONTRACT_SCHEMA_V1,
+    OBS_SITE_FUSED_CAUSAL_H1, OBS_TOKEN_CHOICE_BOUNDARY, OBS_TOKEN_STATE_BOUNDARY,
+    ObservationSiteContract, TV_OBSERVATION_CONTRACT_SCHEMA_V1,
 };
 pub use op_registry::{
     GraphDigestBinding, OpBindingDiff, OpBindingSidecar, OpMathBinding, OpRegistry,
@@ -72,6 +90,13 @@ pub use supernet::{
     CanonicalSubnetKey, ConflictSet, ExpertSlotSpec, LayerExpertPool, LegalSubnetIndex,
     SampledSubnet, SharedEdgeSpec, SubnetConfig, SubnetConstraintSet, SupernetSpec,
     TV_SUPERNET_SCHEMA_V1, VerifiedCapabilityLabel,
+};
+pub use train_stream::{
+    CostNormalizationSpec, MemoryBudgetLimitsMib, NativeTrainPlan, StreamDataSpec,
+    StreamExecDeviceSpec, StreamExecutionMode, StreamObjectiveSpec, StreamPlan, StreamQueueSpec,
+    StreamRunConfigV1, StreamScopeSpec, TV_NATIVE_TRAIN_PLAN_SCHEMA_V1, TV_STREAM_PLAN_SCHEMA_V1,
+    TV_STREAM_RUN_SCHEMA_V1, TaskObjectiveKind, TaskObjectiveWeights, TrainableScopeKind,
+    TrainingStageId, UnifiedOptimizerSpec, VisitPhase, VisitPlanSpec,
 };
 
 use std::collections::BTreeMap;

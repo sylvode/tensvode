@@ -58,7 +58,7 @@ Tensvode uses **zero-SDK compilation**: the entire Rust workspace compiles clean
 
 ## 3. Codebase Organization
 
-Tensvode is structured as a single Cargo workspace (**229 crates across 24 subsystems**) with an enforced acyclic dependency graph (`scripts/check_dep_dag.py`) and strict safety lints (`unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"` across safe crates):
+Tensvode is structured as a single Cargo workspace (**231 crates across 24 subsystems**) with an enforced acyclic dependency graph (`scripts/check_dep_dag.py`) and strict safety lints (`unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"` across safe crates):
 
 - **Core, Quantization & Hardware Backends**: `core/`, `quant/` (13 crates: IR, codecs, transforms, calibration, planner, lowering, `TVQPACK` packer, recovery, bench), `backend/`, `cpu/`, `metal/`, `cuda/`, `cann/`
 - **Models & Loaders**: `model/` (attention, MLA, RoPE, DeltaNet, MoE, FFN, norms, heads, `tv-compose/v1` IR), `loader/` (sharded GGUF v2/v3, streaming `u64` SafeTensors, Ed25519 manifests, BPE/ByteLevel tokenizers)
@@ -74,7 +74,7 @@ Every commit is verified by automated checks across Linux (Zero-SDK), macOS (App
 
 ```sh
 python3 scripts/check_source_limits.py        # File size (< 2,000 lines) and LF line-ending checks
-python3 scripts/check_dep_dag.py --self-test  # Acyclic workspace dependency DAG check (229 crates)
+python3 scripts/check_dep_dag.py --self-test  # Acyclic workspace dependency DAG check (231 crates)
 python3 scripts/verify_rocm.py --self-test    # ROCm outer receipt schema, format oracles & negative-receipt checks
 cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
 cargo test --workspace --locked --no-default-features

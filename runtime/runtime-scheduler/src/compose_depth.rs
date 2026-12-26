@@ -454,6 +454,54 @@ impl DepthControllerConfig {
     }
 }
 
+/// Provenance tag distinguishing real session backend execution from the legacy scalar simulator
+/// reference (`D08`, `§1.1`, `§2.2` row 3, Gate 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DepthExecutionProvenance {
+    /// Driven by a real stateful `NativeSession` / causal trunk via [`RealDepthSessionBackend`].
+    RealSessionBackend,
+    /// Driven by the legacy scalar reference simulator (`apply_token_to_slots`); NEVER valid as
+    /// real model execution evidence.
+    ScalarSimulatorReference,
+}
+
+/// Receipt returned by one real session step inside [`RealDepthSessionBackend`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RealDepthBackendStepReceipt {
+    pub visited_layers: usize,
+    pub state_digest: String,
+}
+
+/// Callback contract allowing [`DepthSessionController`] to drive a real stateful `NativeSession`
+/// / causal trunk without cyclic crate dependencies (`D08`, `§2.2` row 3, `§11`).
+pub trait RealDepthSessionBackend {
+    /// Executes one token on `seq_id` locked at `locked_depth` inside `isolation_domain`.
+    /// Must fail closed with zero committed state mutation on error.
+    fn execute_token_at_depth(
+        &mut self,
+        seq_id: SeqId,
+        isolation_domain: &str,
+        locked_depth: usize,
+        token_id: u32,
+        control: &ControlVector,
+    ) -> CoreResult<RealDepthBackendStepReceipt>;
+
+    /// Atomically cold-replays `prefix_tokens` at `new_depth` into a clean candidate state,
+    /// verifies parity against a fresh cold session at `new_depth`, and commits on success,
+    /// returning `(candidate_state_digest, fresh_reference_digest)`.
+    fn cold_replay_prefix_to_depth(
+        &mut self,
+        seq_id: SeqId,
+        isolation_domain: &str,
+        old_depth: usize,
+        new_depth: usize,
+        prefix_tokens: &[u32],
+    ) -> CoreResult<(String, String)>;
+
+    /// Queries the real session's canonical committed state digest for `seq_id`.
+    fn current_state_digest(&self, seq_id: SeqId) -> CoreResult<String>;
+}
+
 /// Outcome of one controlled routing/execution step in [`DepthSessionController`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DepthStepOutcome {
@@ -466,6 +514,7 @@ pub struct DepthStepOutcome {
     pub elapsed_budget_ms: u64,
     pub visited_layers: usize,
     pub state_digest: String,
+    pub provenance: DepthExecutionProvenance,
 }
 
 /// Report emitted by [`DepthSessionController::switch_depth_with_cold_replay`].
@@ -479,6 +528,7 @@ pub struct ColdReplayReport {
     pub new_epoch: u64,
     pub candidate_state_digest: String,
     pub fresh_reference_digest: String,
+    pub provenance: DepthExecutionProvenance,
 }
 
 #[derive(Clone, Debug)]
@@ -490,9 +540,19 @@ struct DepthSessionRuntime {
     routing_steps_used: usize,
     elapsed_budget_ms: u64,
     epoch: u64,
+    provenance: Option<DepthExecutionProvenance>,
+    real_backend_digest: Option<String>,
 }
 
 impl DepthSessionRuntime {
+    fn effective_state_digest(&self) -> String {
+        if let Some(ref d) = self.real_backend_digest {
+            d.clone()
+        } else {
+            self.state_digest()
+        }
+    }
+
     fn state_digest(&self) -> String {
         let mut buf = Vec::with_capacity(256);
         buf.extend_from_slice(&(self.lock.locked_passes as u64).to_le_bytes());
@@ -645,6 +705,8 @@ impl DepthSessionController {
                 routing_steps_used: 0,
                 elapsed_budget_ms: 0,
                 epoch: 0,
+                provenance: None,
+                real_backend_digest: None,
             },
         );
         Ok(())
@@ -681,7 +743,13 @@ impl DepthSessionController {
                 "register session before querying state digest",
             ))
         })?;
-        Ok(sess.state_digest())
+        Ok(sess.effective_state_digest())
+    }
+
+    /// Returns the execution provenance locked onto `seq_id` (`None` before first step).
+    #[must_use]
+    pub fn session_provenance(&self, seq_id: SeqId) -> Option<DepthExecutionProvenance> {
+        self.sessions.get(&seq_id.0).and_then(|s| s.provenance)
     }
 
     /// Returns the current locked depth of `seq_id`.
@@ -728,6 +796,17 @@ impl DepthSessionController {
                 "register session before stepping",
             ))
         })?;
+        if sess.provenance == Some(DepthExecutionProvenance::RealSessionBackend) {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StateIncompatible,
+                &self.config.plan_digest,
+                Some(format!("session.{seq_id:?}")),
+                Some("provenance".to_string()),
+                "RealSessionBackend",
+                "ScalarSimulatorReference",
+                "cannot mix scalar simulator reference steps into a real backend session",
+            )));
+        }
 
         let next_steps = sess.routing_steps_used.saturating_add(1);
         let next_ms = sess.elapsed_budget_ms.saturating_add(step_latency_ms);
@@ -754,6 +833,7 @@ impl DepthSessionController {
                     next_ms, self.config.max_budget_ms
                 )
             };
+            sess.provenance = Some(DepthExecutionProvenance::ScalarSimulatorReference);
             return Ok(DepthStepOutcome {
                 seq_id,
                 applied_depth: fb_depth,
@@ -764,12 +844,14 @@ impl DepthSessionController {
                 elapsed_budget_ms: sess.elapsed_budget_ms,
                 visited_layers: 0,
                 state_digest: sess.state_digest(),
+                provenance: DepthExecutionProvenance::ScalarSimulatorReference,
             });
         }
 
         let visited_layers = sess.apply_token_to_slots(token_id, &self.config)?;
         sess.routing_steps_used = next_steps;
         sess.elapsed_budget_ms = next_ms;
+        sess.provenance = Some(DepthExecutionProvenance::ScalarSimulatorReference);
 
         Ok(DepthStepOutcome {
             seq_id,
@@ -781,6 +863,128 @@ impl DepthSessionController {
             elapsed_budget_ms: sess.elapsed_budget_ms,
             visited_layers,
             state_digest: sess.state_digest(),
+            provenance: DepthExecutionProvenance::ScalarSimulatorReference,
+        })
+    }
+
+    /// Drives one controlled step through a real stateful session backend (`NativeSession` /
+    /// causal trunk), tagging the outcome explicitly as [`DepthExecutionProvenance::RealSessionBackend`].
+    pub fn step_with_real_backend<B: RealDepthSessionBackend>(
+        &mut self,
+        seq_id: SeqId,
+        token_id: u32,
+        control: &ControlVector,
+        step_latency_ms: u64,
+        backend: &mut B,
+    ) -> CoreResult<DepthStepOutcome> {
+        if let Some(p) = control.target_loop_passes {
+            if p > self.config.max_passes || p < self.config.min_passes {
+                return Err(CoreError::compose(ComposeDiagnostic::new(
+                    ComposeErrorCode::DepthUnsupported,
+                    &self.config.plan_digest,
+                    Some(format!("session.{seq_id:?}")),
+                    Some("target_loop_passes".to_string()),
+                    format!("<= max_passes ({})", self.config.max_passes),
+                    p.to_string(),
+                    "requested loop passes exceed controller max_passes bound",
+                )));
+            }
+        }
+        self.bucket_scheduler
+            .validate_step_control(seq_id, control, &self.config.lattice)?;
+
+        let sess = self.sessions.get_mut(&seq_id.0).ok_or_else(|| {
+            CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::ValueUnknown,
+                &self.config.plan_digest,
+                Some(format!("session.{seq_id:?}")),
+                None,
+                "registered session",
+                "unknown seq_id",
+                "register session before stepping with real backend",
+            ))
+        })?;
+        if sess.provenance == Some(DepthExecutionProvenance::ScalarSimulatorReference) {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StateIncompatible,
+                &self.config.plan_digest,
+                Some(format!("session.{seq_id:?}")),
+                Some("provenance".to_string()),
+                "ScalarSimulatorReference",
+                "RealSessionBackend",
+                "cannot mix real session backend steps into a scalar simulator session",
+            )));
+        }
+
+        let next_steps = sess.routing_steps_used.saturating_add(1);
+        let next_ms = sess.elapsed_budget_ms.saturating_add(step_latency_ms);
+        let budget_reached =
+            next_steps > self.config.max_routing_steps || next_ms > self.config.max_budget_ms;
+
+        if budget_reached {
+            let fb_depth = self
+                .config
+                .fallback_depth
+                .ok_or(CoreError::Config("missing fallback_depth"))?;
+            let fb_action = self
+                .config
+                .fallback_action
+                .ok_or(CoreError::Config("missing fallback_action"))?;
+            let reason = if next_steps > self.config.max_routing_steps {
+                format!(
+                    "routing_step_budget_reached:{}>{}",
+                    next_steps, self.config.max_routing_steps
+                )
+            } else {
+                format!(
+                    "timeout_budget_reached:{}>{}",
+                    next_ms, self.config.max_budget_ms
+                )
+            };
+            let current_digest = match &sess.real_backend_digest {
+                Some(d) => d.clone(),
+                None => backend.current_state_digest(seq_id)?,
+            };
+            sess.provenance = Some(DepthExecutionProvenance::RealSessionBackend);
+            sess.real_backend_digest = Some(current_digest.clone());
+            return Ok(DepthStepOutcome {
+                seq_id,
+                applied_depth: fb_depth,
+                applied_action: fb_action,
+                fallback_activated: true,
+                fallback_reason: Some(reason),
+                routing_steps_used: sess.routing_steps_used,
+                elapsed_budget_ms: sess.elapsed_budget_ms,
+                visited_layers: 0,
+                state_digest: current_digest,
+                provenance: DepthExecutionProvenance::RealSessionBackend,
+            });
+        }
+
+        let receipt = backend.execute_token_at_depth(
+            seq_id,
+            &sess.isolation_domain,
+            sess.lock.locked_passes,
+            token_id,
+            control,
+        )?;
+        sess.committed_prefix_tokens.push(token_id);
+        sess.routing_steps_used = next_steps;
+        sess.elapsed_budget_ms = next_ms;
+        sess.provenance = Some(DepthExecutionProvenance::RealSessionBackend);
+        sess.real_backend_digest = Some(receipt.state_digest.clone());
+
+        Ok(DepthStepOutcome {
+            seq_id,
+            applied_depth: sess.lock.locked_passes,
+            applied_action: control.action,
+            fallback_activated: false,
+            fallback_reason: None,
+            routing_steps_used: sess.routing_steps_used,
+            elapsed_budget_ms: sess.elapsed_budget_ms,
+            visited_layers: receipt.visited_layers,
+            state_digest: receipt.state_digest,
+            provenance: DepthExecutionProvenance::RealSessionBackend,
         })
     }
 
@@ -834,6 +1038,17 @@ impl DepthSessionController {
                 "register session before cold replay depth switch",
             ))
         })?;
+        if existing.provenance == Some(DepthExecutionProvenance::RealSessionBackend) {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StateIncompatible,
+                &self.config.plan_digest,
+                Some(format!("session.{seq_id:?}")),
+                Some("provenance".to_string()),
+                "switch_depth_with_real_backend",
+                "switch_depth_with_cold_replay (scalar simulator)",
+                "use switch_depth_with_real_backend for real backend sessions",
+            )));
+        }
         let old_depth = existing.lock.locked_passes;
 
         // 1. Validate depth transition on a cloned lock (zero mutation on failure!).
@@ -849,6 +1064,8 @@ impl DepthSessionController {
             routing_steps_used: existing.routing_steps_used,
             elapsed_budget_ms: existing.elapsed_budget_ms,
             epoch: existing.epoch.saturating_add(1),
+            provenance: Some(DepthExecutionProvenance::ScalarSimulatorReference),
+            real_backend_digest: None,
         };
         for &tok in &existing.committed_prefix_tokens {
             let _ = candidate.apply_token_to_slots(tok, &self.config)?;
@@ -871,6 +1088,8 @@ impl DepthSessionController {
             routing_steps_used: 0,
             elapsed_budget_ms: 0,
             epoch: 0,
+            provenance: Some(DepthExecutionProvenance::ScalarSimulatorReference),
+            real_backend_digest: None,
         };
         for &tok in &existing.committed_prefix_tokens {
             let _ = fresh.apply_token_to_slots(tok, &self.config)?;
@@ -906,6 +1125,101 @@ impl DepthSessionController {
             new_epoch,
             candidate_state_digest: candidate_digest,
             fresh_reference_digest: fresh_digest,
+            provenance: DepthExecutionProvenance::ScalarSimulatorReference,
+        })
+    }
+
+    /// Atomically switches `seq_id` to `new_depth` by delegating prefix cold-replay to a real
+    /// session backend (`NativeSession` / causal trunk) and verifying exact parity (`D08`, `C06`).
+    pub fn switch_depth_with_real_backend<B: RealDepthSessionBackend>(
+        &mut self,
+        seq_id: SeqId,
+        new_depth: usize,
+        backend: &mut B,
+    ) -> CoreResult<ColdReplayReport> {
+        if new_depth == 0
+            || new_depth < self.config.min_passes
+            || new_depth > self.config.max_passes
+        {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::DepthUnsupported,
+                &self.config.plan_digest,
+                Some(format!("session.{seq_id:?}")),
+                Some("new_depth".to_string()),
+                format!(
+                    "depth in [{}, {}]",
+                    self.config.min_passes, self.config.max_passes
+                ),
+                new_depth.to_string(),
+                "target depth exceeds controller bounds",
+            )));
+        }
+        let existing = self.sessions.get(&seq_id.0).ok_or_else(|| {
+            CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::ValueUnknown,
+                &self.config.plan_digest,
+                Some(format!("session.{seq_id:?}")),
+                None,
+                "registered session",
+                "unknown seq_id",
+                "register session before real-backend cold replay depth switch",
+            ))
+        })?;
+        if existing.provenance == Some(DepthExecutionProvenance::ScalarSimulatorReference) {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StateIncompatible,
+                &self.config.plan_digest,
+                Some(format!("session.{seq_id:?}")),
+                Some("provenance".to_string()),
+                "RealSessionBackend",
+                "ScalarSimulatorReference",
+                "cannot run real-backend cold replay on a scalar simulator session",
+            )));
+        }
+        let old_depth = existing.lock.locked_passes;
+        let mut candidate_lock = existing.lock.clone();
+        let new_kv_epoch = candidate_lock.cold_replay_to_depth(new_depth)?;
+        let prefix = existing.committed_prefix_tokens.clone();
+        let domain = existing.isolation_domain.clone();
+
+        let (candidate_digest, fresh_digest) =
+            backend.cold_replay_prefix_to_depth(seq_id, &domain, old_depth, new_depth, &prefix)?;
+        if candidate_digest.is_empty() || candidate_digest != fresh_digest {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StateIncompatible,
+                &self.config.plan_digest,
+                Some(format!("session.{seq_id:?}")),
+                Some("cold_replay_parity".to_string()),
+                fresh_digest,
+                candidate_digest,
+                "real backend cold replay candidate state diverged from fresh session reference",
+            )));
+        }
+
+        let replayed_tokens = prefix.len();
+        let new_epoch = if let Some(sess) = self.sessions.get_mut(&seq_id.0) {
+            sess.lock = candidate_lock.clone();
+            sess.epoch = sess.epoch.saturating_add(1);
+            sess.provenance = Some(DepthExecutionProvenance::RealSessionBackend);
+            sess.real_backend_digest = Some(candidate_digest.clone());
+            sess.epoch
+        } else {
+            1
+        };
+        if let Some(sched_lock) = self.bucket_scheduler.session_mut(seq_id) {
+            *sched_lock = candidate_lock;
+        }
+
+        Ok(ColdReplayReport {
+            seq_id,
+            old_depth,
+            new_depth,
+            replayed_tokens,
+            new_kv_cleared_epoch: new_kv_epoch,
+            new_epoch,
+            candidate_state_digest: candidate_digest,
+            fresh_reference_digest: fresh_digest,
+            provenance: DepthExecutionProvenance::RealSessionBackend,
         })
     }
 }
@@ -1171,5 +1485,167 @@ mod tests {
         assert!(matches!(err_replay, CoreError::ResourceExhausted(_)));
         assert_eq!(ctrl.session_depth(SeqId(7)), Some(1));
         assert_eq!(ctrl.session_state_digest(SeqId(7)).unwrap(), old_digest);
+    }
+
+    struct MockRealSessionBackend {
+        per_seq: BTreeMap<u64, (usize, Vec<u32>)>,
+        fail_next_step: bool,
+        fail_next_replay: bool,
+    }
+
+    impl MockRealSessionBackend {
+        fn new() -> Self {
+            Self {
+                per_seq: BTreeMap::new(),
+                fail_next_step: false,
+                fail_next_replay: false,
+            }
+        }
+
+        fn digest_for(domain: &str, depth: usize, toks: &[u32]) -> String {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"real-session-v1:");
+            bytes.extend_from_slice(domain.as_bytes());
+            bytes.extend_from_slice(&(depth as u64).to_le_bytes());
+            for &t in toks {
+                bytes.extend_from_slice(&t.to_le_bytes());
+            }
+            sha256_hex(&bytes)
+        }
+    }
+
+    impl RealDepthSessionBackend for MockRealSessionBackend {
+        fn execute_token_at_depth(
+            &mut self,
+            seq_id: SeqId,
+            isolation_domain: &str,
+            locked_depth: usize,
+            token_id: u32,
+            _control: &ControlVector,
+        ) -> CoreResult<RealDepthBackendStepReceipt> {
+            if self.fail_next_step {
+                self.fail_next_step = false;
+                return Err(CoreError::ResourceExhausted("backend step OOM"));
+            }
+            let entry = self
+                .per_seq
+                .entry(seq_id.0)
+                .or_insert_with(|| (locked_depth, Vec::new()));
+            entry.0 = locked_depth;
+            entry.1.push(token_id);
+            let visited_layers = 6 + 12 * locked_depth + 6;
+            Ok(RealDepthBackendStepReceipt {
+                visited_layers,
+                state_digest: Self::digest_for(isolation_domain, locked_depth, &entry.1),
+            })
+        }
+
+        fn cold_replay_prefix_to_depth(
+            &mut self,
+            seq_id: SeqId,
+            isolation_domain: &str,
+            _old_depth: usize,
+            new_depth: usize,
+            prefix_tokens: &[u32],
+        ) -> CoreResult<(String, String)> {
+            if self.fail_next_replay {
+                self.fail_next_replay = false;
+                return Err(CoreError::ResourceExhausted("backend cold replay failed"));
+            }
+            let cand = Self::digest_for(isolation_domain, new_depth, prefix_tokens);
+            let fresh = Self::digest_for(isolation_domain, new_depth, prefix_tokens);
+            self.per_seq
+                .insert(seq_id.0, (new_depth, prefix_tokens.to_vec()));
+            Ok((cand, fresh))
+        }
+
+        fn current_state_digest(&self, seq_id: SeqId) -> CoreResult<String> {
+            let (d, toks) = self
+                .per_seq
+                .get(&seq_id.0)
+                .ok_or(CoreError::Config("unknown seq in real backend"))?;
+            Ok(Self::digest_for("tenant-a:dom-1", *d, toks))
+        }
+    }
+
+    #[test]
+    fn real_depth_session_backend_separates_provenance_and_rolls_back_on_failure() {
+        let mut ctrl = DepthSessionController::new(sample_controller_config()).unwrap();
+        ctrl.register_session(SeqId(10), 1).unwrap();
+        ctrl.register_session(SeqId(20), 1).unwrap();
+
+        let ctrl_d1 = ControlVector {
+            step_index: 0,
+            action: ActionKind::EmitToken,
+            target_loop_passes: Some(1),
+            writeback_gate_scale: 0.0,
+            confidence: 0.95,
+        };
+
+        // Legacy scalar path explicitly carries ScalarSimulatorReference provenance.
+        let sim_out = ctrl.step_with_control(SeqId(10), 7, &ctrl_d1, 5).unwrap();
+        assert_eq!(
+            sim_out.provenance,
+            DepthExecutionProvenance::ScalarSimulatorReference
+        );
+
+        // Real backend path explicitly carries RealSessionBackend provenance.
+        let mut backend = MockRealSessionBackend::new();
+        let real_out = ctrl
+            .step_with_real_backend(SeqId(20), 7, &ctrl_d1, 5, &mut backend)
+            .unwrap();
+        assert_eq!(
+            real_out.provenance,
+            DepthExecutionProvenance::RealSessionBackend
+        );
+        assert_eq!(real_out.visited_layers, 24);
+        assert_ne!(sim_out.state_digest, real_out.state_digest);
+
+        // Mixing simulator and real backend on either session MUST fail closed!
+        assert_eq!(
+            ctrl.step_with_real_backend(SeqId(10), 8, &ctrl_d1, 5, &mut backend)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::StateIncompatible)
+        );
+        assert_eq!(
+            ctrl.step_with_control(SeqId(20), 8, &ctrl_d1, 5)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::StateIncompatible)
+        );
+
+        // Failed real backend step or replay leaves depth lock & digest untouched.
+        let saved_digest = ctrl.session_state_digest(SeqId(20)).unwrap();
+        backend.fail_next_step = true;
+        assert!(
+            ctrl.step_with_real_backend(SeqId(20), 9, &ctrl_d1, 5, &mut backend)
+                .is_err()
+        );
+        assert_eq!(ctrl.session_state_digest(SeqId(20)).unwrap(), saved_digest);
+
+        backend.fail_next_replay = true;
+        assert!(
+            ctrl.switch_depth_with_real_backend(SeqId(20), 3, &mut backend)
+                .is_err()
+        );
+        assert_eq!(ctrl.session_depth(SeqId(20)), Some(1));
+        assert_eq!(ctrl.session_state_digest(SeqId(20)).unwrap(), saved_digest);
+
+        // Successful cold replay via real backend advances depth to 3 (48 visits/step).
+        let rep = ctrl
+            .switch_depth_with_real_backend(SeqId(20), 3, &mut backend)
+            .unwrap();
+        assert_eq!(rep.provenance, DepthExecutionProvenance::RealSessionBackend);
+        assert_eq!(rep.new_depth, 3);
+        assert_eq!(rep.replayed_tokens, 1);
+        let ctrl_d3 = ControlVector {
+            target_loop_passes: Some(3),
+            ..ctrl_d1
+        };
+        let d3_out = ctrl
+            .step_with_real_backend(SeqId(20), 9, &ctrl_d3, 10, &mut backend)
+            .unwrap();
+        assert_eq!(d3_out.visited_layers, 48);
     }
 }

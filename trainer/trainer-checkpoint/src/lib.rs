@@ -3,13 +3,28 @@
 //! `TrainerRngSuite` enabling byte-exact `N -> N+10` deterministic resume, plus full sharded
 //! SHA-256 verified manifests (`A4.05`).
 
+pub mod native_checkpoint;
 pub mod sharded;
+pub use native_checkpoint::{
+    CanonicalMasterTensor, DURABILITY_UNCONFIRMED_MARKER_FILE, DurabilityUnconfirmedMarker,
+    FoldOnceExportReceipt, LogicalLoraDeltaCandidate, LoraAliasViewTransform,
+    LoraFoldComponentRole, NATIVE_STREAM_ROOT_FILE, NativeCheckpointSaveOutcome,
+    NativeExactResumeExpectation, NativeReshardMigrationReceipt, NativeResumeMode,
+    NativeResumeOutcome, NativeStreamCheckpointRoot, NativeWarmStartProvenance,
+    NativeWarmStartTargetSpec, RecoveredNativeCheckpoint, TV_DURABILITY_UNCONFIRMED_SCHEMA_V1,
+    TV_NATIVE_RESHARD_RECEIPT_SCHEMA_V1, TV_NATIVE_STREAM_CKPT_SCHEMA_V1,
+    fold_lora_deltas_into_fp32_master_once, inspect_or_recover_native_checkpoint,
+    read_durability_unconfirmed_marker, reconcile_durability_unconfirmed_explicit,
+    resume_native_stream_checkpoint, save_native_stream_checkpoint,
+    save_native_stream_checkpoint_with_fault,
+};
 pub use sharded::{
     CheckpointRestoreBinding, CheckpointShardEntry, CheckpointShardKind, CheckpointTopology,
     DEFAULT_REQUIRED_SLOTS, QuantCheckpointState, QuantOptimizer8BitMoments,
-    SHARDED_MANIFEST_MAGIC, ShardedCheckpointManifest, ShardedCheckpointState, TVCKPT17_MAGIC,
-    TVCKPT17_MANIFEST_FILE, Tvckpt17Manifest, Tvckpt17ShardEntry, hex_lower,
-    load_tvckpt17_verified, save_tvckpt17_atomic, sha256_bytes,
+    SHARDED_MANIFEST_MAGIC, ShardedCheckpointManifest, ShardedCheckpointState,
+    ShardedSaveCommitState, ShardedSaveFaultPoint, ShardedSaveOutcome, TVCKPT17_MAGIC,
+    TVCKPT17_MANIFEST_FILE, Tvckpt17Manifest, Tvckpt17ShardEntry, classify_sharded_save_error,
+    hex_lower, load_tvckpt17_verified, save_tvckpt17_atomic, sha256_bytes,
 };
 
 use std::collections::BTreeMap;

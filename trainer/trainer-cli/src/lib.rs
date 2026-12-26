@@ -70,6 +70,8 @@ pub mod rsi_templates_scorer;
 pub mod rsi_train_loop;
 #[allow(clippy::collapsible_if, clippy::chunks_exact_to_as_chunks)]
 pub mod shard_schedule;
+pub mod stream_cmd;
+pub mod tv26_bench_harness;
 
 pub use shard_schedule::short_sha;
 
@@ -553,6 +555,8 @@ fn run_jsonl_dataset_training(
 pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
     let subcmd = args.get(1).map_or("smoke", String::as_str);
     match subcmd {
+        "stream" => stream_cmd::execute_tv_train_stream(args),
+        "tv26-bench" => tv26_bench_harness::execute_tv_train_tv26_bench(args),
         "smoke" => {
             let cfg = TrainerConfig {
                 total_steps: 10,
@@ -1098,7 +1102,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
         "--help" | "-h" | "help" => Ok(concat!(
             "tv-train (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") -- subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | recover | handoff | quant-recover | quant-handoff | modular | review-stats | eval | pair | bootstrap | release-approve | export | verify | score | rft | grpo | rm | prm | ppo | ddp | inkling | moe | help"
+            ") -- subcommands: capabilities | stream | tv26-bench | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | recover | handoff | quant-recover | quant-handoff | modular | review-stats | eval | pair | bootstrap | release-approve | export | verify | score | rft | grpo | rm | prm | ppo | ddp | inkling | moe | help"
         )
         .to_string()),
         other => {

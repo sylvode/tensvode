@@ -20,8 +20,12 @@ objc2-foundation = { workspace = true, optional = true }
 objc2-metal = { workspace = true, optional = true }
 
 [dependencies]
+tensvode-backend-event.workspace = true
 tensvode-core-dtype.workspace = true
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
 tensvode-metal-device.workspace = true
 tensvode-quant-codec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

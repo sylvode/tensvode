@@ -107,6 +107,7 @@ pub mod inkling2_strict;
     clippy::chunks_exact_to_as_chunks
 )]
 pub mod inkling2_tap;
+pub mod inkling2_topology_verify;
 pub mod inkling2_v5_verify;
 #[allow(
     clippy::collapsible_if,
@@ -159,6 +160,7 @@ pub mod multimodal_av;
 )]
 pub mod multimodal_av_encoder;
 pub mod multimodal_av_stream;
+pub mod native_model;
 #[allow(
     clippy::collapsible_if,
     clippy::manual_is_multiple_of,
@@ -438,6 +440,7 @@ pub use hw_autotune::{
     classify_apple_gpu_profile, detect_apple_gpu_profile, detect_hardware_profile,
     resolve_qwen4_autotune,
 };
+pub use inkling2_fused_decode::Inkling2ContinuationReceipt;
 pub use inkling2_gguf::{
     Inkling2ChatSession, Inkling2DiyCheckpoint, Inkling2GgufEngine, Inkling2LmHeadLora,
     Inkling2SlotRouterTrace, format_inkling2_turn_prompt, is_inkling2_loop_gguf,
@@ -451,6 +454,12 @@ pub use inkling2_tap::{
     Inkling2ComposeStepOutput, Inkling2HostTapCollector, Inkling2SiteWriteback,
     SITE_EPILOGUE_POST_MIX_NORM, SITE_LOOP_MSG, SITE_LOOP_PASS_END, SITE_PRELUDE_OUT,
     TapCollectorSnapshot,
+};
+pub use inkling2_topology_verify::{
+    ChunkedWriteReceipt, Inkling2BoundTensorDesc, Inkling2PresetKind, Inkling2TensorAxisOrder,
+    PayloadSegmentSource, VerifiedInkling2Topology, build_expected_bound_descriptors_for_spec,
+    map_short_conv_coord_inverse, map_source_to_short_conv_coord, map_source_to_w13_deinterleaved,
+    map_w13_deinterleaved_to_source, write_chunked_segments_synced,
 };
 pub use lora_adapter::{
     LoraAdapterBundle, ModelIdentityReceipt, ShardReceiptEntry, TV_LORA_SCHEMA_VERSION,
@@ -470,6 +479,13 @@ pub use multimodal_av_encoder::{
     AudioEncoderConfig, AudioGgufEncoder, EncodedAudioTokens, EncodedVideoTokens,
     MultimodalEmbeddingSplicer, MultimodalSpan, SplicedMultimodalSequence, VideoEncoderConfig,
     VideoGgufEncoder,
+};
+pub use native_model::{
+    CausalNativeSession, NativeDirectC1Head, NativeGeneration, NativeModel, NativePredictorMode,
+    NativePrefixDepthMode, NativeRenderedInput, NativeRouterHead, NativeSession,
+    NativeSessionInput, NativeStepOutput, NativeTemplateRenderer, NativeTrunkBackend,
+    PendingNativeStep, Qwen4HybridStreamState, Qwen4NativeTrunkConfig, StagedNativeStep,
+    build_action_response_from_step,
 };
 pub use nemotron_h::{
     NemotronHConfig, NemotronHLatentExpert, NemotronHLatentMoeLayer, NemotronHLayerOpKind,

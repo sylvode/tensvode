@@ -8,6 +8,9 @@ pub mod hotswap_manager;
 pub mod openai_serve;
 pub mod quant_control_http;
 mod quant_control_verifier;
+pub mod serve_action_decisions_http;
+pub mod serve_decisions_multiquery;
+pub mod serve_native_http;
 pub use chat_repl::run_cli_chat;
 pub use hotswap_manager::{
     HotSwapSnapshotManager, HotSwapStatus, ServedSnapshot, SnapshotExecutionIdentity,
@@ -16,8 +19,8 @@ pub use openai_serve::{
     PdServeRole, ServePdOptions, ServeRuntimeOptions, current_scoped_execution_config,
     run_cli_serve_with_options, run_cli_serve_with_pd, run_cli_serve_with_runtime,
     run_cli_serve_with_runtime_and_execution, serve_model_dir_on_listener_bounded,
-    serve_model_dir_on_listener_bounded_with_execution, serve_tvqpack_on_listener_bounded,
-    with_scoped_execution_config,
+    serve_model_dir_on_listener_bounded_with_execution, serve_native_bundle_on_listener_bounded,
+    serve_tvqpack_on_listener_bounded, with_scoped_execution_config,
 };
 pub use quant_control_http::{
     DEFAULT_QUANT_PLAN_CONTEXT_TOKENS, QUANT_TICKET_ALGORITHM_ED25519,
@@ -915,5 +918,127 @@ mod tests {
         let bad_cpu_stream =
             RequestedExecutionConfig::explicit(BackendKind::Cpu, 0, DeviceExecutionMode::Streamed);
         assert!(validate_requested_execution_config(&bad_cpu_stream).is_err());
+    }
+}
+
+pub mod native_bundle_seal {
+    use crate::serve_native_http::{
+        compute_candidate_model_content_digest, compute_native_manifest_bundle_digest,
+        open_verified_regular_member, stream_file_sha256_and_len,
+        verify_dir_no_symlinks_or_training_leaks, write_file_atomic_synced, write_json_synced,
+    };
+    use serde_json::Value;
+    use std::fs::{self, File};
+    use std::path::Path;
+    use tensvode_core_error::{CoreError, CoreResult};
+    use tensvode_model_head::{
+        export_head_bundle_to_readout_dir, import_readout_dir_to_head_bundle,
+    };
+    use tensvode_model_ir::*;
+
+    pub fn parse_native_recipe_strict(raw: &str) -> CoreResult<NativeRecipeV1> {
+        reject_duplicate_json_keys(raw)?;
+        serde_json::from_str(raw).map_err(|_| CoreError::Config("invalid NativeRecipeV1 JSON"))
+    }
+
+    pub fn build_native_obs_triplet_json(
+        bsha: &str,
+        h: usize,
+        tsha: &str,
+    ) -> CoreResult<([ObservationSiteContract; 3], [String; 3])> {
+        let prep = sha256_hex(b"tv-native-preprocess-v1");
+        let mk = |site: &str, p: usize, l: usize, v: usize, sel: &str| {
+            let mut c =
+                ObservationSiteContract::from_runtime_feature_mode(bsha, site, h, v, p, "cpu")?;
+            (c.layer_index, c.token_selection) = (l, sel.into());
+            (c.preprocess_sha256, c.template_sha256) = (prep.clone(), tsha.into());
+            c.validate()?;
+            let js = c.to_json_string();
+            Ok::<_, CoreError>((c, js))
+        };
+        let (c0, r0) = mk("loop1.raw_h1", 1, 3, 4, OBS_TOKEN_STATE_BOUNDARY)?;
+        let (c1, r1) = mk("loop1.raw_h1", 1, 3, 4, OBS_TOKEN_CHOICE_BOUNDARY)?;
+        let (c2, r2) = mk(
+            OBS_SITE_EPILOGUE_POST_MIX_NORM,
+            3,
+            5,
+            10,
+            "last_valid_causal",
+        )?;
+        Ok(([c0, c1, c2], [r0, r1, r2]))
+    }
+
+    pub fn ensure_tvqpack_tokenizer_64hex(bdir: &Path) -> CoreResult<String> {
+        let tp = bdir.join("tokenizer.json");
+        if !tp.is_file() {
+            let min =
+                br#"{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}"#;
+            write_file_atomic_synced(&tp, min)?;
+        }
+        let mut tf = File::open(&tp).map_err(|e| CoreError::IoError(e.to_string()))?;
+        let sha = stream_file_sha256_and_len(&mut tf, 32 << 20)?.1;
+        let qmp = bdir.join("quant.manifest.json");
+        if qmp.is_file() {
+            let raw = fs::read(&qmp).map_err(|e| CoreError::IoError(e.to_string()))?;
+            let mut qm: Value =
+                serde_json::from_slice(&raw).map_err(|_| CoreError::Config("qm"))?;
+            if let Some(o) = qm.as_object_mut() {
+                o.insert("tokenizer_sha256".into(), Value::String(sha.clone()));
+            }
+            write_json_synced(bdir, "quant.manifest.json", &qm)?;
+        }
+        Ok(sha)
+    }
+
+    pub fn export_verified_readout_sha(bundle: &HeadBundle, dir: &Path) -> CoreResult<String> {
+        let _ = export_head_bundle_to_readout_dir(bundle, dir)?;
+        Ok(import_readout_dir_to_head_bundle(dir)?.0.content_sha256())
+    }
+
+    pub fn seal_native_manifest_in_place(
+        dir: &Path,
+        rel_id: &str,
+        rec: &NativeRecipeV1,
+        fc_rel: &str,
+        exp_dig: &str,
+    ) -> CoreResult<NativeCompositeManifestV1> {
+        let actual = compute_candidate_model_content_digest(dir)?;
+        if actual != exp_dig {
+            return Err(CoreError::ArtifactVerify(
+                "model_content_digest drifted prior to seal",
+            ));
+        }
+        let mut files = Vec::new();
+        for rel in verify_dir_no_symlinks_or_training_leaks(dir)? {
+            if rel != "native.json" {
+                let mut mf = open_verified_regular_member(dir, &rel)?.1;
+                let (sz, sha) = stream_file_sha256_and_len(&mut mf, 64 << 30)?;
+                let role = rel.split('/').next().unwrap_or("member");
+                files.push(serde_json::json!({"role": role, "relative_path": rel, "size_bytes": sz, "sha256": sha}));
+            }
+        }
+        let bb = if dir.join("backbone/quant.manifest.json").is_file() {
+            "backbone/quant.manifest.json"
+        } else {
+            "backbone/config.json"
+        };
+        let (ow, fam, pred, z64) = (
+            &rec.backbone_owner,
+            &rec.family,
+            &rec.forecast.profile,
+            "0".repeat(64),
+        );
+        let gp = serde_json::to_string(&rec.trunk.generation_passes).unwrap_or_default();
+        let fl = serde_json::to_string(&files).unwrap_or_default();
+        let raw = format!(
+            r#"{{"schema":"{TV_NATIVE_COMPOSITE_SCHEMA_V1}","release_id":"{rel_id}","entry":"native.forward","family":"{fam}","backbone_owner":"{ow}","components":{{"{ow}":"{bb}","direct":"heads/direct/decision_config.json","forecast":"{fc_rel}","router":"heads/router/decision_config.json","language":"{ow}#lm_head"}},"readouts":{{"state":"{}","choice":"{}","language":"{}"}},"generation_passes":{gp},"predictor":"{pred}","external_model_reads":false,"context_baseline_tokens":{DEFAULT_CONTEXT_BASELINE_1M},"model_content_digest":"{actual}","calibrator_for_model_digest":"{actual}","bundle_digest":"{z64}","capabilities":[{{"family":"{fam}","source_layout":"native_composite_v1","dtype":"fp32","backend":"cpu","scope":"inference","op":"native.forward","direction":"forward","mode":"resident"}}],"files":{fl}}}"#,
+            rec.taps.state, rec.taps.choice, rec.taps.language
+        );
+        let mut m: NativeCompositeManifestV1 =
+            serde_json::from_str(&raw).map_err(|_| CoreError::Config("manifest"))?;
+        m.bundle_digest = compute_native_manifest_bundle_digest(&m)?;
+        m.validate_strict()?;
+        write_json_synced(dir, "native.json", &m)?;
+        Ok(m)
     }
 }

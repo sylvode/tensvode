@@ -10,9 +10,19 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
 tensvode-autodiff-core.workspace = true
+tensvode-autodiff-tape.workspace = true
+tensvode-autodiff-checkpoint.workspace = true
+tensvode-model-ir.workspace = true
+tensvode-model-head.workspace = true
+tensvode-model-jam.workspace = true
+tensvode-trainer-store.workspace = true
+tensvode-trainer-stream.workspace = true
 tensvode-dataset-core.workspace = true
 tensvode-dataset-collate.workspace = true
 tensvode-optimizer-core.workspace = true

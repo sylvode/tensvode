@@ -11,11 +11,11 @@ workspace = true
 
 [features]
 default = []
-cpu = ["tensvode-engine-sdk/cpu"]
-metal = ["tensvode-engine-sdk/metal"]
-cuda = ["tensvode-engine-sdk/cuda"]
-cann = ["tensvode-engine-sdk/cann"]
-rocm = ["tensvode-engine-sdk/rocm"]
+cpu = ["tensvode-engine-sdk/cpu", "tensvode-engine-builder/cpu"]
+metal = ["tensvode-engine-sdk/metal", "tensvode-engine-builder/metal"]
+cuda = ["tensvode-engine-sdk/cuda", "tensvode-engine-builder/cuda"]
+cann = ["tensvode-engine-sdk/cann", "tensvode-engine-builder/cann"]
+rocm = ["tensvode-engine-sdk/rocm", "tensvode-engine-builder/rocm"]
 quic = ["dep:tensvode-server-quic", "tensvode-server-quic/quic"]
 
 [dependencies]
@@ -28,6 +28,7 @@ tensvode-model-jam.workspace = true
 tensvode-runtime-request.workspace = true
 tensvode-runtime-lifecycle.workspace = true
 tensvode-engine-core.workspace = true
+tensvode-engine-builder.workspace = true
 tensvode-engine-plan.workspace = true
 tensvode-engine-sdk.workspace = true
 tensvode-decode-core.workspace = true

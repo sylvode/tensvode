@@ -16,8 +16,9 @@ workspace = true
 [features]
 default = ["cpu"]
 cpu = ["dep:tensvode-cpu-core", "tensvode-export-verify/cpu", "tensvode-engine-sdk/cpu"]
-metal = ["dep:tensvode-metal-core", "tensvode-export-verify/metal", "tensvode-engine-sdk/metal"]
-cuda = ["dep:tensvode-cuda-core", "dep:tensvode-cuda-device", "tensvode-export-verify/cuda", "tensvode-engine-sdk/cuda"]
+metal = ["dep:tensvode-metal-core", "dep:tensvode-metal-kernels", "tensvode-metal-kernels/metal", "tensvode-export-verify/metal", "tensvode-engine-sdk/metal"]
+cuda = ["dep:tensvode-cuda-core", "dep:tensvode-cuda-device", "dep:tensvode-cuda-kernels", "tensvode-export-verify/cuda", "tensvode-engine-sdk/cuda"]
+rocm = ["dep:tensvode-backend-rocm", "tensvode-export-verify/rocm", "tensvode-engine-sdk/rocm"]
 
 [dependencies]
 tensvode-core-types.workspace = true
@@ -26,6 +27,7 @@ tensvode-core-config.workspace = true
 tensvode-core-traits.workspace = true
 tensvode-autodiff-core.workspace = true
 tensvode-autodiff-tape.workspace = true
+tensvode-autodiff-checkpoint.workspace = true
 tensvode-autodiff-check.workspace = true
 tensvode-dataset-core.workspace = true
 tensvode-dataset-jsonl.workspace = true
@@ -60,6 +62,8 @@ tensvode-trainer-amp.workspace = true
 tensvode-trainer-eval.workspace = true
 tensvode-trainer-checkpoint.workspace = true
 tensvode-trainer-rng.workspace = true
+tensvode-trainer-store.workspace = true
+tensvode-trainer-stream.workspace = true
 tensvode-export-core.workspace = true
 tensvode-export-layout.workspace = true
 tensvode-export-safetensors.workspace = true
@@ -68,6 +72,7 @@ tensvode-export-verify.workspace = true
 tensvode-quant-recovery.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tensvode-engine-core.workspace = true
 tensvode-engine-plan.workspace = true
 tensvode-engine-builder.workspace = true
@@ -83,8 +88,11 @@ tensvode-model-core.workspace = true
 tensvode-model-state.workspace = true
 tensvode-cpu-core = { workspace = true, optional = true }
 tensvode-metal-core = { workspace = true, optional = true }
+tensvode-metal-kernels = { workspace = true, optional = true }
 tensvode-cuda-core = { workspace = true, optional = true }
 tensvode-cuda-device = { workspace = true, optional = true }
+tensvode-cuda-kernels = { workspace = true, optional = true }
+tensvode-backend-rocm = { workspace = true, optional = true }
 
 [dev-dependencies]
 tensvode-model-config.workspace = true

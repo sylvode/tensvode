@@ -431,6 +431,41 @@ impl LegalActionLattice {
         }
         Ok(())
     }
+
+    /// Validates an internal `ComputeRoute` against an explicit permitted route set (`§5.1`).
+    pub fn validate_compute_route(
+        &self,
+        route: crate::native::ComputeRoute,
+        allowed_routes: &[crate::native::ComputeRoute],
+        target_depth: Option<usize>,
+        graph_digest: &str,
+    ) -> CoreResult<()> {
+        if !allowed_routes.contains(&route) {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::PortSemantics,
+                graph_digest,
+                None,
+                Some("compute_route".to_string()),
+                format!("one of {allowed_routes:?}"),
+                format!("{route:?}"),
+                "restrict compute route to the model's permitted route lattice",
+            )));
+        }
+        if let Some(depth) = target_depth
+            && !self.allowed_depths.contains(&depth)
+        {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::DepthUnsupported,
+                graph_digest,
+                None,
+                Some("compute_route.depth".to_string()),
+                format!("one of {:?}", self.allowed_depths),
+                depth.to_string(),
+                "select a loop depth from the model's permitted depth set",
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Per-step control decision broadcast from Rank 0 across all TP workers (`C13`/`C20`/`F29`).
@@ -500,11 +535,13 @@ impl HeadBundle {
     }
 
     /// Rejects `Seeded` provenance, duplicate/unknown/missing keys, invalid shapes, or non-finite
-    /// weights before strict export/activation across `v1`, `v2`, and `v3`.
+    /// weights before strict export/activation across `v1`, `v2`, `v3`, and native direct/router heads.
     pub fn validate_strict(&self, expected_base_sha256: &str) -> CoreResult<()> {
         if self.schema != TV_COMPOSE_HEAD_SCHEMA_V1
             && self.schema != TV_COMPOSE_JEV_SCHEMA_V2
             && self.schema != TV_JEV_FORECAST_SCHEMA_V3
+            && self.schema != crate::native::TV_NATIVE_DIRECT_HEAD_SCHEMA_V1
+            && self.schema != crate::native::TV_NATIVE_ROUTER_HEAD_SCHEMA_V1
         {
             return Err(CoreError::ArtifactVerify("unexpected HeadBundle schema"));
         }

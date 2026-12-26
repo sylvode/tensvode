@@ -3,6 +3,7 @@
 //! & attention-LoRA backward pass, and `tv-jev-jam-composite/v1` parallel residual bridge for JEV.
 
 pub mod composite_release;
+pub mod full_adjoints;
 pub mod jam_bundle;
 pub mod jam_ckpt_parser;
 pub mod jam_lora_backward;
@@ -15,6 +16,7 @@ pub use composite_release::{
     publish_composite_release_atomic, resolve_composite_release_dir,
     rollback_composite_release_atomic, run_fixed_composite_candidate_probe,
 };
+pub use full_adjoints::{JamWindowBackwardInput, JamWindowBackwardOutput};
 pub use jam_bundle::{
     JamBundleVerifyReceipt, JamStandaloneBundle, PREDICTOR_MANIFEST_FILE,
     PREDICTOR_SAFETENSORS_FILE, PREDICTOR_TENSOR_INDEX_FILE,

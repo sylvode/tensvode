@@ -361,6 +361,17 @@ pub struct Inkling2CausalStepOutput {
     pub head_weight_clones: usize,
 }
 
+/// Continuation receipt decoupling `final_hidden` vs `logits`, `lm_head_calls`, and `WritebackConsumptionStatus` (`D08`).
+#[derive(Clone, Debug)]
+pub struct Inkling2ContinuationReceipt {
+    pub step: Inkling2CausalStepOutput,
+    pub lm_head_calls: usize,
+    pub executed_passes: usize,
+    pub writeback_status: tensvode_model_ir::WritebackConsumptionStatus,
+    pub writeback_pre_digest: Option<String>,
+    pub writeback_post_digest: Option<String>,
+}
+
 /// Resumable Loop-1 read-only probe boundary separating structured action readout (`lm_head_calls == 0`)
 /// from full text generation (`lm_head_calls == 1`) with exact state continuation (`J13`).
 #[derive(Clone, Debug)]
@@ -555,15 +566,23 @@ impl Inkling2CausalDecodeSession {
         Ok(cur)
     }
 
-    /// Executes a resumable causal Loop-1 probe (`prelude + pass 1`, `lm_head_calls == 0`) on a
-    /// cloned probe session so callers can read structured action forecasts before deciding whether
-    /// to continue into full text decode via [`Self::continue_from_loop1_probe`] without mutating
-    /// committed state on abort (`J13`).
+    /// Executes a resumable causal Loop-1 probe (`prelude + pass 1`, `lm_head_calls == 0`) (`J13`).
     pub fn probe_token_loop1(
         &self,
         weights: &Inkling2WorkingWeights,
         token_id: u32,
         embedded_head: Option<&JevMoRDecisionHead>,
+    ) -> CoreResult<(Self, Inkling2Loop1Probe)> {
+        self.probe_token_loop1_with_accel(weights, token_id, embedded_head, None)
+    }
+
+    /// Accelerator-capable Loop-1 probe (`prelude + pass 1`, `lm_head_calls == 0`) (`D08`).
+    pub fn probe_token_loop1_with_accel(
+        &self,
+        weights: &Inkling2WorkingWeights,
+        token_id: u32,
+        embedded_head: Option<&JevMoRDecisionHead>,
+        mut accel: Option<&mut dyn Inkling2CausalComputeAccel>,
     ) -> CoreResult<(Self, Inkling2Loop1Probe)> {
         if self.pos >= self.context_limit {
             return Err(CoreError::ResourceExhausted(
@@ -603,7 +622,7 @@ impl Inkling2CausalDecodeSession {
                 &mut blocks_norm,
                 None,
                 &mut staged.slots[ip],
-                &mut None,
+                &mut accel,
             )?;
         }
         let prelude = cur.clone();
@@ -620,7 +639,7 @@ impl Inkling2CausalDecodeSession {
                 &mut blocks_norm,
                 None,
                 &mut staged.slots[ip],
-                &mut None,
+                &mut accel,
             )?;
         }
         let decision_16d = if let Some(head) = embedded_head {
@@ -642,8 +661,7 @@ impl Inkling2CausalDecodeSession {
         Ok((staged, probe))
     }
 
-    /// Continues a staged Loop-1 probe through remaining loop passes (`1..num_passes`) + postlude +
-    /// LM head, producing output bit-exact identical to [`Self::step_token`] (`J13`).
+    /// Continues a staged Loop-1 probe through remaining loop passes + postlude + optional LM head (`J13`).
     pub fn continue_from_loop1_probe(
         &mut self,
         weights: &Inkling2WorkingWeights,
@@ -652,13 +670,58 @@ impl Inkling2CausalDecodeSession {
         embedded_writeback: Option<&ZeroInitGatedWritebackModule>,
         compute_logits: bool,
     ) -> CoreResult<Inkling2CausalStepOutput> {
+        self.continue_from_loop1_probe_with_options(
+            weights,
+            probe,
+            mode,
+            embedded_writeback,
+            compute_logits,
+            compute_logits,
+            None,
+            None,
+            None,
+        )
+        .map(|r| r.step)
+    }
+
+    /// Resumes a staged Loop-1 probe with decoupled `need_final_hidden` vs `compute_logits`,
+    /// optional hardware accelerator dispatch, and exact `WritebackConsumptionStatus` accounting (`D08`, `C07`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn continue_from_loop1_probe_with_options(
+        &mut self,
+        weights: &Inkling2WorkingWeights,
+        probe: Inkling2Loop1Probe,
+        mode: Inkling2WritebackEvalMode,
+        embedded_writeback: Option<&ZeroInitGatedWritebackModule>,
+        need_final_hidden: bool,
+        compute_logits: bool,
+        override_passes: Option<usize>,
+        external_signal_16d: Option<&[f32; 16]>,
+        mut accel: Option<&mut dyn Inkling2CausalComputeAccel>,
+    ) -> CoreResult<Inkling2ContinuationReceipt> {
+        use tensvode_model_ir::{WritebackConsumptionStatus, sha256_hex};
         let spec = &weights.spec;
         let h = spec.hidden_size;
         let eps = spec.rms_norm_eps;
         let n_phys = weights.layers.len();
         let start = spec.loop_start.min(n_phys);
         let end = spec.loop_end.min(n_phys);
-        let passes = spec.num_passes.max(1);
+        let default_passes = spec.num_passes.max(1);
+        let passes = match override_passes {
+            Some(p)
+                if p > 0
+                    && (spec.is_varloop || p == default_passes)
+                    && n_phys + p.saturating_sub(1) * (end - start) <= self.slots.len() =>
+            {
+                p
+            }
+            Some(_) => {
+                return Err(CoreError::InvalidLayout(
+                    "illegal override_passes in continue_from_loop1_probe_with_options",
+                ));
+            }
+            None => default_passes,
+        };
         let pos = probe.pos;
         let g = &weights.causal_global;
         let tau = 1.0_f32
@@ -667,12 +730,20 @@ impl Inkling2CausalDecodeSession {
                     .max(1.0_f32)
                     .ln();
 
-        let mut cur = probe.loop1_hidden.clone();
-        let mut blocks_norm = probe.blocks_norm;
+        let signal_16d = external_signal_16d.copied().unwrap_or(probe.decision_16d);
+        let (mut cur, mut blocks_norm) = (probe.loop1_hidden.clone(), probe.blocks_norm);
         let mut tracker = WritebackPassTracker::new();
-        let mut writeback_applied = false;
+        let (mut writeback_applied, mut wb_p2, mut wb_p3) = (false, false, false);
+        let (mut wb_pre_digest, mut wb_post_digest) = (None, None);
         let mut effective_alpha = 0.0_f32;
         let wb_site_opt = embedded_writeback.map(|w| w.site_id.clone());
+        let hash_f32 = |xs: &[f32]| {
+            sha256_hex(
+                &xs.iter()
+                    .flat_map(|v| v.to_bits().to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            )
+        };
 
         for pass_0based in 1..passes {
             let pass_1based = pass_0based + 1;
@@ -686,6 +757,9 @@ impl Inkling2CausalDecodeSession {
                 let slot = n_phys + (pass_0based - 1) * (end - start) + (ip - start);
                 let core_idx = ip - start;
                 let loop_ctx = g.loop_layers.get(core_idx).map(|lw| {
+                    if wb_p2 && pass_1based == 3 {
+                        wb_p3 = true;
+                    }
                     let msgs = mix_depth(&bank_norm, &bank_out, &lw.msg_query, 4, h);
                     (core_idx, msgs, lw)
                 });
@@ -702,7 +776,7 @@ impl Inkling2CausalDecodeSession {
                         .as_ref()
                         .map(|(ci, m, lw)| (*ci, m.as_slice(), *lw)),
                     &mut self.slots[slot],
-                    &mut None,
+                    &mut accel,
                 )?;
                 if let Some(wb) = embedded_writeback {
                     let actual_site = WritebackSiteId {
@@ -718,14 +792,28 @@ impl Inkling2CausalDecodeSession {
                                 "non-finite writeback gate_alpha in continue_from_loop1_probe",
                             ));
                         }
-                        if wb.apply_in_loop_with_gate_override(
-                            &mut cur,
-                            &probe.decision_16d,
-                            &actual_site,
-                            &mut tracker,
-                            alpha_override,
-                        )? {
-                            writeback_applied = true;
+                        if effective_alpha == 0.0_f32 {
+                            let saved = cur.clone();
+                            writeback_applied = wb.apply_in_loop_with_gate_override(
+                                &mut cur,
+                                &signal_16d,
+                                &actual_site,
+                                &mut tracker,
+                                alpha_override,
+                            )?;
+                            cur = saved;
+                        } else if passes >= 3 {
+                            wb_pre_digest = Some(hash_f32(&cur));
+                            if wb.apply_in_loop_with_gate_override(
+                                &mut cur,
+                                &signal_16d,
+                                &actual_site,
+                                &mut tracker,
+                                alpha_override,
+                            )? {
+                                (writeback_applied, wb_p2, wb_post_digest) =
+                                    (true, true, Some(hash_f32(&cur)));
+                            }
                         }
                     }
                 }
@@ -743,26 +831,51 @@ impl Inkling2CausalDecodeSession {
                 &mut blocks_norm,
                 None,
                 &mut self.slots[ip],
-                &mut None,
+                &mut accel,
             )?;
         }
         self.pos = pos.saturating_add(1);
-        if !compute_logits {
-            return Ok(Inkling2CausalStepOutput {
+        let writeback_status = match embedded_writeback {
+            Some(wb) if mode.alpha_override().unwrap_or(wb.gate_alpha) != 0.0_f32 => {
+                if wb_p2 && wb_p3 {
+                    WritebackConsumptionStatus::ExecutedAndConsumed
+                } else {
+                    WritebackConsumptionStatus::ComputedOnly
+                }
+            }
+            _ => WritebackConsumptionStatus::Disabled,
+        };
+        let mk_rcpt = |fh: Vec<f32>, lg: Vec<f32>, calls: usize| Inkling2ContinuationReceipt {
+            step: Inkling2CausalStepOutput {
                 loop1_hidden: probe.loop1_hidden,
-                final_hidden: Vec::new(),
-                logits: Vec::new(),
-                decision_16d: probe.decision_16d,
+                final_hidden: fh,
+                logits: lg,
+                decision_16d: signal_16d,
                 writeback_applied,
                 writeback_site: wb_site_opt,
                 writeback_gate_alpha: effective_alpha,
                 head_eval_calls: 1,
                 head_weight_clones: 0,
-            });
+            },
+            lm_head_calls: calls,
+            executed_passes: passes,
+            writeback_status,
+            writeback_pre_digest: wb_pre_digest,
+            writeback_post_digest: wb_post_digest,
+        };
+        if !need_final_hidden && !compute_logits {
+            return Ok(mk_rcpt(Vec::new(), Vec::new(), 0));
         }
         let mixed = mix_depth(&blocks_norm, &cur, &g.output_res_query, 1, h);
         let final_hidden = rms_norm_with_weight(&mixed[0], &weights.final_norm, eps);
-        let mut logits = parallel_matvec_f32(&weights.lm_head, &final_hidden, spec.vocab_size, h);
+        if !compute_logits {
+            return Ok(mk_rcpt(final_hidden, Vec::new(), 0));
+        }
+        let mut logits = if let Some(gpu) = accel {
+            gpu.project_lm_head(&final_hidden)?
+        } else {
+            parallel_matvec_f32(&weights.lm_head, &final_hidden, spec.vocab_size, h)
+        };
         if g.final_logit_softcapping > 0.0_f32 {
             let cap = g.final_logit_softcapping;
             let inv_cap = 1.0_f32 / cap;
@@ -776,17 +889,15 @@ impl Inkling2CausalDecodeSession {
                 *v = f32::NEG_INFINITY;
             }
         }
-        Ok(Inkling2CausalStepOutput {
-            loop1_hidden: probe.loop1_hidden,
-            final_hidden,
+        Ok(mk_rcpt(
+            if need_final_hidden {
+                final_hidden
+            } else {
+                Vec::new()
+            },
             logits,
-            decision_16d: probe.decision_16d,
-            writeback_applied,
-            writeback_site: wb_site_opt,
-            writeback_gate_alpha: effective_alpha,
-            head_eval_calls: 1,
-            head_weight_clones: 0,
-        })
+            1,
+        ))
     }
 
     /// Executes one full causal autoregressive token step on CPU.

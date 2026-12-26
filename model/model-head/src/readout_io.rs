@@ -14,12 +14,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_model_ir::{
-    HeadBundle, HeadTensorEntry, TV_COMPOSE_HEAD_SCHEMA_V1, reject_duplicate_json_keys, sha256_hex,
+    HeadBundle, HeadTensorEntry, TV_COMPOSE_HEAD_SCHEMA_V1, TV_NATIVE_DIRECT_HEAD_SCHEMA_V1,
+    TV_NATIVE_ROUTER_HEAD_SCHEMA_V1, reject_duplicate_json_keys, sha256_hex,
 };
 
 use crate::compose_heads::JevCandidateScoringHead;
+use crate::direct_policy::JointChoiceHeadC1;
 use crate::jev_forecast::{ForecastHeadV3, TV_JEV_FORECAST_SCHEMA_V3};
 use crate::jev_mor::{JEV_DOMAIN_OBJECTIVE_NAMES, JevMoRDecisionHead, TV_COMPOSE_JEV_SCHEMA_V2};
+use crate::route_policy::RoutePolicyHead;
 
 pub const READOUT_SAFETENSORS_FILE: &str = "readout.safetensors";
 pub const DECISION_CONFIG_FILE: &str = "decision_config.json";
@@ -354,9 +357,35 @@ pub fn export_head_bundle_to_readout_dir(
                 Vec::new(),
             )
         }
+        TV_NATIVE_DIRECT_HEAD_SCHEMA_V1 => {
+            let c1 = JointChoiceHeadC1::from_head_bundle(bundle)?;
+            (
+                "NativeJointChoiceHeadC1",
+                c1.hidden_dim,
+                None,
+                c1.k_max,
+                1.0_f32,
+                0.5_f32,
+                0.5_f32,
+                Vec::new(),
+            )
+        }
+        TV_NATIVE_ROUTER_HEAD_SCHEMA_V1 => {
+            let router = RoutePolicyHead::from_head_bundle(bundle)?;
+            (
+                "NativeRoutePolicyHead",
+                router.hidden_dim,
+                Some(router.proj_dim),
+                crate::route_policy::NUM_COMPUTE_ROUTES,
+                1.0_f32,
+                router.min_direct_confidence.clamp(0.0, 1.0),
+                0.5_f32,
+                Vec::new(),
+            )
+        }
         _ => {
             return Err(CoreError::ArtifactVerify(
-                "unsupported HeadBundle schema for readout export (expected v1, v2, or v3)",
+                "unsupported HeadBundle schema for readout export (expected v1, v2, v3, or native direct/router)",
             ));
         }
     };
@@ -518,12 +547,14 @@ pub fn import_readout_dir_to_head_bundle(dir: &Path) -> CoreResult<(HeadBundle, 
     let tbl = doc.as_table().ok_or(CoreError::ArtifactCorrupted(
         "decision_config.json must be object",
     ))?;
-    const KNOWN_CFG_KEYS: [&str; 17] = [
+    const KNOWN_CFG_KEYS: [&str; 19] = [
         "schema",
         "architecture",
         "hidden_dim",
         "latent_dim",
         "action_dim",
+        "k_max",
+        "proj_dim",
         "calibration_temp",
         "temperature",
         "gate_temp",
@@ -623,12 +654,14 @@ pub fn import_readout_dir_to_head_bundle(dir: &Path) -> CoreResult<(HeadBundle, 
     }
 
     let candidate_codec_version = match schema.as_str() {
-        TV_COMPOSE_HEAD_SCHEMA_V1 => 1,
+        TV_COMPOSE_HEAD_SCHEMA_V1
+        | TV_NATIVE_DIRECT_HEAD_SCHEMA_V1
+        | TV_NATIVE_ROUTER_HEAD_SCHEMA_V1 => 1,
         TV_COMPOSE_JEV_SCHEMA_V2 => 2,
         TV_JEV_FORECAST_SCHEMA_V3 => 3,
         _ => {
             return Err(CoreError::ArtifactVerify(
-                "unsupported schema in decision_config.json (expected v1, v2, or v3)",
+                "unsupported schema in decision_config.json (expected v1, v2, v3, or native direct/router)",
             ));
         }
     };
@@ -671,6 +704,28 @@ pub fn import_readout_dir_to_head_bundle(dir: &Path) -> CoreResult<(HeadBundle, 
                 ));
             }
             (v3.hidden_dim, v3.action_dim)
+        }
+        TV_NATIVE_DIRECT_HEAD_SCHEMA_V1 => {
+            let c1 = JointChoiceHeadC1::from_head_bundle(&bundle)?;
+            if let Some(km) = doc.get("k_max").and_then(DocValue::as_usize)
+                && km != c1.k_max
+            {
+                return Err(CoreError::InvalidLayout(
+                    "native direct head k_max mismatch vs readout tensors",
+                ));
+            }
+            (c1.hidden_dim, c1.k_max)
+        }
+        TV_NATIVE_ROUTER_HEAD_SCHEMA_V1 => {
+            let router = RoutePolicyHead::from_head_bundle(&bundle)?;
+            if let Some(pd) = doc.get("proj_dim").and_then(DocValue::as_usize)
+                && pd != router.proj_dim
+            {
+                return Err(CoreError::InvalidLayout(
+                    "native router head proj_dim mismatch vs readout tensors",
+                ));
+            }
+            (router.hidden_dim, crate::route_policy::NUM_COMPUTE_ROUTES)
         }
         _ => unreachable!(),
     };
@@ -825,5 +880,40 @@ mod tests {
             !dir_fail.exists(),
             "failed readout export must leave zero partial files or directories"
         );
+
+        // 4. Native C1 direct head & RoutePolicyHead round-trip cleanly
+        let c1 = JointChoiceHeadC1::try_new_seeded(8, 6, 42).unwrap();
+        let bc1 = c1
+            .to_head_bundle(
+                "c1-rt",
+                &sha_base,
+                "8".repeat(64),
+                "7".repeat(64),
+                "trained_c1",
+            )
+            .unwrap();
+        bc1.validate_strict(&sha_base).unwrap();
+        let dir_c1 = tmp_dir("c1");
+        let _ = export_head_bundle_to_readout_dir(&bc1, &dir_c1).unwrap();
+        let (imp_c1, _) = import_readout_dir_to_head_bundle(&dir_c1).unwrap();
+        assert_eq!(JointChoiceHeadC1::from_head_bundle(&imp_c1).unwrap(), c1);
+        let _ = fs::remove_dir_all(&dir_c1);
+
+        let rhead = RoutePolicyHead::try_new_seeded(6, 3, 91).unwrap();
+        let brh = rhead
+            .to_head_bundle(
+                "rt-rt",
+                &sha_base,
+                "8".repeat(64),
+                "7".repeat(64),
+                "trained_rt",
+            )
+            .unwrap();
+        brh.validate_strict(&sha_base).unwrap();
+        let dir_rh = tmp_dir("router");
+        let _ = export_head_bundle_to_readout_dir(&brh, &dir_rh).unwrap();
+        let (imp_rh, _) = import_readout_dir_to_head_bundle(&dir_rh).unwrap();
+        assert_eq!(RoutePolicyHead::from_head_bundle(&imp_rh).unwrap(), rhead);
+        let _ = fs::remove_dir_all(&dir_rh);
     }
 }

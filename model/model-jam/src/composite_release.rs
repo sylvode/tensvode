@@ -45,6 +45,7 @@ use tensvode_model_ir::{
     reject_duplicate_json_keys, sha256_hex,
 };
 
+pub use crate::full_adjoints::{JamWindowBackwardInput, JamWindowBackwardOutput};
 use crate::jam_bundle::{
     JamStandaloneBundle, PREDICTOR_MANIFEST_FILE, PREDICTOR_SAFETENSORS_FILE,
     PREDICTOR_TENSOR_INDEX_FILE, validate_bundle_member_no_symlink, write_sync,

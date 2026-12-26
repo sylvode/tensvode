@@ -7,15 +7,38 @@
 pub mod amp_txn;
 #[allow(clippy::collapsible_if)]
 pub mod modular_loop;
+pub mod native_bptt;
+pub mod native_joint;
 pub mod quant_recovery_driver;
 #[allow(clippy::collapsible_if)]
 pub mod recovery_loop;
+pub mod stream_step;
 
 pub use amp_txn::{
     ActiveStepAdamW, AmpTxnStepOutcome, PerParamActiveTracker, execute_amp_step_transaction,
 };
 pub use modular_loop::{
     ActiveSubnetConfig, ModularStage, ModularStepReceipt, ModularSupernetTrainer, SupernetParamRole,
+};
+pub use native_bptt::{
+    ActivationTapCoord, BpttNumericPrecision, BpttParamGradMap, DenseMicroGraphConfig,
+    DenseTransformerLayer, DenseTransformerMicroGraph, DifferentiableLinearProj,
+    FiniteDiffCheckReport, FrozenQuantView, GradientConfluenceAccumulator, Inkling2ForwardTaps,
+    Inkling2LoopedBpttConfig, Inkling2LoopedMicroGraph, InklingTrainingPathKind, LinearBaseStorage,
+    LoraAdapterPair, NativeCompositeHeads, PostCommitTargetStateEncoder, RmsNormParam, SwiGluMlp,
+    TapSiteKind, c0_choice_loss_and_grads, central_fd_step,
+    run_simplified_wq_tanh_wo_control_baseline_only, sharded_global_lse_cross_entropy_fwd_bwd,
+    verify_analytic_vs_numeric_slice,
+};
+pub use native_joint::{
+    BehaviorPolicyOrigin, ChoiceSupervision, DisjointSplitManifest,
+    ExactSamplingEnumerationReceipt, GradientConfluenceAuditReport, GrpoActionRecord, GrpoGroup,
+    GrpoStepTelemetry, GrpoSubchoiceRecord, GrpoSubsamplingMode, GrpoTrajectoryRecord,
+    NativeJamWindowSupervision, NativeJointStageRunner, NativeMultitaskWindowEval,
+    NativeWindowSample, Rational128, SuccessorCollapseAuditReport, SuccessorEvalRecord,
+    audit_gradient_confluence, audit_successor_representation, canonical_s2_jam_lora_layers,
+    compute_action_level_grpo_step, evaluate_native_multitask_window, validate_joint_claim,
+    verify_exact_inverse_inclusion_enumeration,
 };
 pub use quant_recovery_driver::{
     MAX_V100_RECOVERY_SECS, QuantRecoveryTrainConfig, QuantRecoveryTrainOutcome,
@@ -26,6 +49,11 @@ pub use recovery_loop::{
     DeliveryQuantFormat, RecoveryEvalReceipt, RecoveryRunOutcome, RecoveryStage,
     RecoveryTensorRole, RecoveryTrainer, RecoveryWhitelist, RepackedDeliveryArtifact,
     repack_and_reload_delivery, select_recovery_candidate_on_delivery,
+};
+pub use stream_step::{
+    LogicalVisitGrad, ParamDistributionKind, StreamExactResumeBinding, StreamOptimizerCheckpoint,
+    StreamParamLayoutBinding, StreamStepCommitOutcome, TaskMicrobatchContribution,
+    TransactionalStreamOptimizer, unified_spec_to_adamw_config,
 };
 
 use std::collections::BTreeMap;

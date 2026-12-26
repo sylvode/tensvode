@@ -1,0 +1,23 @@
+[package]
+name = "tensvode-trainer-stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-dtype.workspace = true
+tensvode-backend-event.workspace = true
+tensvode-model-ir.workspace = true
+tensvode-autodiff-checkpoint.workspace = true
+tensvode-distributed-core.workspace = true
+tensvode-trainer-store.workspace = true

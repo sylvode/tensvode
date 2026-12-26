@@ -39,10 +39,11 @@ use crate::component_cli::{
 };
 use crate::component_safety::{OutputAliasGuard, write_bytes_synced};
 
-/// Dispatches `tv compose <inspect|validate|diff|compile|compare|apply|undo|verify|families|adapt> ...`.
+/// Dispatches `tv compose <inspect|validate|diff|compile|compare|apply|undo|verify|families|adapt|native> ...`.
 pub fn execute_tv_compose(args: &[String]) -> CoreResult<String> {
     let sub = args.get(2).map(String::as_str).unwrap_or("help");
     match sub {
+        "native" => crate::compose_native_cli::execute_tv_compose_native(args),
         "inspect" => run_inspect(args),
         "validate" => run_validate(args),
         "diff" => run_diff(args),
@@ -54,7 +55,7 @@ pub fn execute_tv_compose(args: &[String]) -> CoreResult<String> {
         "families" => run_families(args),
         "adapt" => run_adapt(args),
         _ => Err(CoreError::Config(
-            "tv compose requires subcommand: inspect | validate | diff | compile | compare | apply | undo | verify | families | adapt",
+            "tv compose requires subcommand: inspect | validate | diff | compile | compare | apply | undo | verify | families | adapt | native",
         )),
     }
 }

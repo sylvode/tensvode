@@ -727,7 +727,7 @@ pub(crate) mod ext;
 mod hotswap_http;
 pub(crate) use hotswap_http::LiveSnapshotPayload;
 #[path = "serve_identity.rs"]
-mod identity;
+pub(crate) mod identity;
 #[path = "serve_route_admission.rs"]
 mod route_admission;
 #[path = "serve_anthropic_http.rs"]
@@ -735,7 +735,7 @@ mod serve_anthropic_http;
 #[path = "serve_candidate_parse.rs"]
 mod serve_candidate_parse;
 #[path = "serve_decisions_http.rs"]
-mod serve_decisions_http;
+pub(crate) mod serve_decisions_http;
 #[path = "serve_decisions_window.rs"]
 mod serve_decisions_window;
 #[path = "serve_forecasts_http.rs"]
@@ -769,6 +769,52 @@ impl ServerState {
         &self.compose_hotswap.batch_scheduler
     }
 
+    pub(crate) fn native_runtime(
+        &self,
+    ) -> Option<Arc<crate::serve_native_http::NativeBundleRuntime>> {
+        crate::serve_native_http::lookup_server_native_runtime(Arc::as_ptr(&self.realtime) as usize)
+    }
+
+    pub(crate) fn attach_native_runtime(
+        &self,
+        runtime: Arc<crate::serve_native_http::NativeBundleRuntime>,
+    ) {
+        crate::serve_native_http::register_server_native_runtime(
+            Arc::as_ptr(&self.realtime) as usize,
+            runtime,
+        );
+    }
+
+    pub(crate) fn score_mounted_jev_options(
+        &self,
+        question_prompt: &str,
+        instructions_text: &str,
+        option_descriptions: &[String],
+    ) -> CoreResult<Vec<f32>> {
+        let snap = self.active_payload();
+        let (head, _, src) = snap.decision_lease.require_mounted_head()?;
+        let (hidden, _) = serve_decisions_http::extract_single_pass_hidden(
+            &snap.backend,
+            question_prompt,
+            head.hidden_dim,
+            src,
+        )?;
+        let mut embs = Vec::with_capacity(option_descriptions.len());
+        for desc in option_descriptions {
+            let tag = format!("{instructions_text}::{desc}");
+            embs.push(tensvode_model_head::deterministic_action_embedding(
+                &tag,
+                head.action_dim,
+            ));
+        }
+        let (raw, _) = head.score_candidates_raw(&hidden, &embs)?;
+        Ok(
+            tensvode_model_head::calibrate_once(&raw, head.calibration_temp)?
+                .as_slice()
+                .to_vec(),
+        )
+    }
+
     #[cfg(test)]
     pub(super) fn with_batch_scheduler(
         mut self,
@@ -776,6 +822,14 @@ impl ServerState {
     ) -> Self {
         self.compose_hotswap.batch_scheduler = scheduler;
         self
+    }
+}
+
+impl Drop for ServerState {
+    fn drop(&mut self) {
+        crate::serve_native_http::unregister_server_native_runtime(
+            Arc::as_ptr(&self.realtime) as usize
+        );
     }
 }
 
@@ -1106,6 +1160,18 @@ fn handle_connection(
         return;
     }
 
+    if crate::serve_native_http::try_handle_native_route(
+        req.method.as_str(),
+        req.path.as_str(),
+        req.query.as_deref(),
+        &req.headers,
+        &req.body,
+        &mut stream,
+        &state,
+    ) {
+        return;
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
             let body = identity::format_health_json(&state);
@@ -1203,8 +1269,31 @@ fn handle_connection(
         ("POST", "/v1/decisions") => {
             serve_decisions_http::handle_decisions_http(&mut stream, &state, &req.body);
         }
+        ("POST", "/v1/systemone") => {
+            crate::serve_decisions_multiquery::handle_system_one_http(
+                &mut stream,
+                &state,
+                &req.body,
+                &req.headers,
+            );
+        }
+        ("POST", "/v1/action-decisions") => {
+            crate::serve_action_decisions_http::handle_action_decisions_http(
+                &mut stream,
+                &state,
+                &req.body,
+            );
+        }
         ("POST", "/v1/forecasts") => {
-            serve_forecasts_http::handle_forecasts_http(&mut stream, &state, &req.body);
+            if let Some(native_rt) = state.native_runtime() {
+                serve_forecasts_v3::handle_native_forecasts_compat(
+                    &mut stream,
+                    &native_rt,
+                    &req.body,
+                );
+            } else {
+                serve_forecasts_http::handle_forecasts_http(&mut stream, &state, &req.body);
+            }
         }
         ("POST", "/v1/forecasts/rollback") => {
             serve_forecasts_v3::handle_forecasts_rollback_http(&mut stream, &state, &req.body);
@@ -1404,15 +1493,27 @@ pub fn run_cli_serve_with_runtime_and_execution(
         ));
     }
     with_scoped_execution_config(execution_config, || {
+        let native_dir = opts.native_bundle_path.as_deref().or_else(|| {
+            model_dir.filter(|p| {
+                p.join("native.json").is_file() || p.join("native_generations.json").is_file()
+            })
+        });
         let t_load = Instant::now();
-        let (model_id, backend, receipt) =
-            identity::load_serve_backend_and_receipt(model_dir, &opts)?;
-        if model_dir.is_some() {
-            crate::verify_loaded_backend_matches_policy(
-                backend.backend_label(),
-                &execution_config,
-            )?;
-        }
+        let (native_rt_opt, (model_id, backend, receipt)) = if let Some(nb_dir) = native_dir {
+            let nrt =
+                crate::serve_native_http::NativeBundleRuntime::open(nb_dir, execution_config)?;
+            let triple = identity::build_native_serve_identity(&nrt, nb_dir, &opts)?;
+            (Some(nrt), triple)
+        } else {
+            let triple = identity::load_serve_backend_and_receipt(model_dir, &opts)?;
+            if model_dir.is_some() {
+                crate::verify_loaded_backend_matches_policy(
+                    triple.1.backend_label(),
+                    &execution_config,
+                )?;
+            }
+            (None, triple)
+        };
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
         let listener = TcpListener::bind((host, port))
@@ -1447,6 +1548,9 @@ pub fn run_cli_serve_with_runtime_and_execution(
             opts.jev_head_path.as_deref(),
             opts.effective_allow_builtin_jev(),
         )?);
+        if let Some(nrt) = native_rt_opt {
+            state.attach_native_runtime(nrt);
+        }
         state
             .realtime
             .configure(local_addr.port(), &opts.realtime)?;
@@ -1553,6 +1657,34 @@ pub fn serve_model_dir_on_listener_bounded_with_execution(
         )?);
         serve_on_listener_with_security(listener, state, security, Some(max_requests))
     })
+}
+
+/// Serves an exact number of HTTP requests on a pre-bound loopback `TcpListener` backed by a
+/// single-load `tv-native-composite/v1` release directory or release root (`D21`, `C09`).
+pub fn serve_native_bundle_on_listener_bounded(
+    listener: &TcpListener,
+    bundle_dir: &Path,
+    opts: ServeRuntimeOptions,
+    max_requests: usize,
+) -> CoreResult<usize> {
+    let exec_cfg = current_scoped_execution_config();
+    crate::validate_requested_execution_config(&exec_cfg)?;
+    let nrt = crate::serve_native_http::NativeBundleRuntime::open(bundle_dir, exec_cfg)?;
+    let (model_id, backend, rcpt) = identity::build_native_serve_identity(&nrt, bundle_dir, &opts)?;
+    let bind_port = listener.local_addr().ok().map(|a| a.port());
+    let security = Arc::new(serve_security::ServeSecurityConfig {
+        bind_port,
+        access: opts.access,
+        api_key: opts.api_key.clone(),
+        cors_origin: opts.cors_origin.clone(),
+        ..serve_security::ServeSecurityConfig::default()
+    });
+    let pd = ext::PdRuntimeTracker::from_options(&opts.pd)?;
+    let state = Arc::new(ServerState::try_new_state_with_jev(
+        model_id, None, backend, rcpt, pd, None, false,
+    )?);
+    state.attach_native_runtime(nrt);
+    serve_on_listener_with_security(listener, state, security, Some(max_requests))
 }
 
 #[cfg(test)]

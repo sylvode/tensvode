@@ -29,6 +29,7 @@ mod rocm_inkling2_pack;
 pub mod rocm_inkling2_resident;
 pub mod rocm_kernels;
 pub mod rocm_nf4;
+pub mod rocm_stream_train;
 pub mod rocm_uma;
 
 #[cfg(test)]
@@ -138,6 +139,19 @@ pub use rocm_nf4::{
     decode_nf4_blocks_rocm, decode_nf4_double_quant_rocm, gemm_nf4_double_quant_f32_rocm,
     gemm_nf4_f32_rocm, gemv_nf4_double_quant_f32_rocm, gemv_nf4_f32_rocm,
 };
+pub use rocm_stream_train::{
+    ROCM_STREAM_TRAIN_KERNEL_NAMES, ROCM_STREAM_TRAIN_MODULE_LABEL, RocmAsyncSymbolReport,
+    RocmGatedBridgeBwdOutput, RocmLinearLoraBwdOutput, RocmStreamBackwardRegistration,
+    RocmStreamExecutionMode, RocmStreamHardwareStatus, RocmStreamSlotLease,
+    RocmStreamTimelineTracker, RocmStreamTrainConfig, RocmStreamTrainReceipt,
+    build_rocm_stream_train_kernels_source, ensure_rocm_stream_backward_registered,
+    probe_rocm_stream_hardware_status, rocm_cpu_ref_chunked_ce_lse_bwd_f32,
+    rocm_cpu_ref_embedding_scatter_add_f32, rocm_cpu_ref_gated_bridge_bwd_f32,
+    rocm_cpu_ref_linear_lora_bwd_f32, rocm_cpu_ref_rmsnorm_bwd_dx_dgamma_f32,
+    verify_rocm_stream_train_kernel_source,
+};
+#[cfg(unix)]
+pub use rocm_stream_train::{RocmStreamTrainSession, inspect_rocm_async_entrypoints};
 #[cfg(unix)]
 pub use rocm_uma::RocmUmaBuffer;
 pub use rocm_uma::{RocmUmaMappedRange, RocmUmaPlacementMode, RocmUmaSharedBudget};

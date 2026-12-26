@@ -18,10 +18,11 @@ use tensvode_engine_sdk::{
 use tensvode_runtime_request::{GenerateRequest, LengthOverflowPolicy};
 
 use super::{
-    BackendGenerateOutput, LiveSseEmitter, ServerState, SseStreamMode, ToolStreamPhase,
-    continuous_batch, ext, extract_shared_prefix, format_chat_completion_json_with_logprobs,
-    parse_assistant_output, parse_chat_completion_request, route_admission, serve_security,
-    serve_voice_ext, write_http_response, write_json_error, write_json_string,
+    BackendGenerateOutput, ChatCompletionRequest, LiveSseEmitter, ServerState, SseStreamMode,
+    ToolStreamPhase, continuous_batch, ext, extract_shared_prefix,
+    format_chat_completion_json_with_logprobs, parse_assistant_output,
+    parse_chat_completion_request, route_admission, serve_security, serve_voice_ext,
+    write_http_response, write_json_error, write_json_string,
 };
 
 #[cfg(test)]
@@ -704,6 +705,10 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
             return;
         }
     };
+    if let Some(native_rt) = state.native_runtime() {
+        handle_native_chat_completions_on_shared_trunk(stream, &native_rt, &chat_req);
+        return;
+    }
     let snap = state.active_payload();
     // B2.09: pin the active compose snapshot ONCE at request start and bind KV isolation domain.
     let (_pinned_compose, compose_prov) = match state
@@ -1178,5 +1183,117 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
         }
         drop(quant_lease);
         write_http_response(&mut stream, 200, "OK", "application/json", json.as_bytes());
+    }
+}
+
+fn handle_native_chat_completions_on_shared_trunk(
+    mut stream: TcpStream,
+    native_rt: &crate::serve_native_http::NativeBundleRuntime,
+    chat_req: &ChatCompletionRequest,
+) {
+    let Ok(lease) = native_rt.acquire_lease() else {
+        return write_json_error(
+            &mut stream,
+            503,
+            "Service Unavailable",
+            "draining",
+            "draining",
+        );
+    };
+    let _ = lease.bundle.record_surface_access("http.chat_completions");
+    let parts: Vec<String> = chat_req
+        .messages
+        .iter()
+        .map(|m| format!("{}: {}", m.role, m.content))
+        .collect();
+    let req_id = format!(
+        "chatcmpl-native-{}",
+        lease.bundle.generation.activation_epoch
+    );
+    let t0 = Instant::now();
+    let max_t = chat_req.max_tokens.clamp(1, 64);
+    let Ok((text, rcpt)) =
+        lease
+            .bundle
+            .generate_text_on_single_trunk(&req_id, &parts.join("\n"), max_t, None, None)
+    else {
+        return write_json_error(
+            &mut stream,
+            500,
+            "Internal Server Error",
+            "gen error",
+            "error",
+        );
+    };
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let metrics = BackendGenerateOutput {
+        text: text.clone(),
+        prompt_tokens: rcpt.prefill_tokens.max(1),
+        completion_tokens: rcpt.decode_tokens.max(1),
+        restored_prefix: 0,
+        finish_reason: "stop",
+        ttft_ms: ms,
+        itl_ms: 0.0,
+        decode_tok_s: (rcpt.decode_tokens.max(1) as f64) / (ms / 1000.0).max(1e-6),
+    };
+    let parsed = parse_assistant_output(&text, &chat_req.stop, !chat_req.tools.is_empty(), "stop");
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let model = chat_req
+        .model
+        .as_deref()
+        .unwrap_or(&lease.bundle.manifest.release_id);
+    let (ct, body) = if chat_req.stream {
+        (
+            "text/event-stream",
+            super::format_chat_completion_sse(&req_id, created, model, &parsed, &metrics),
+        )
+    } else {
+        (
+            "application/json",
+            super::format_chat_completion_json(&req_id, created, model, &parsed, &metrics),
+        )
+    };
+    write_http_response(&mut stream, 200, "OK", ct, body.as_bytes());
+}
+
+impl crate::serve_native_http::NativeBundleRuntime {
+    pub(crate) fn evaluate_forecasts_compat(
+        &self,
+        goal: &str,
+        texts: &[String],
+    ) -> CoreResult<serde_json::Value> {
+        use serde_json::json;
+        use tensvode_engine_builder::native_model::NativeModel;
+        use tensvode_model_ir::{ActionCandidateV1, NativeRequestMode, sha256_hex};
+        let lease = self.acquire_lease()?;
+        let b = &lease.bundle;
+        let _ = b.record_surface_access("http.forecasts");
+        if texts.is_empty() {
+            return Ok(
+                json!({"schema": "tv-jev-forecast/v3", "needs_candidates": true, "candidates": []}),
+            );
+        }
+        let mut cands: Vec<ActionCandidateV1> = Vec::with_capacity(texts.len());
+        for (i, s) in texts.iter().enumerate() {
+            let cv = json!({"action_id": format!("cand_{i}"), "operation": "forecast.candidate", "description": s, "object_ref": format!("obj_{i}"), "args_digest": sha256_hex(s.as_bytes()), "kind": "bound", "cost_estimate_ms": 25});
+            cands.push(serde_json::from_value(cv).map_err(|_| CoreError::Config("cand"))?);
+        }
+        let mut act =
+            crate::serve_native_http::build_probe_action_req(b, "fc-compat-1", 900, cands)?;
+        (act.goal, act.observation) = (goal.into(), goal.into());
+        act.request_digest = act.compute_digest()?;
+        let nreq = crate::serve_native_http::mk_native_action_req(
+            &b.manifest.release_id,
+            "fc-compat-1",
+            NativeRequestMode::Forecast,
+            act,
+        );
+        let r = NativeModel::new(Arc::clone(&b.generation))
+            .forward(&nreq, &b.default_route_caps(900, false))?;
+        Ok(
+            json!({"schema": "tv-jev-forecast/v3", "needs_candidates": false, "release_id": r.executed_release, "generation_id": r.generation_id, "activation_epoch": r.activation_epoch, "scores": r.payload.get("scores"), "route_receipt": r.route_receipt}),
+        )
     }
 }

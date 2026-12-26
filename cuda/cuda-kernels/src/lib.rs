@@ -72,6 +72,7 @@ pub mod cuda_sm100_nvfp4_tcgen05_src;
 pub mod cuda_sm90_fp8_wgmma_src;
 #[allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 pub mod cuda_sm90_sm100_tc;
+pub mod cuda_stream_train;
 #[allow(clippy::manual_is_multiple_of)]
 pub mod cuda_train_bwd;
 pub mod cuda_train_bwd_src;
@@ -170,6 +171,18 @@ pub use cuda_sm90_sm100_tc::{
     Sm90Sm100KernelSpec, SmTensorCoreTier, TC_KV_CONTEXT_BASELINE_1M, TcGemmParityReport,
     TensorCoreDispatchPlan, select_tensor_core_tier, validate_guarded_cuda_source_for_sm,
     validate_tc_dispatch_for_sm, verify_fp8_tc_gemm_parity, verify_nvfp4_tc_gemm_parity,
+};
+#[cfg(unix)]
+pub use cuda_stream_train::CudaPinnedHostBuffer;
+pub use cuda_stream_train::{
+    CUDA_NATIVE_STREAM_BWD_KERNELS, CUDA_NATIVE_STREAM_BWD_SOURCE, CudaPrecisionGateDecision,
+    CudaStreamHardwareStatus, CudaStreamPrecisionGate, CudaStreamPrecisionMode,
+    CudaStreamStepReceipt, CudaStreamTimelineTracker, CudaStreamTrainConfig,
+    CudaStreamTrainSession, CudaWeightSlotLease, CudaWeightSlotPhase, GatedBridgeBwdOutput,
+    LinearLoraBwdOutput, compute_transfer_overlap_ratio, cpu_ref_chunked_ce_lse_bwd_f32,
+    cpu_ref_embedding_scatter_add_f32, cpu_ref_gated_bridge_bwd_f32, cpu_ref_linear_lora_bwd_f32,
+    cpu_ref_rmsnorm_bwd_dx_dgamma_f32, interval_union_len_ns, probe_cuda_stream_hardware_status,
+    verify_cuda_native_stream_bwd_source,
 };
 pub use cuda_train_bwd::{CUDA_TRAIN_BACKWARD_SM70_SOURCE, CudaTrainBackwardSession};
 pub use cuda_train_qlora::{

@@ -14,6 +14,7 @@ pub(crate) mod component_safety;
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub(crate) mod component_txn;
 pub mod compose_cli;
+pub mod compose_native_cli;
 pub mod jam_component_cli;
 pub mod quant_cli;
 mod realtime_cli_opts;
@@ -76,6 +77,8 @@ struct SubcommandOptions {
     realtime: RealtimeServeConfig,
     jev_head_path: Option<PathBuf>,
     allow_builtin_jev: bool,
+    native_bundle_dir: Option<PathBuf>,
+    strict_native: bool,
     execution_config: RequestedExecutionConfig,
     json_output: bool,
     positionals: Vec<String>,
@@ -282,6 +285,34 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
         }
         if arg == "--allow-builtin-jev" {
             opts.allow_builtin_jev = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--native-bundle" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected path after --native-bundle"))?;
+            if val.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty path after --native-bundle",
+                ));
+            }
+            opts.native_bundle_dir = Some(PathBuf::from(val.trim()));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--native-bundle=") {
+            if val.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty path after --native-bundle=",
+                ));
+            }
+            opts.native_bundle_dir = Some(PathBuf::from(val.trim()));
+            i += 1;
+            continue;
+        }
+        if arg == "--strict" {
+            opts.strict_native = true;
             i += 1;
             continue;
         }
@@ -1255,7 +1286,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                     pd_peer: opts.pd_peer,
                 },
                 adapter_dir: opts.adapter_dir,
-                require_real_model: opts.require_real_model,
+                require_real_model: opts.require_real_model || opts.strict_native,
                 run_id: opts.run_id,
                 alias: opts.alias.clone(),
                 access,
@@ -1266,6 +1297,8 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 realtime: opts.realtime,
                 jev_head_path: opts.jev_head_path,
                 allow_builtin_jev: opts.allow_builtin_jev,
+                native_bundle_path: opts.native_bundle_dir,
+                strict_native: opts.strict_native,
             };
             run_cli_serve_with_runtime_and_execution(
                 opts.model_dir.as_deref(),

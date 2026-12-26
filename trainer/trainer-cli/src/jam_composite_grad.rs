@@ -10,7 +10,7 @@ use tensvode_model_head::{
     CandidateBinding, CausalHistory, ForecastHeadV3, ForecastSupervisionTargets,
     PastExecutedAction, deterministic_action_embedding,
 };
-use tensvode_model_ir::{ClockProfileSpec, sha256_hex};
+use tensvode_model_ir::{ClockProfileSpec, CostNormalizationSpec, sha256_hex};
 use tensvode_model_jam::{JamAttentionLora, JamResidualPredictor, JamSharedCausalPredictor};
 
 use crate::compose_train::ExtractedFeatureRow;
@@ -103,6 +103,12 @@ pub struct JamCompositeRecipe {
     pub lora_alpha: f32,
     #[serde(default = "default_cost_lambda")]
     pub cost_lambda: f32,
+    #[serde(default)]
+    pub cost_spec: CostNormalizationSpec,
+    #[serde(default)]
+    pub action_cost_estimates_ms: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub paired_step_compute_gains: BTreeMap<String, f32>,
     #[serde(default = "default_true")]
     pub run_grad_check: bool,
     #[serde(default)]
@@ -150,8 +156,8 @@ const fn default_lora_rank() -> usize {
 const fn default_lora_alpha() -> f32 {
     16.0
 }
-const fn default_cost_lambda() -> f32 {
-    0.01
+pub const fn default_cost_lambda() -> f32 {
+    0.05
 }
 const fn default_true() -> bool {
     true
@@ -174,6 +180,9 @@ impl Default for JamCompositeRecipe {
             lora_rank: default_lora_rank(),
             lora_alpha: default_lora_alpha(),
             cost_lambda: default_cost_lambda(),
+            cost_spec: CostNormalizationSpec::default(),
+            action_cost_estimates_ms: BTreeMap::new(),
+            paired_step_compute_gains: BTreeMap::new(),
             run_grad_check: true,
             allow_degrade_to_linear: false,
             loss_weights: CompositeLossWeights::default(),
@@ -205,11 +214,16 @@ impl JamCompositeRecipe {
             || self.lora_alpha <= 0.0
             || !self.cost_lambda.is_finite()
             || self.cost_lambda < 0.0
+            || self
+                .paired_step_compute_gains
+                .values()
+                .any(|v| !v.is_finite())
         {
             return Err(CoreError::NumericalFault(
                 "non-finite or out-of-range scalar in JamCompositeRecipe",
             ));
         }
+        self.cost_spec.validate()?;
         Ok(st)
     }
 }
@@ -404,11 +418,14 @@ pub fn compute_jam_frozen_digest(jam: &JamSharedCausalPredictor) -> String {
     sha256_hex(&raw)
 }
 
-fn build_row_candidate_bindings(
+fn build_row_candidate_bindings_with_costs(
     row: &ExtractedFeatureRow,
     action_dim: usize,
+    action_costs_ms: Option<&BTreeMap<String, u64>>,
+    cost_spec: &CostNormalizationSpec,
 ) -> CoreResult<Vec<CandidateBinding>> {
-    let mut out = Vec::with_capacity(row.candidate_count);
+    cost_spec.validate()?;
+    let mut staged: Vec<(String, Vec<f32>)> = Vec::with_capacity(row.candidate_count);
     for idx in 0..row.candidate_count {
         let (act_id, sem) =
             if idx < row.candidate_actions.len() && !row.candidate_actions[idx].trim().is_empty() {
@@ -419,10 +436,44 @@ fn build_row_candidate_bindings(
                 one_hot[idx % action_dim] = 1.0;
                 (format!("action_{idx}"), one_hot)
             };
+        staged.push((act_id, sem));
+    }
+
+    // §3.3 / A-N3-02: Derive expected_cost strictly from action-ID-bound host estimate metadata
+    // (`min(estimate_ms / reference_ms, cap)`) or uniform `0.0` cost-free policy — NEVER positional `idx * 0.25`.
+    let resolved_costs: Vec<f32> = match action_costs_ms.filter(|m| !m.is_empty()) {
+        None => vec![0.0_f32; staged.len()],
+        Some(cost_map) => {
+            let mut per_cand = Vec::with_capacity(staged.len());
+            let mut any_missing = false;
+            for (act_id, _) in &staged {
+                if let Some(&est_ms) = cost_map.get(act_id) {
+                    per_cand.push(cost_spec.normalize_estimate_ms(est_ms)? as f32);
+                } else {
+                    any_missing = true;
+                    break;
+                }
+            }
+            if any_missing {
+                if cost_spec.allow_cost_free_policy {
+                    vec![0.0_f32; staged.len()]
+                } else {
+                    return Err(CoreError::Config(
+                        "partial candidate cost metadata without allow_cost_free_policy (§3.3)",
+                    ));
+                }
+            } else {
+                per_cand
+            }
+        }
+    };
+
+    let mut out = Vec::with_capacity(staged.len());
+    for ((act_id, sem), expected_cost) in staged.into_iter().zip(resolved_costs) {
         out.push(CandidateBinding {
             action_id: act_id.clone(),
             semantic_vector: sem,
-            expected_cost: (idx as f32) * 0.25,
+            expected_cost,
             description: Some(act_id),
         });
     }
@@ -436,6 +487,32 @@ pub fn build_episode_windows_from_rows(
     action_dim: usize,
     step_seconds: f32,
 ) -> CoreResult<(Vec<OrderedTransitionSampleV3>, Vec<CausalCompositeWindow>)> {
+    build_episode_windows_from_rows_with_supervision(
+        rows,
+        action_dim,
+        step_seconds,
+        None,
+        &CostNormalizationSpec::default(),
+        None,
+    )
+}
+
+/// Action-ID-cost-bound and paired-gain-masked causal episode window builder (`§2.2` P0 #8, `A-N3-02`).
+pub fn build_episode_windows_from_rows_with_supervision(
+    rows: &[&ExtractedFeatureRow],
+    action_dim: usize,
+    step_seconds: f32,
+    action_costs_ms: Option<&BTreeMap<String, u64>>,
+    cost_spec: &CostNormalizationSpec,
+    paired_compute_gains: Option<&BTreeMap<String, f32>>,
+) -> CoreResult<(Vec<OrderedTransitionSampleV3>, Vec<CausalCompositeWindow>)> {
+    if let Some(gains) = paired_compute_gains
+        && gains.values().any(|v| !v.is_finite())
+    {
+        return Err(CoreError::NumericalFault(
+            "non-finite paired counterfactual compute_gain target",
+        ));
+    }
     let mut by_ep: BTreeMap<&str, Vec<&ExtractedFeatureRow>> = BTreeMap::new();
     for &r in rows {
         by_ep.entry(r.episode_id.as_str()).or_default().push(r);
@@ -478,10 +555,16 @@ pub fn build_episode_windows_from_rows(
             let mut prior_states: Vec<Vec<f32>> = Vec::new();
             let mut past_actions: Vec<PastExecutedAction> = Vec::new();
             for (t_idx, &row) in chain.iter().enumerate() {
-                let cands = build_row_candidate_bindings(row, action_dim)?;
+                let cands = build_row_candidate_bindings_with_costs(
+                    row,
+                    action_dim,
+                    action_costs_ms,
+                    cost_spec,
+                )?;
                 let chosen = &cands[row.chosen_index];
                 let step_t = t_idx as u64;
                 let succ_step = row.next_hidden.as_ref().map(|_| step_t + 1);
+                let paired_gain = paired_compute_gains.and_then(|m| m.get(&row.step_id).copied());
                 ordered_v3.push(OrderedTransitionSampleV3 {
                     family_id: format!("fam_{ep_id}"),
                     trajectory_id: ep_id.to_string(),
@@ -500,7 +583,7 @@ pub fn build_episode_windows_from_rows(
                         } else {
                             None
                         },
-                        compute_gain: Some((row.outcome_reward - 0.5) * 0.2),
+                        compute_gain: paired_gain,
                         ..Default::default()
                     },
                     terminal: row.next_hidden.is_none(),
@@ -517,7 +600,7 @@ pub fn build_episode_windows_from_rows(
                     chosen_idx: row.chosen_index,
                     raw_observed_next: row.next_hidden.clone(),
                     task_value_target: Some(row.outcome_reward),
-                    compute_gain_target: Some((row.outcome_reward - 0.5) * 0.2),
+                    compute_gain_target: paired_gain,
                 });
 
                 prior_states.push(row.hidden.clone());
@@ -981,210 +1064,72 @@ pub fn verify_composite_gradients_two_stage(
         Ok(())
     };
 
-    // Check full-tensor directional derivatives across:
-    // dir_k = 0: normalized analytical gradient direction (maximal signal, verifies norm & alignment),
-    // dir_k = 1: independent dense unit random direction.
+    let eval_dir_fd = |probe: &mut JamResidualPredictor,
+                       ana_slice: &[f32],
+                       dir_k: u64,
+                       seed: u64,
+                       slot_fn: fn(&mut JamResidualPredictor) -> &mut Vec<f32>|
+     -> CoreResult<(f64, f64)> {
+        let orig = slot_fn(probe).clone();
+        let u = make_probe_dir(ana_slice, dir_k, seed);
+        let p_plus: Vec<f32> = orig
+            .iter()
+            .zip(&u)
+            .map(|(&p, &ui)| (f64::from(p) + eps * ui) as f32)
+            .collect();
+        let p_minus: Vec<f32> = orig
+            .iter()
+            .zip(&u)
+            .map(|(&p, &ui)| (f64::from(p) - eps * ui) as f32)
+            .collect();
+        let ana_dir: f64 = ana_slice
+            .iter()
+            .zip(p_plus.iter().zip(&p_minus))
+            .map(|(&g, (&pp, &pm))| f64::from(g) * (f64::from(pp) - f64::from(pm)) / (2.0 * eps))
+            .sum();
+        *slot_fn(probe) = p_plus;
+        let (lp, _, _, _, _, _, _) =
+            composite_window_loss_and_grads(probe, win, stage, weights, cost_lambda, clock)?;
+        *slot_fn(probe) = p_minus;
+        let (lm, _, _, _, _, _, _) =
+            composite_window_loss_and_grads(probe, win, stage, weights, cost_lambda, clock)?;
+        *slot_fn(probe) = orig;
+        Ok((ana_dir, (lp - lm) / (2.0 * eps)))
+    };
+
+    // Check full-tensor directional derivatives across dir_k=0 (analytical grad) and dir_k=1 (random unit).
     for dir_k in 0..2_u64 {
-        // 1. bridge.u_mat
-        {
-            let orig = probe.adapters.bridge.u_mat.clone();
-            let u = make_probe_dir(&ana.bridge_bwd.d_u_mat, dir_k, 0x100);
-            let p_plus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) + eps * ui) as f32)
-                .collect();
-            let p_minus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) - eps * ui) as f32)
-                .collect();
-            let ana_dir: f64 = ana
-                .bridge_bwd
-                .d_u_mat
-                .iter()
-                .zip(p_plus.iter().zip(&p_minus))
-                .map(|(&g, (&pp, &pm))| {
-                    f64::from(g) * (f64::from(pp) - f64::from(pm)) / (2.0 * eps)
-                })
-                .sum();
-            probe.adapters.bridge.u_mat = p_plus;
-            let (lp, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.adapters.bridge.u_mat = p_minus;
-            let (lm, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.adapters.bridge.u_mat = orig;
-            record_check("bridge.u_mat", ana_dir, (lp - lm) / (2.0 * eps))?;
-        }
-        // 2. bridge.v_mat
-        {
-            let orig = probe.adapters.bridge.v_mat.clone();
-            let u = make_probe_dir(&ana.bridge_bwd.d_v_mat, dir_k, 0x200);
-            let p_plus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) + eps * ui) as f32)
-                .collect();
-            let p_minus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) - eps * ui) as f32)
-                .collect();
-            let ana_dir: f64 = ana
-                .bridge_bwd
-                .d_v_mat
-                .iter()
-                .zip(p_plus.iter().zip(&p_minus))
-                .map(|(&g, (&pp, &pm))| {
-                    f64::from(g) * (f64::from(pp) - f64::from(pm)) / (2.0 * eps)
-                })
-                .sum();
-            probe.adapters.bridge.v_mat = p_plus;
-            let (lp, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.adapters.bridge.v_mat = p_minus;
-            let (lm, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.adapters.bridge.v_mat = orig;
-            record_check("bridge.v_mat", ana_dir, (lp - lm) / (2.0 * eps))?;
-        }
-        // 3. bridge.bias
-        {
-            let orig = probe.adapters.bridge.bias.clone();
-            let u = make_probe_dir(&ana.bridge_bwd.d_bias, dir_k, 0x280);
-            let p_plus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) + eps * ui) as f32)
-                .collect();
-            let p_minus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) - eps * ui) as f32)
-                .collect();
-            let ana_dir: f64 = ana
-                .bridge_bwd
-                .d_bias
-                .iter()
-                .zip(p_plus.iter().zip(&p_minus))
-                .map(|(&g, (&pp, &pm))| {
-                    f64::from(g) * (f64::from(pp) - f64::from(pm)) / (2.0 * eps)
-                })
-                .sum();
-            probe.adapters.bridge.bias = p_plus;
-            let (lp, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.adapters.bridge.bias = p_minus;
-            let (lm, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.adapters.bridge.bias = orig;
-            record_check("bridge.bias", ana_dir, (lp - lm) / (2.0 * eps))?;
-        }
-        // 4. adapters.p_in
-        {
-            let orig = probe.adapters.p_in_weight.clone();
-            let u = make_probe_dir(&ana.d_p_in_weight, dir_k, 0x300);
-            let p_plus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) + eps * ui) as f32)
-                .collect();
-            let p_minus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) - eps * ui) as f32)
-                .collect();
-            let ana_dir: f64 = ana
-                .d_p_in_weight
-                .iter()
-                .zip(p_plus.iter().zip(&p_minus))
-                .map(|(&g, (&pp, &pm))| {
-                    f64::from(g) * (f64::from(pp) - f64::from(pm)) / (2.0 * eps)
-                })
-                .sum();
-            probe.adapters.p_in_weight = p_plus;
-            let (lp, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.adapters.p_in_weight = p_minus;
-            let (lm, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.adapters.p_in_weight = orig;
-            record_check("adapters.p_in", ana_dir, (lp - lm) / (2.0 * eps))?;
-        }
-        // 5. adapters.p_cond (`detach_actions = false` verification!)
-        {
-            let orig = probe.adapters.p_cond_weight.clone();
-            let u = make_probe_dir(&ana.d_p_cond_weight, dir_k, 0x400);
-            let p_plus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) + eps * ui) as f32)
-                .collect();
-            let p_minus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) - eps * ui) as f32)
-                .collect();
-            let ana_dir: f64 = ana
-                .d_p_cond_weight
-                .iter()
-                .zip(p_plus.iter().zip(&p_minus))
-                .map(|(&g, (&pp, &pm))| {
-                    f64::from(g) * (f64::from(pp) - f64::from(pm)) / (2.0 * eps)
-                })
-                .sum();
-            probe.adapters.p_cond_weight = p_plus;
-            let (lp, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.adapters.p_cond_weight = p_minus;
-            let (lm, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.adapters.p_cond_weight = orig;
-            record_check("adapters.p_cond", ana_dir, (lp - lm) / (2.0 * eps))?;
-        }
+        let (a, f) = eval_dir_fd(&mut probe, &ana.bridge_bwd.d_u_mat, dir_k, 0x100, |p| {
+            &mut p.adapters.bridge.u_mat
+        })?;
+        record_check("bridge.u_mat", a, f)?;
+        let (a, f) = eval_dir_fd(&mut probe, &ana.bridge_bwd.d_v_mat, dir_k, 0x200, |p| {
+            &mut p.adapters.bridge.v_mat
+        })?;
+        record_check("bridge.v_mat", a, f)?;
+        let (a, f) = eval_dir_fd(&mut probe, &ana.bridge_bwd.d_bias, dir_k, 0x280, |p| {
+            &mut p.adapters.bridge.bias
+        })?;
+        record_check("bridge.bias", a, f)?;
+        let (a, f) = eval_dir_fd(&mut probe, &ana.d_p_in_weight, dir_k, 0x300, |p| {
+            &mut p.adapters.p_in_weight
+        })?;
+        record_check("adapters.p_in", a, f)?;
+        let (a, f) = eval_dir_fd(&mut probe, &ana.d_p_cond_weight, dir_k, 0x400, |p| {
+            &mut p.adapters.p_cond_weight
+        })?;
+        record_check("adapters.p_cond", a, f)?;
     }
 
     if stage == CompositeTrainingStage::S2 {
         let eps_f = eps as f32;
-        // ComputeValueHead: w_value, b_value, w_gain
-        {
-            let orig = probe.jev_head.compute_value.w_value.clone();
-            let u = make_probe_dir(&ana_wv, 0, 0x501);
-            let p_plus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) + eps * ui) as f32)
-                .collect();
-            let p_minus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) - eps * ui) as f32)
-                .collect();
-            let ana_dir: f64 = ana_wv
-                .iter()
-                .zip(p_plus.iter().zip(&p_minus))
-                .map(|(&g, (&pp, &pm))| {
-                    f64::from(g) * (f64::from(pp) - f64::from(pm)) / (2.0 * eps)
-                })
-                .sum();
-            probe.jev_head.compute_value.w_value = p_plus;
-            let (lp, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.jev_head.compute_value.w_value = p_minus;
-            let (lm, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.jev_head.compute_value.w_value = orig;
-            record_check(
-                "jev.compute_value.w_value",
-                ana_dir,
-                (lp - lm) / (2.0 * eps),
-            )?;
-        }
+        let (a, f) = eval_dir_fd(&mut probe, &ana_wv, 0, 0x501, |p| {
+            &mut p.jev_head.compute_value.w_value
+        })?;
+        record_check("jev.compute_value.w_value", a, f)?;
         {
             let orig_bv = probe.jev_head.compute_value.b_value;
-            let pp = orig_bv + eps_f;
-            let pm = orig_bv - eps_f;
+            let (pp, pm) = (orig_bv + eps_f, orig_bv - eps_f);
             probe.jev_head.compute_value.b_value = pp;
             let (lp, _, _, _, _, _, _) =
                 composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
@@ -1198,35 +1143,10 @@ pub fn verify_composite_gradients_two_stage(
                 (lp - lm) / (f64::from(pp) - f64::from(pm)),
             )?;
         }
-        {
-            let orig = probe.jev_head.compute_value.w_gain.clone();
-            let u = make_probe_dir(&ana_wg, 0, 0x502);
-            let p_plus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) + eps * ui) as f32)
-                .collect();
-            let p_minus: Vec<f32> = orig
-                .iter()
-                .zip(&u)
-                .map(|(&p, &ui)| (f64::from(p) - eps * ui) as f32)
-                .collect();
-            let ana_dir: f64 = ana_wg
-                .iter()
-                .zip(p_plus.iter().zip(&p_minus))
-                .map(|(&g, (&pp, &pm))| {
-                    f64::from(g) * (f64::from(pp) - f64::from(pm)) / (2.0 * eps)
-                })
-                .sum();
-            probe.jev_head.compute_value.w_gain = p_plus;
-            let (lp, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.jev_head.compute_value.w_gain = p_minus;
-            let (lm, _, _, _, _, _, _) =
-                composite_window_loss_and_grads(&probe, win, stage, weights, cost_lambda, clock)?;
-            probe.jev_head.compute_value.w_gain = orig;
-            record_check("jev.compute_value.w_gain", ana_dir, (lp - lm) / (2.0 * eps))?;
-        }
+        let (a, f) = eval_dir_fd(&mut probe, &ana_wg, 0, 0x502, |p| {
+            &mut p.jev_head.compute_value.w_gain
+        })?;
+        record_check("jev.compute_value.w_gain", a, f)?;
 
         let lora_layers: Vec<usize> = probe
             .lora
@@ -1236,149 +1156,86 @@ pub fn verify_composite_gradients_two_stage(
         for li in lora_layers {
             let key = (li, "self_attn.to_qkv".to_string());
             if let Some((ana_a, ana_b)) = ana.lora_grads.sites.get(&key) {
-                // LoRA A
-                let orig_a = probe
-                    .lora
-                    .as_ref()
-                    .ok_or(CoreError::Config("missing lora"))?
-                    .sites[&key]
-                    .a_weight
-                    .clone();
-                let ua = make_probe_dir(ana_a, 0, 0x600 + li as u64);
-                let pa_plus: Vec<f32> = orig_a
-                    .iter()
-                    .zip(&ua)
-                    .map(|(&p, &ui)| (f64::from(p) + eps * ui) as f32)
-                    .collect();
-                let pa_minus: Vec<f32> = orig_a
-                    .iter()
-                    .zip(&ua)
-                    .map(|(&p, &ui)| (f64::from(p) - eps * ui) as f32)
-                    .collect();
-                let ana_dir_a: f64 = ana_a
-                    .iter()
-                    .zip(pa_plus.iter().zip(&pa_minus))
-                    .map(|(&g, (&pp, &pm))| {
-                        f64::from(g) * (f64::from(pp) - f64::from(pm)) / (2.0 * eps)
-                    })
-                    .sum();
-                probe
-                    .lora
-                    .as_mut()
-                    .ok_or(CoreError::Config("missing lora"))?
-                    .sites
-                    .get_mut(&key)
-                    .ok_or(CoreError::Config("missing lora key"))?
-                    .a_weight = pa_plus;
-                let (lp, _, _, _, _, _, _) = composite_window_loss_and_grads(
-                    &probe,
-                    win,
-                    stage,
-                    weights,
-                    cost_lambda,
-                    clock,
-                )?;
-                probe
-                    .lora
-                    .as_mut()
-                    .ok_or(CoreError::Config("missing lora"))?
-                    .sites
-                    .get_mut(&key)
-                    .ok_or(CoreError::Config("missing lora key"))?
-                    .a_weight = pa_minus;
-                let (lm, _, _, _, _, _, _) = composite_window_loss_and_grads(
-                    &probe,
-                    win,
-                    stage,
-                    weights,
-                    cost_lambda,
-                    clock,
-                )?;
-                probe
-                    .lora
-                    .as_mut()
-                    .ok_or(CoreError::Config("missing lora"))?
-                    .sites
-                    .get_mut(&key)
-                    .ok_or(CoreError::Config("missing lora key"))?
-                    .a_weight = orig_a;
-                record_check(
-                    &format!("jam.lora.layer{li}.a"),
-                    ana_dir_a,
-                    (lp - lm) / (2.0 * eps),
-                )?;
-
-                // LoRA B
-                let orig_b = probe
-                    .lora
-                    .as_ref()
-                    .ok_or(CoreError::Config("missing lora"))?
-                    .sites[&key]
-                    .b_weight
-                    .clone();
-                let ub = make_probe_dir(ana_b, 0, 0x700 + li as u64);
-                let pb_plus: Vec<f32> = orig_b
-                    .iter()
-                    .zip(&ub)
-                    .map(|(&p, &ui)| (f64::from(p) + eps * ui) as f32)
-                    .collect();
-                let pb_minus: Vec<f32> = orig_b
-                    .iter()
-                    .zip(&ub)
-                    .map(|(&p, &ui)| (f64::from(p) - eps * ui) as f32)
-                    .collect();
-                let ana_dir_b: f64 = ana_b
-                    .iter()
-                    .zip(pb_plus.iter().zip(&pb_minus))
-                    .map(|(&g, (&pp, &pm))| {
-                        f64::from(g) * (f64::from(pp) - f64::from(pm)) / (2.0 * eps)
-                    })
-                    .sum();
-                probe
-                    .lora
-                    .as_mut()
-                    .ok_or(CoreError::Config("missing lora"))?
-                    .sites
-                    .get_mut(&key)
-                    .ok_or(CoreError::Config("missing lora key"))?
-                    .b_weight = pb_plus;
-                let (lp, _, _, _, _, _, _) = composite_window_loss_and_grads(
-                    &probe,
-                    win,
-                    stage,
-                    weights,
-                    cost_lambda,
-                    clock,
-                )?;
-                probe
-                    .lora
-                    .as_mut()
-                    .ok_or(CoreError::Config("missing lora"))?
-                    .sites
-                    .get_mut(&key)
-                    .ok_or(CoreError::Config("missing lora key"))?
-                    .b_weight = pb_minus;
-                let (lm, _, _, _, _, _, _) = composite_window_loss_and_grads(
-                    &probe,
-                    win,
-                    stage,
-                    weights,
-                    cost_lambda,
-                    clock,
-                )?;
-                probe
-                    .lora
-                    .as_mut()
-                    .ok_or(CoreError::Config("missing lora"))?
-                    .sites
-                    .get_mut(&key)
-                    .ok_or(CoreError::Config("missing lora key"))?
-                    .b_weight = orig_b;
-                record_check(
-                    &format!("jam.lora.layer{li}.b"),
-                    ana_dir_b,
-                    (lp - lm) / (2.0 * eps),
-                )?;
+                for (is_b, ana_s, seed_b, lbl) in [
+                    (
+                        false,
+                        ana_a.as_slice(),
+                        0x600_u64,
+                        format!("jam.lora.layer{li}.a"),
+                    ),
+                    (
+                        true,
+                        ana_b.as_slice(),
+                        0x700_u64,
+                        format!("jam.lora.layer{li}.b"),
+                    ),
+                ] {
+                    let orig = {
+                        let s = &probe
+                            .lora
+                            .as_ref()
+                            .ok_or(CoreError::Config("missing lora"))?
+                            .sites[&key];
+                        if is_b {
+                            s.b_weight.clone()
+                        } else {
+                            s.a_weight.clone()
+                        }
+                    };
+                    let u = make_probe_dir(ana_s, 0, seed_b + li as u64);
+                    let p_plus: Vec<f32> = orig
+                        .iter()
+                        .zip(&u)
+                        .map(|(&p, &ui)| (f64::from(p) + eps * ui) as f32)
+                        .collect();
+                    let p_minus: Vec<f32> = orig
+                        .iter()
+                        .zip(&u)
+                        .map(|(&p, &ui)| (f64::from(p) - eps * ui) as f32)
+                        .collect();
+                    let ana_dir: f64 = ana_s
+                        .iter()
+                        .zip(p_plus.iter().zip(&p_minus))
+                        .map(|(&g, (&pp, &pm))| {
+                            f64::from(g) * (f64::from(pp) - f64::from(pm)) / (2.0 * eps)
+                        })
+                        .sum();
+                    let set_w = |pr: &mut JamResidualPredictor, w: Vec<f32>| -> CoreResult<()> {
+                        let site = pr
+                            .lora
+                            .as_mut()
+                            .ok_or(CoreError::Config("missing lora"))?
+                            .sites
+                            .get_mut(&key)
+                            .ok_or(CoreError::Config("missing lora key"))?;
+                        if is_b {
+                            site.b_weight = w;
+                        } else {
+                            site.a_weight = w;
+                        }
+                        Ok(())
+                    };
+                    set_w(&mut probe, p_plus)?;
+                    let (lp, _, _, _, _, _, _) = composite_window_loss_and_grads(
+                        &probe,
+                        win,
+                        stage,
+                        weights,
+                        cost_lambda,
+                        clock,
+                    )?;
+                    set_w(&mut probe, p_minus)?;
+                    let (lm, _, _, _, _, _, _) = composite_window_loss_and_grads(
+                        &probe,
+                        win,
+                        stage,
+                        weights,
+                        cost_lambda,
+                        clock,
+                    )?;
+                    set_w(&mut probe, orig)?;
+                    record_check(&lbl, ana_dir, (lp - lm) / (2.0 * eps))?;
+                }
             }
         }
     }
@@ -1409,5 +1266,208 @@ pub(crate) fn clip_grad_norm(slices: &mut [&mut [f32]], max_norm: f32) {
                 *v = (f64::from(*v) * scale) as f32;
             }
         }
+    }
+}
+
+/// Predictor-matched replay calibration for `S1`/`S2` `JamResidualPredictor` (`§2.2` P0 #8, `A-N4-03`).
+///
+/// Replays `cal_windows` through `composite.jev_head.forecast_open_with_predictor(..., composite)`
+/// rather than falling back to the `S0` linear predictor, fitting `(temperature, ece)` via log-grid NLL.
+pub fn calibrate_composite_predictor_replay(
+    composite: &JamResidualPredictor,
+    cal_windows: &[CausalCompositeWindow],
+    cost_lambda: f32,
+    clock: &ClockProfileSpec,
+) -> CoreResult<(f32, f64)> {
+    composite.jev_head.validate()?;
+    if cal_windows.is_empty() {
+        return Err(CoreError::Config(
+            "calibrate_composite_predictor_replay requires non-empty cal_windows",
+        ));
+    }
+    let mut raw_rows: Vec<(Vec<f64>, usize)> = Vec::with_capacity(cal_windows.len());
+    for cw in cal_windows {
+        if cw.candidates.len() < 2 || cw.chosen_idx >= cw.candidates.len() {
+            continue;
+        }
+        let hist = make_causal_history_for_window(&composite.jev_head, cw, clock)?;
+        let open = composite.jev_head.forecast_open_with_predictor(
+            &cw.raw_state_t,
+            Some(&hist),
+            None,
+            &cw.candidates,
+            cost_lambda,
+            None,
+            composite,
+        )?;
+        let mut scores = Vec::with_capacity(cw.candidates.len());
+        for cand in &cw.candidates {
+            let found = open
+                .candidates
+                .iter()
+                .find(|r| r.action_id == cand.action_id)
+                .ok_or(CoreError::InvalidLayout(
+                    "forecast_open_with_predictor missing candidate during replay calibration",
+                ))?;
+            scores.push(found.rank_score);
+        }
+        raw_rows.push((scores, cw.chosen_idx));
+    }
+    if raw_rows.is_empty() {
+        return Ok((1.0, 0.0));
+    }
+
+    let mut best_temp = 1.0_f32;
+    let mut best_nll = f64::INFINITY;
+    for step in 0..=60 {
+        let log_t = -2.0_f64 + (step as f64) * (4.0 / 60.0);
+        let temp = log_t.exp();
+        let mut nll = 0.0_f64;
+        for (scores, ci) in &raw_rows {
+            let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let lse = max_s
+                + scores
+                    .iter()
+                    .map(|&v| ((v - max_s) / temp).exp())
+                    .sum::<f64>()
+                    .ln();
+            nll += lse - (scores[*ci] / temp);
+        }
+        if nll < best_nll {
+            best_nll = nll;
+            best_temp = temp as f32;
+        }
+    }
+
+    let t = f64::from(best_temp);
+    let mut bin_count = [0_usize; 10];
+    let mut bin_conf = [0.0_f64; 10];
+    let mut bin_acc = [0.0_f64; 10];
+    for (scores, ci) in &raw_rows {
+        let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = scores.iter().map(|&v| ((v - max_s) / t).exp()).collect();
+        let sum_e: f64 = exps.iter().sum();
+        let mut argmax = 0_usize;
+        let mut max_p = 0.0_f64;
+        for (i, &e) in exps.iter().enumerate() {
+            let p = e / sum_e;
+            if p > max_p {
+                max_p = p;
+                argmax = i;
+            }
+        }
+        let b = ((max_p * 10.0).floor() as usize).min(9);
+        bin_count[b] += 1;
+        bin_conf[b] += max_p;
+        if argmax == *ci {
+            bin_acc[b] += 1.0;
+        }
+    }
+    let total = raw_rows.len() as f64;
+    let mut ece = 0.0_f64;
+    for b in 0..10 {
+        if bin_count[b] > 0 {
+            let n_b = bin_count[b] as f64;
+            ece += (n_b / total) * ((bin_acc[b] / n_b) - (bin_conf[b] / n_b)).abs();
+        }
+    }
+    Ok((best_temp, ece))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p0_8_action_bound_cost_permutation_invariance_paired_gain_mask_and_unified_lambda() {
+        let rec = JamCompositeRecipe::default();
+        assert_eq!(
+            rec.cost_lambda,
+            CostNormalizationSpec::default().lambda_action as f32
+        );
+        assert!((rec.cost_lambda - 0.05).abs() < 1e-7);
+
+        let row_fwd = ExtractedFeatureRow {
+            step_id: "step_a".into(),
+            episode_id: "ep_1".into(),
+            split: "train".into(),
+            chosen_index: 0,
+            candidate_count: 3,
+            candidate_actions: vec!["read_logs".into(), "run_test".into(), "ask_user".into()],
+            outcome_reward: 0.9,
+            hidden: vec![0.1, -0.2, 0.3, 0.4],
+            next_state_id: None,
+            next_hidden: None,
+        };
+        let mut row_rev = row_fwd.clone();
+        row_rev.candidate_actions.reverse();
+        row_rev.chosen_index = 2;
+
+        // 1. Default without host cost metadata -> uniform 0.0 cost-free policy (never idx * 0.25!)
+        //    and compute_gain_target == None (never fabricated from single outcome_reward!).
+        let (v3_def, wins_def) = build_episode_windows_from_rows(&[&row_fwd], 8, 0.05).unwrap();
+        assert!(
+            wins_def[0]
+                .candidates
+                .iter()
+                .all(|c| c.expected_cost == 0.0)
+        );
+        assert_eq!(wins_def[0].compute_gain_target, None);
+        assert_eq!(v3_def[0].targets.compute_gain, None);
+
+        // 2. Action-ID-bound costs remain 100% invariant under candidate order permutation!
+        let costs = BTreeMap::from([
+            ("read_logs".to_string(), 25_u64),
+            ("run_test".to_string(), 240_u64),
+            ("ask_user".to_string(), 60_u64),
+        ]);
+        let paired = BTreeMap::from([("step_a".to_string(), 0.125_f32)]);
+        let spec = CostNormalizationSpec::default();
+        let (_, wins_fwd) = build_episode_windows_from_rows_with_supervision(
+            &[&row_fwd],
+            8,
+            0.05,
+            Some(&costs),
+            &spec,
+            Some(&paired),
+        )
+        .unwrap();
+        let (_, wins_rev) = build_episode_windows_from_rows_with_supervision(
+            &[&row_rev],
+            8,
+            0.05,
+            Some(&costs),
+            &spec,
+            Some(&paired),
+        )
+        .unwrap();
+        assert_eq!(wins_fwd[0].compute_gain_target, Some(0.125));
+        for cf in &wins_fwd[0].candidates {
+            let cr = wins_rev[0]
+                .candidates
+                .iter()
+                .find(|x| x.action_id == cf.action_id)
+                .unwrap();
+            assert_eq!(cf.expected_cost.to_bits(), cr.expected_cost.to_bits());
+        }
+        assert!(
+            (wins_fwd[0].candidates[0].expected_cost - 0.25).abs() < 1e-6
+                && (wins_fwd[0].candidates[1].expected_cost - 2.40).abs() < 1e-6
+        );
+
+        // 3. Partial cost map without allow_cost_free_policy fails closed (§3.3)!
+        let partial_costs = BTreeMap::from([("read_logs".to_string(), 25_u64)]);
+        assert!(
+            build_episode_windows_from_rows_with_supervision(
+                &[&row_fwd],
+                8,
+                0.05,
+                Some(&partial_costs),
+                &spec,
+                None,
+            )
+            .is_err()
+        );
     }
 }

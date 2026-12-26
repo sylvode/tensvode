@@ -10,6 +10,10 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
 tensvode-dataset-core.workspace = true
+tensvode-model-ir.workspace = true

@@ -10,8 +10,12 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+tensvode-backend-event.workspace = true
 tensvode-core-dtype.workspace = true
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
 tensvode-cuda-device.workspace = true
 tensvode-quant-codec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

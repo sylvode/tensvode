@@ -1,6 +1,6 @@
 # Tensvode Hardware Benchmarks
 
-Live-updated hardware benchmark ledger for Tensvode. Every measurement is grouped by workload regime (**Apple Silicon Inference**, **NVIDIA Single-GPU & Multi-GPU Inference**, **1M Context / Dynamic KV / Structured Outputs**, and **GPU-Native LoRA & 4-Bit NF4 QLoRA Training**) with exact hardware specs, model configurations, and commit SHAs. Speedups are always reported against **same-GPU, same-model baselines**.
+Live-updated hardware benchmark ledger for Tensvode. Every measurement is grouped by workload regime (**Apple Silicon Inference**, **NVIDIA Single-GPU & Multi-GPU Inference**, **1M Context / Dynamic KV / Structured Outputs**, **GPU-Native LoRA & 4-Bit NF4 QLoRA Training**, and **Native Composite Single-Trunk Evaluation Methodology**) with exact hardware specs, model configurations, and commit SHAs. Speedups are always reported against **same-GPU, same-model baselines**.
 
 ---
 
@@ -49,7 +49,7 @@ Live-updated hardware benchmark ledger for Tensvode. Every measurement is groupe
 | :--- | :--- | :---: | :--- |
 | **M5 Max (128 GB)** · 8K Cold Prefill (`Swift-Qwen4-35B`) | Metal 4 NAX (`TV_METAL4_NAX=1`, `41f8d0e`) | **`565.8 tok/s`** | `13.62 s` TTFT (`+12.6%` over NAX=0 `502.4 tok/s`); `76.2–84.5 tok/s` decode |
 | **M5 Max (128 GB)** · Code Repair (`C4`) | `UD-Q4_K_M` + `TV_QWEN4_Q4_FAST=2` + MTP/Suffix | **`212.50 tok/s`** | `4.7 ms/tok` (`189.78 tok/s` bit-exact) |
-| **M5 Max (128 GB)** · Prose (`P1`) | `UD-Q4_K_M` + `TV_QWEN4_Q4_FAST=2` + MTP | **`154.19 tok/s`** | `6.5 ms/tok` (`140.91 tok/s` bit-exact) |
+| **M5 Max (128 GB)** · Prose Generation | `UD-Q4_K_M` + `TV_QWEN4_Q4_FAST=2` + MTP | **`154.19 tok/s`** | `6.5 ms/tok` (`140.91 tok/s` bit-exact) |
 | **M5 Max (128 GB)** · 20,441-Token Context | `B=256` FA2 + Chunk32 DeltaNet + Split-KV | **`426.03 tok/s` prefill** | **`95.16 tok/s` decode** at 20K context |
 | **M5 Max (128 GB)** · 32K Multi-Turn Agent (27 turns) | L1 GPU Blit Prefix Cache | **`99.8%` prefix hit** | `617 ms` TTFT at `32,063` tokens |
 | **M5 Max (128 GB)** · Cross-Restart NVMe SSD KV (Plaintext) | `TV_QWEN4_SSD_ENCRYPT=0` | **`7.60 GB/s` W · `10.02 GB/s` R** | `281.5 ms` cold-restart TTFT (`9.10×` speedup) |
@@ -103,9 +103,9 @@ All models below run directly from GGML quantized weights in VRAM with `TV_MAX_S
 | **B200 180 GB** (`sm_100`, CUDA 13.0) | **`214.44 tok/s`** (`16.4 ms` TTFT) | **`144.98 tok/s`** (`56.8 ms` TTFT) | **`168.82 tok/s`** (`41.9 ms` TTFT) | **`231.15 tok/s`** (`24.5 ms` TTFT) |
 | **L4 24 GB** (`sm_89`, CUDA 12.6) | **`114.68 tok/s`** (`18.2 ms` TTFT) | **`68.00 tok/s`** (`57.2 ms` TTFT) | — | — |
 
-In addition to the throughput runs above, **NVIDIA GeForce RTX 5080 (`sm_120`, 16 GB, CUDA 13.2)** passed the full 32-test `V04` CUDA hardware gate and all 5 dense/hybrid architecture CPU-vs-CUDA parity suites on live `SM120` hardware.
+In addition to the throughput runs above, **NVIDIA GeForce RTX 5080 (`sm_120`, 16 GB, CUDA 13.2)** passed the full 32-test CUDA kernel parity gate and all 5 dense/hybrid architecture CPU-vs-CUDA parity suites on live `SM120` hardware.
 
-### Resident Sparse MoE on NVIDIA GPUs (`56a1c15` / `abec9d6`)
+### Resident Sparse MoE on NVIDIA GPUs (`56a1c15` / `abec9d6` / `123edbd`)
 
 | Model | NVIDIA GPU | Decode Throughput | TTFT | VRAM | Same-GPU Speedup vs Initial Slab |
 | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -117,30 +117,14 @@ In addition to the throughput runs above, **NVIDIA GeForce RTX 5080 (`sm_120`, 1
 | **`Inkling-2-Mini-UD-Q4_K_M`** (16 GB, 48L, 128E MoE) | **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`91.16 tok/s`** | `154.2 ms` | `16.58 GiB` | — |
 | **`Inkling-2-Mini` Fused `TVQPACK v5`** (`Group32Q4`, 128E + Embedded JEV & Writeback, `123edbd`) | **H100 NVL 94 GB** (`sm_90`, `cuda-resident`) | **`12.94 tok/s`** avg (`8/8` chat) | `43 s` cold load · `4.04 ms` Loop-1 p95 | `17.0 GiB` VRAM / `19.7 GiB` RSS | **9.32×** vs CPU (`0.72 s/tok`) · **5.64×** 32 MiB SSD-KV cold→warm |
 
-- **Single-Backbone `Inkling-2 + JEV` `TVQPACK v5` Closure (`123edbd`, H100 NVL 94 GB, `tvq.inkling2.mixed_q4g32_ste_v1`)**: `8/8` coherent English/Chinese/Rust/JSON/math chat (`0` padding leaks), `10/10` security/injection probes (`p50 = 3.71 ms`, `p95 = 4.04 ms`, `gpu_resident_hidden = true`), independent child `--verify-tvqpack` (`parent_reads = 0`, 3-way writeback ablation PASS), 32 MiB lease-protected SSD-KV (`cold = 3,563.4 ms -> warm = 631.7 ms`, `5.64×`, exact output parity, `evictions = 8`, `eviction_skips_active_lease = 1`), streaming SSE UTF-8 (`OK 你好 გამარჯობა 🚀`), and 24-way concurrent SSE stress (`p95 = 6.28 ms`). The `1,048,576`-token (1M) context contract is verified at `/v1/models` and `--verify-tvqpack`; full 1M online prefill awaits batched prefill GEMM kernels.
+### cuBLAS Prefill, Split-KV, Continuous Batching & Multi-GPU Tensor Parallelism
 
-### cuBLAS Prefill, Split-KV & Continuous Batching (`Qwen2.5-7B-Q4_K_M`, `B = 1..32`)
-
-| NVIDIA GPU | Short Decode (`TTFT`) | 1K Prefill (`cuBLAS` Gain) | 4K Prefill (`TTFT`) | Prefix Fork | Batch `B=1 / 8 / 16 / 32` (`tok/s`) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`184.00 tok/s`** (`6.1 ms`) | **`273.3 ms`** | **`1,969.7 ms`** (`151.35 tok/s` dec) | `0.351 ms` | `26.77 / 205.07 / 390.77 /` **`804.61`** (`30.1×`) |
-| **H100 80 GB HBM3** (`sm_90`) | **`156.00 tok/s`** (`7.1 ms`) | `2,003.9 ->` **`265.1 ms`** (`7.56×`) | **`1,828.9 ms`** | `0.141 ms` | `24.98 / 198.91 / 395.39 /` **`792.10`** (`31.7×`) |
-| **RTX 5090 32 GB** (`sm_120`) | **`191.73 tok/s`** (`56.8 ms`) | `2,379.4 ->` **`385.3 ms`** (`6.18×`) | **`3,229.8 ms`** | `0.141 ms` | `23.62 / 177.19 / 342.70 /` **`714.66`** (`30.2×`) |
-| **RTX 6000 Ada 48 GB** (`sm_89`) | **`141.64 tok/s`** (`69.1 ms`) | `2,830.1 ->` **`416.7 ms`** (`6.79×`) | **`3,518.3 ms`** (`111.61 tok/s` dec) | `0.218 ms` | `22.77 / 159.97 / 315.88 /` **`608.95`** (`26.7×`) |
-
-- **Multi-Block Split-KV (`~1K` prompt, `Qwen2.5-1.5B Q4_0`, 100% bit-exact)**: H100 `61.15 -> 434.77 tok/s` (**7.11×**), RTX 5090 `116.20 -> 639.62 tok/s` (**5.50×**), RTX 4090 `160.54 -> 547.60 tok/s` (**3.41×**), RTX 3090 `127.63 -> 418.88 tok/s` (**3.28×**), Tesla T4 `81.13 -> 138.27 tok/s` (**1.70×**).
-- **Batched Tiled Prefill (`B = 64`, Tesla V100 `sm_70`, ~1K prompt)**: `12.8×–34.2×` TTFT speedup across `SmolLM2-135M` (`374.5 ms` Q4), `Qwen2.5-0.5B` (`564.3 ms` Q4), and `Qwen2.5-1.5B` (`1,394.7 ms` Q4) with 100% bit-exact parity.
-
-### Multi-GPU Tensor Parallelism (`TP = 1 / 2 / 4 / 8`)
-
-| Hardware & Model | Mode & Quant | Total VRAM (Per-GPU) | Decode Throughput | Greedy Parity & Notes |
-| :--- | :--- | :---: | :---: | :--- |
-| **8× RTX 4070 SUPER** (`sm_89`, 96 GB, CUDA 13.3) · `SmolLM2-1.7B-Instruct` | `TP=1 / 2 / 4 / 8` · `FP16` (`PeerCopyAsync`, `802d1f3`, `1M` ctx) | `4,224.9` / `4,417.4` / `4,802.3` / `5,572.3 MiB` (**`696.5 MiB/GPU`**) | **`131.91` / `167.60` / `137.67` / `34.82 tok/s`** | **`TP1 == TP2 == TP4 == TP8`: 100% byte-identical** (`Q4_0` `356.47`, `FP8` `226.81 tok/s` at `TP=1`) |
-| **2× RTX 4090** (`sm_89`) · `Qwen2.5-7B` | `TP=2` · `Q4_0Dp4a` (`PeerCopyAsync`, `85c1ce5`) | `5,987 MiB` (`~2.99 GiB/GPU`) | **`197.07 tok/s`** | **+26.8%** vs 1× 4090 (`155.42 tok/s`), faster than 1× 5090 (`193.55 tok/s`) |
-| **2× RTX 4090** (`sm_89`) · `Qwen2.5-1.5B` | `TP=2` · `Q4_0` / `FP16` (`85c1ce5`) | `3,892 MiB` (`FP16`) | **`336.33` / `231.03 tok/s`** | 100% character-identical vs `TP=1` |
-| **4× RTX 3090** (`sm_86`, 96 GB) · `TinyLlama-1.1B` (`32Q/4KV`) | `TP=1 / 2 / 4` · `FP16` (`0f6fde0`, `1M` ctx) | `2,186.8` / `2,312.2` / `2,563.1 MiB` (**`640.8 MiB/GPU`**) | **`318.40` / `285.42` / `136.58 tok/s`** | **`TP1 == TP2 == TP4`: 100% character-identical** |
-| **4× RTX 3090** (`sm_86`, 96 GB) · `TinyLlama-1.1B` (`32Q/4KV`) | `TP=1 / 2 / 4` · `Q4_0Dp4a` (`0f6fde0`, `1M` ctx) | `768.7` / `894.1` / `1,145.0 MiB` (**`286.3 MiB/GPU`**) | **`620.99` / `397.40` / `135.78 tok/s`** | **`TP1 == TP4`: 100% character-identical** |
-| **4× RTX 3090** (`sm_86`) · **`TP=4` Dynamic KV Growth (`>4,096`)** | `TP=4` · `FP16` · `TV_ROPE_YARN=1` (`0f6fde0`) | Grows `4,096 -> 8,192` across 4 GPUs | **`132.92 tok/s`** (`6,234` prompt tok) | Zero OOM across all 4 GPUs |
+- **Continuous Batching (`Qwen2.5-7B-Q4_K_M`, `B = 1..32`)**: `804.61 tok/s` (`30.1×`, RTX PRO 6000 Blackwell), `792.10 tok/s` (`31.7×`, H100 80 GB, `265.1 ms` 1K cuBLAS prefill), `714.66 tok/s` (`30.2×`, RTX 5090), and `608.95 tok/s` (`26.7×`, RTX 6000 Ada).
+- **Multi-Block Split-KV (`~1K` prompt, `Qwen2.5-1.5B Q4_0`, bit-exact)**: H100 `61.15 -> 434.77 tok/s` (**`7.11×`**), RTX 5090 `116.20 -> 639.62 tok/s` (**`5.50×`**), RTX 4090 `160.54 -> 547.60 tok/s` (**`3.41×`**).
+- **Multi-GPU Tensor Parallelism (`1M` Context Baseline)**:
+  - **8× RTX 4070 SUPER (`sm_89`, 96 GB)** · `SmolLM2-1.7B` `FP16`: `131.91 / 167.60 / 137.67 / 34.82 tok/s` at `TP = 1 / 2 / 4 / 8` (`696.5 MiB/GPU` at `TP=8`, 100% byte-identical across all TP degrees).
+  - **2× RTX 4090 (`sm_89`)** · `Qwen2.5-7B Q4_0Dp4a`: **`197.07 tok/s`** at `TP=2` (`+26.8%` vs 1× 4090 `155.42 tok/s`, `~2.99 GiB/GPU`).
+  - **4× RTX 3090 (`sm_86`, 96 GB)** · `TinyLlama-1.1B`: 100% character-identical `TP1 == TP2 == TP4` plus dynamic KV growth (`4,096 -> 8,192` across 4 GPUs at `6,234` prompt tokens, `132.92 tok/s`, zero OOM).
 
 ---
 
@@ -151,35 +135,23 @@ In addition to the throughput runs above, **NVIDIA GeForce RTX 5080 (`sm_120`, 1
 | **Apple M5 Max** · `Inkling-2-Mini` (`1M` ctx) Long-Context NIAH | `a49ac3c` | `17.6K`: `1,326.4 tok/s` · `70K`: `939.3 tok/s` · **`139,886` tok (`140K`)**: **`615.6 tok/s`** (`25.6` dec, `31.1 GiB` RSS) | 100% exact needle retrieval (`TV-INK-8841`, `TV-INK-3297`, `TV-INK-6419`) |
 | **Apple M5 Max** · `Swift-Qwen4-35B` (`1M` ctx, `enable_thinking=false`) | `a49ac3c` | **`18,973` tok NIAH**: exact hit (`41.53 s`) · `83.8K` decode **`42.02 tok/s`** (`16.0 KB/tok` KV growth) | Per-request `enable_thinking` toggle verified live |
 | **RTX 4090 24 GB** (`sm_89`) · `Qwen2.5-0.5B` **1M Dynamic KV + YaRN** | `0f6fde0` | Boots at `1,250.8 MiB` (`4,096` init KV) → grows to `16,384` for **`8,924` tok** (`2.32 s`, **`3,850 tok/s`** prefill, **`254.01 tok/s`** dec) | **Exact NIAH hit (`TV-L4-8821`)** |
-| **Apple M5 Max** · `Qwen2.5-0.5B` **1M Dynamic KV + YaRN** | `bf70be3` | Boots at `4,096` init KV → grows to `16,384` for **`8,946` tok** (`19.38 s`, `461.6 tok/s`) | Zero OOM; `/v1/tensvode/scheduler` `max_batch=16` |
-| **M5 Max / V100 / RTX 4090** · **OpenAI Structured Outputs (`json_schema`)** | `bf70be3` / `0f6fde0` | **`161.5 tok/s`** (`0.48 s`, M5) · **`152.2 tok/s`** (`2.11 s`, V100) · **`169.3 tok/s`** (`1.33 s`, 4090) | 100% strict schema-valid JSON (`$defs`/`$ref`/`anyOf`/`allOf`/`oneOf`/`const`/bounds) |
-| **Apple M5 Max** · 53× Signed Adapter Hot-Swap (`SmolLM2-135M`) | `a49ac3c` | Cold `252.7–827.1 ms` · Warm **`50.66 ms` p50 (`39.9×` vs `2,022.9 ms`)** · Rollback **`0.30 ms`** | `0.1 MiB` RSS drift across 55 generations, bit-exact rollback |
-| **Tesla V100-PCIE 32 GB** · 53× Signed Adapter Hot-Swap (`SmolLM2-135M`) | `a49ac3c` | Cold 210t LoRA **`43.8 ms`** · Warm **`44.31 ms` p50** · Rollback **`0.73 ms`** | **`0.0 MiB` RSS drift** across 55 generations, bit-exact rollback |
+| **M5 Max / V100 / RTX 4090** · **OpenAI Structured Outputs (`json_schema`)** | `bf70be3` / `0f6fde0` | **`161.5 tok/s`** (M5) · **`152.2 tok/s`** (V100) · **`169.3 tok/s`** (4090) | 100% strict schema-valid JSON (`$defs`/`$ref`/`anyOf`/`allOf`/`oneOf`/`const`/bounds) |
+| **M5 Max / Tesla V100** · 53× Signed Adapter Hot-Swap (`SmolLM2-135M`) | `a49ac3c` | Warm **`50.66 ms` p50** (M5, rollback `0.30 ms`) · **`44.31 ms` p50** (V100, rollback `0.73 ms`) | `0.0–0.1 MiB` RSS drift across 55 generations, bit-exact rollback |
 
 ---
 
 ## 4. GPU-Native Post-Training (LoRA `FP32`/`FP16`/`BF16`, 4-Bit `NF4 QLoRA` & Racecheck)
 
-All runs below train **all layers × all 7 projections** (`q/k/v/o/gate/up/down`, `210` targets on `SmolLM2-135M`, `168` targets on `Qwen2.5-0.5B` with `151,936`-token vocabulary) natively on GPU with Flash GQA, batched `XA`/`GB^T` reuse, AdamW, `TVCKPT17` checkpoint resume, and strict export/verify (`max_abs_diff = 0.0`).
-
 | Hardware & Model | Precision | Base Weight Memory | Peak GPU Alloc | Step Latency | Throughput | Loss (`before -> after`) | Verification |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Apple M5 Max** (Metal 4) · `SmolLM2-135M` (`210t`, `r=8`) | `FP32` | `405.0 MiB` | `643.6 MiB` | `62.21 ms` | **`843.9 tok/s`** | `5.346896 -> 5.148397` | `verify max_abs_diff=0.0` |
-| **Apple M5 Max** (Metal 4) · `SmolLM2-135M` (`210t`, `r=8`) | `FP16` | **`202.5 MiB`** (`2.00×`) | `441.1 MiB` | `62.70 ms` | **`837.4 tok/s`** | `5.346896 -> 5.148396` | `verify max_abs_diff=0.0` |
-| **Apple M5 Max** (Metal 4) · `SmolLM2-135M` (`210t`, `r=8`) | `BF16` | **`202.5 MiB`** (`2.00×`) | `441.1 MiB` | `62.49 ms` | **`840.1 tok/s`** | `5.346896 -> 5.148397` | Bit-identical SHA256 to `FP32` |
+| **Apple M5 Max** (Metal 4) · `SmolLM2-135M` (`210t`, `r=8`) | `FP32` / `BF16` | `405.0` / **`202.5 MiB`** | `643.6` / `441.1 MiB` | `62.21` / `62.49 ms` | **`843.9` / `840.1 tok/s`** | `5.346896 -> 5.148397` | `verify max_abs_diff=0.0` |
 | **Apple M5 Max** (Metal 4) · `SmolLM2-135M` (`210t`, `r=8`) | **`NF4 QLoRA`** | **`53.8 MiB`** (**`7.53×`**) | **`292.4 MiB`** (`-54.6%`) | `99.12 ms` | `529.6 tok/s` | `5.487697 -> 5.288645` | `tv-lora-v2`, `verify=0.0` |
-| **Apple M5 Max** (Metal 4) · `Qwen2.5-0.5B` (`168t`, 151K) | `FP32` | `1,365.0 MiB` | `2,138.5 MiB` | `118.39 ms` | **`416.7 tok/s`** | `6.144960 -> 4.776019` | `verify max_abs_diff=0.0` |
-| **Apple M5 Max** (Metal 4) · `Qwen2.5-0.5B` (`168t`, 151K) | `BF16` | **`682.5 MiB`** (`2.00×`) | `1,456.0 MiB` | `119.93 ms` | `411.4 tok/s` | `6.144960 -> 4.776019` | Bit-identical SHA256 to `FP32` |
+| **Apple M5 Max** (Metal 4) · `Qwen2.5-0.5B` (`168t`, 151K) | `FP32` / `BF16` | `1,365.0` / **`682.5 MiB`** | `2,138.5` / `1,456.0 MiB` | `118.39` / `119.93 ms` | **`416.7` / `411.4 tok/s`** | `6.144960 -> 4.776019` | Bit-identical SHA256 |
 | **Apple M5 Max** (Metal 4) · `Qwen2.5-0.5B` (`168t`, 151K) | **`NF4 QLoRA`** | **`181.3 MiB`** (**`7.53×`**) | **`954.8 MiB`** (`< 1 GiB`) | `238.13 ms` | `207.2 tok/s` | `6.171162 -> 4.849237` | `tv-lora-v2`, `verify=0.0` |
-| **Tesla V100 32 GB** (`sm_70`) · `SmolLM2-135M` (`210t`, `r=8`) | `FP32` | `405.0 MiB` | `584.9 MiB` | `82.21 ms` | `638.6 tok/s` | `5.346896 -> 5.147348` | `6.0×` vs `2a20cfe`; `racecheck`: **0 hazards** |
-| **Tesla V100 32 GB** (`sm_70`) · `SmolLM2-135M` (`210t`, `r=8`) | `BF16` | **`202.5 MiB`** (`2.00×`) | `382.4 MiB` | **`80.04 ms`** | **`655.9 tok/s`** | `5.346896 -> 5.147348` | Bit-identical SHA256 to `FP32` |
-| **Tesla V100 32 GB** (`sm_70`) · `SmolLM2-135M` (`210t`, `r=8`) | **`NF4 QLoRA`** | **`53.8 MiB`** (**`7.53×`**) | **`233.6 MiB`** (`-60.1%`) | **`84.78 ms`** | **`605.5 tok/s`** | `5.487697 -> 5.410929 -> 5.287883` | `TVCKPT17` resume `3 -> 6` verified |
-| **RTX 4090 24 GB** (`sm_89`) · `Qwen2.5-0.5B` (`168t`, 151K) | `FP32` | `1,365.0 MiB` | `2,036.3 MiB` | `107.51 ms` | `453.9 tok/s` | `6.144960 -> 5.051921` | `racecheck`: **0 hazards** |
-| **RTX 4090 24 GB** (`sm_89`) · `Qwen2.5-0.5B` (`168t`, 151K) | `BF16` | **`682.5 MiB`** (`2.00×`) | `1,353.8 MiB` | **`102.21 ms`** | **`477.4 tok/s`** | `6.144960 -> 5.051921` | Bit-identical SHA256 to `FP32` |
-| **RTX 4090 24 GB** (`sm_89`) · `Qwen2.5-0.5B` (`168t`, 151K) | **`NF4 QLoRA`** | **`181.3 MiB`** (**`7.53×`**) | **`852.6 MiB`** (`-58.1%`) | **`107.58 ms`** | **`453.6 tok/s`** | `6.171163 -> 5.007142` | Same speed as `FP32` at `7.53×` lower base VRAM |
+| **Tesla V100 32 GB** (`sm_70`) · `SmolLM2-135M` (`210t`, `r=8`) | `BF16` / **`NF4`** | `202.5` / **`53.8 MiB`** | `382.4` / **`233.6 MiB`** | **`80.04` / `84.78 ms`** | **`655.9` / `605.5 tok/s`** | `5.487697 -> 5.287883` (`NF4`) | `0` racecheck hazards; `3->6` resume |
+| **RTX 4090 24 GB** (`sm_89`) · `Qwen2.5-0.5B` (`168t`, 151K) | `BF16` / **`NF4`** | `682.5` / **`181.3 MiB`** | `1,353.8` / **`852.6 MiB`** | **`102.21` / `107.58 ms`** | **`477.4` / `453.6 tok/s`** | `6.171163 -> 5.007142` (`NF4`) | `0` racecheck hazards (`7.53×` lower VRAM) |
 
-- **8-GPU Live NCCL DDP Training (`8× NVIDIA GeForce RTX 4070 SUPER`, `sm_89`, 96 GB, CUDA 13.3, `802d1f3`)**: `tv-train ddp --strict --backend cuda --world-size 8 --verify-parity` on `SmolLM2-1.7B-Instruct` at the `1M` context baseline (`ctx_baseline=1048576`, `dp=8`) converged cleanly (`loss 2.409058 -> 0.020747`, 3 steps, 0 non-finite skips) with **`max_rank_diff = 0.000e0`** across all 8 GPUs, **`single_rank_parity = 3.639e-4`**, and `V05` live multi-GPU NCCL gate **10/10 PASS**.
-- **CUDA Racecheck (`compute-sanitizer --tool racecheck --error-exitcode 1`)**: Both Flash GQA / batched LoRA (`S = 63..129`, `rank = 4..32`) and all 6 mixed-precision / NF4 QLoRA kernels (`FP16`/`BF16`/`NF4` `NN`/`NT` on non-aligned `M=17, K=65, N=33`) passed with **`0 hazards (0 errors, 0 warnings)`** on both **Tesla V100 (`sm_70`)** and **RTX 4090 (`sm_89`)**.
+- **8-GPU Live NCCL DDP (`8× RTX 4070 SUPER`, `802d1f3`, `1M` ctx baseline)**: `SmolLM2-1.7B-Instruct` converged (`2.409058 -> 0.020747`) with **`max_rank_diff = 0.000e0`** across all 8 GPUs and **`single_rank_parity = 3.639e-4`** across the live 8-GPU NCCL DDP parity suite.
 
 ---
 
@@ -193,13 +165,22 @@ All runs below train **all layers × all 7 projections** (`q/k/v/o/gate/up/down`
 
 ---
 
-## 6. Release & Verification Log
+## 6. Native Composite Single-Trunk & Stream-Training Evaluation Methodology
+
+Single-trunk `tv-native-composite/v1` packages and `tv-train stream` runs are evaluated under a paired, fail-closed protocol at the `1,048,576`-token (`1M`) context baseline (separating `1,048,576`-token capability contracts from single-host 32 GiB physical RAM and SSD-KV paging limits):
+
+- **9-Arm Paired Single-Trunk Comparison**: Every domain (`30` isolated task families × `3` initial states per domain before blind holdout sizing) evaluates 9 arms from identical initial task snapshots and identical end-to-end budgets: **(1)** full autoregressive generation, **(2)** single-token classification, **(3)** semantic choice (`C0`), **(4)** joint candidate choice (`C1`), **(5)** linear `v3` successor forecast, **(6)** `JAM-LIBERO-Small` (384-D), **(7)** `JAM-RoboTwin-Base` (768-D), **(8)** dynamic cascade routing, and **(9)** dynamic cascade with gated writeback (`layer=17`, `pass 2 -> 3`). External research reference adapters run only as isolated side comparisons and are never mixed into production bundles.
+- **End-to-End Denominator & Release Gates**: All attempts—including timeouts, abstentions, handoffs, and parameter-completion retries—enter the end-to-end denominator, with paired 95% confidence intervals computed via task-family cluster bootstrap rather than treating multi-step turns as independent samples. Each arm reports candidate coverage, in-candidate accuracy, acceptance coverage, selective risk, successor MSE, task success rate, `p50`/`p95` latency, cost per successful task, prefix-cache hits, cold replay tokens, and true `lm_head_calls` / `jam_batches` / `writeback` consumption (`parent_reads == 0`, `external_model_calls == 0`). Production promotion requires candidate coverage `>= 98%`, zero unauthorized/duplicate/wrong-object executions, task-success delta 95% CI lower bound `>= -2.0` percentage points vs full generation, `>= 15%` reduction in `p95` latency or cost-per-success (with the other degrading `<= 5%`), and `<= 2%` pure-language perplexity increase; branches without independent measured gain remain disabled by default.
+- **Stream-Training Mode Parity & Apple Silicon UMA Accounting**: `resident`, `stream_sync`, and `stream_async` are compared under identical models, valid supervised tokens, task masks, precision, and optimizer schedules (`5` warmup steps + `>= 30` committed updates × `3` alternating rounds, timed through full queue drain; overlap ratio measured as `|compute_union ∩ transfer_union| / |transfer_union|`). On Apple Silicon unified memory, shared CPU/GPU pages are counted once (`unique_shared_uma_bytes`), zero-copy is reported only when both `explicit_blit_copy_bytes == 0` and `cpu_staging_copy_bytes == 0`, and `MTLCommandBuffer` completion fences (`PageBusyBeforeGpuCompletion`) guard every shared page prior to host reuse. Locally, CPU and Apple Silicon Metal stream execution are hardware-measured; NVIDIA CUDA stream VJP, AMD ROCm HIP stream VJP, and multi-GPU `NCCL`/`RCCL` stream collectives remain compile- and unit-verified pending physical target GPU runs.
+
+---
+
+## 7. Release & Verification Log
 
 | Date (UTC) | Commit | Hardware | Summary |
 | :--- | :---: | :--- | :--- |
-| 2026-12-20 | `123edbd` / `v0.6.0` | **H100 NVL 94 GB** + Apple M2 Max | Single-backbone `Inkling-2-Mini + JEV` `TVQPACK v5` (`Group32Q4`, `17.0 GiB` VRAM / `19.7 GiB` RSS): `8/8` coherent CUDA chat (`12.94 tok/s`), `10/10` security probes (`p50=3.71 ms`, `p95=4.04 ms`), `5.64×` 32 MiB lease-protected SSD-KV (`3563.4 -> 631.7 ms`, exact parity), independent reload `parent_reads=0` + 3-way writeback ablation, local M2 Max GGUF→TVQPACK v5 fidelity (`RMSE=0.00196`, `KL=0.0015`). |
-| 2026-12-15 | `0f6fde0` | M5 Max + V100 32 GB + RTX 4090 24 GB + **4× RTX 3090 96 GB** | GPU-native `FP16`/`BF16` LoRA (`2.00×` base savings) & 4-bit `NF4 QLoRA` (`7.53×` savings, `0` racecheck hazards on `sm_70` & `sm_89`); 4-GPU `TP=1/2/4` (`FP16` 100% char-identical + `6,234`-tok `TP=4` dynamic KV growth); 1M dynamic KV + YaRN NIAH on RTX 4090 (`8,924` tok, `254.01 tok/s`, exact hit); live OpenAI Structured Outputs on M5 Max, V100, and RTX 4090. |
-| 2026-12-15 | `a49ac3c` | M5 Max + V100-PCIE 32 GB | 1M (`1,048,576`) default context baseline; M5 Max `Inkling-2-Mini` `140K` exact NIAH (`615.6 tok/s`); `Swift-Qwen4-35B` `enable_thinking=false` `19K` exact NIAH & `83.8K` decode (`42.02 tok/s`, `16 KB/tok` KV); 53× signed live adapter hot-swap (`50.66 ms` p50 M5 Max, `44.31 ms` p50 V100, `0.0–0.1 MiB` RSS drift). |
-| 2026-12-14 | `6b7cba9` | M5 Max + V100-SXM2 32 GB | CUDA Flash GQA & batched LoRA (`6.0×` speedup on V100, `73.7–77.0 ms/step`, `0` racecheck hazards); native Metal multi-layer LoRA (`60.7 ms/step`); budgeted vocab-chunked SFT/DPO & `tv-head-v1` serving. |
-| 2026-12-14 | `56a1c15` / `85c1ce5` | 7 NVIDIA Gens (`T4`..`RTX 5090`/`H100`/`PRO 6000`) + `2× RTX 4090` | Full 7-gen NVIDIA CUDA bring-up (`1,378.62 tok/s` 0.5B, `748.57 tok/s` 1.5B `dp4a`, `197.07 tok/s` 2× 4090 `TP=2` 7B, `804.61 tok/s` `B=32` batching, `135.31 tok/s` 35B MoE on PRO 6000, `115.85 tok/s` 26B MoE on 5090). |
+| 2026-12-20 | `123edbd` / `v0.6.0` | **H100 NVL 94 GB** + Apple M2 Max | Single-backbone `Inkling-2-Mini + JEV` `TVQPACK v5` (`Group32Q4`, `17.0 GiB` VRAM / `19.7 GiB` RSS): `8/8` coherent CUDA chat (`12.94 tok/s`), `10/10` security probes (`p50=3.71 ms`, `p95=4.04 ms`), `5.64×` 32 MiB lease-protected SSD-KV, independent reload `parent_reads=0` + 3-way writeback ablation. |
+| 2026-12-15 | `0f6fde0` | M5 Max + V100 + RTX 4090 + **4× RTX 3090** | GPU-native `FP16`/`BF16` LoRA & 4-bit `NF4 QLoRA` (`7.53×` savings, `0` racecheck hazards); 4-GPU `TP=1/2/4` dynamic KV growth; 1M dynamic KV + YaRN NIAH on RTX 4090 (`254.01 tok/s`); live OpenAI Structured Outputs. |
+| 2026-12-15 | `a49ac3c` | M5 Max + V100-PCIE 32 GB | 1M (`1,048,576`) default context baseline; M5 Max `Inkling-2-Mini` `140K` exact NIAH (`615.6 tok/s`); `Swift-Qwen4-35B` `83.8K` decode (`42.02 tok/s`); 53× signed live adapter hot-swap (`0.0–0.1 MiB` RSS drift). |
+| 2026-12-14 | `56a1c15` / `85c1ce5` / `6b7cba9` | 7 NVIDIA Gens (`T4`..`RTX 5090`/`H100`/`PRO 6000`) + M5 Max | 7-gen NVIDIA CUDA bring-up (`1,378.62 tok/s` 0.5B, `804.61 tok/s` `B=32` batching, `135.31 tok/s` 35B MoE), CUDA Flash GQA & batched LoRA (`6.0×` on V100), native Metal multi-layer LoRA (`60.7 ms/step`). |
 | 2026-12-13 | `41f8d0e` / `v0.1.0` | M5 Max + M2 Max | Initial `v0.1.0` release: Metal 4 NAX prefill (`1,600.6 tok/s` Inkling 2, `565.8 tok/s` Qwen4), `212.50 tok/s` Qwen4 code decode, `7.60/10.02 GB/s` NVMe SSD KV persistence. |
