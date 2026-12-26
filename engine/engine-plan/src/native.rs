@@ -1370,8 +1370,7 @@ mod tests {
 
     #[test]
     fn assembles_multi_head_single_trunk_graph_with_causal_dual_readouts_and_writeback() {
-        let raw_recipe =
-            include_str!("../../../../../handoff/tv26/kit/native_examples/recipe.json");
+        let raw_recipe = include_str!("../../../tests/fixtures/tv26/recipe.json");
         let mut recipe: NativeRecipeV1 = serde_json::from_str(raw_recipe).unwrap();
 
         let base = sample_base_graph(ComposeFamilyId::Inkling2Fixed);
@@ -1420,8 +1419,7 @@ mod tests {
 
     #[test]
     fn negative_controls_reject_fixed_mini_depth_tampering_qwen4_midlayer_tap_and_bad_writeback() {
-        let raw_recipe =
-            include_str!("../../../../../handoff/tv26/kit/native_examples/recipe.json");
+        let raw_recipe = include_str!("../../../tests/fixtures/tv26/recipe.json");
         let mut recipe: NativeRecipeV1 = serde_json::from_str(raw_recipe).unwrap();
         recipe.example_only = false;
         let base = sample_base_graph(ComposeFamilyId::Inkling2Fixed);

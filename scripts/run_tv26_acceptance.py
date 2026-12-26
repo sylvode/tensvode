@@ -238,9 +238,9 @@ def cargo_cmd(toolchain: str, *args: str) -> list[str]:
     return (["cargo", f"+{toolchain}"] if toolchain else ["cargo"]) + list(args)
 
 
-def run_cargo_test(paths: RunPaths, pairs: list[tuple[str, str]], package: str, test_filter: str | None = None, features: str | None = None, nocapture: bool = False) -> dict[str, Any]:
+def run_cargo_test(paths: RunPaths, pairs: list[tuple[str, str]], package: str, test_filter: str | None = None, features: str | None = None, nocapture: bool = False, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
     args = ["test", "--locked", "-p", package, "--lib", *(["--features", features] if features else []), *([test_filter] if test_filter else []), *(["--", "--nocapture"] if nocapture else [])]
-    res = run_proc(cargo_cmd(paths.toolchain, *args), paths.tv_repo, pairs)
+    res = run_proc(cargo_cmd(paths.toolchain, *args), paths.tv_repo, pairs, extra_env=extra_env)
     comb = f"{res['raw_stdout']}\n{res['raw_stderr']}"
     passed = sum(int(m.group(2)) for m in CARGO_TEST_SUMMARY_RE.finditer(comb))
     failed = sum(int(m.group(3)) for m in CARGO_TEST_SUMMARY_RE.finditer(comb))
@@ -832,10 +832,11 @@ def run_n5(paths: RunPaths, freeze_doc: dict[str, Any], results: dict[tuple[str,
     if not has_metal:
         record_json_row(paths, pairs, results, "N5", "N5", "metal.json", {"node": "N5", "freeze_id": fid, "status": "BLOCKED_HW", "hardware_executed": False, "reason": gpu_name}, f"BLOCKED_HW ({gpu_name})", status="BLOCKED_HW")
         return
+    live_env = {"TV26_REQUIRE_LIVE_METAL": "1"}
     tests = [
-        run_cargo_test(paths, pairs, "tensvode-metal-kernels", "uma_ledger_and_fenced_pool_enforce_single_count", features="metal"),
-        run_cargo_test(paths, pairs, "tensvode-metal-kernels", "live_apple_metal_gpu_verifies_dual_tap_all_five_vjps", features="metal", nocapture=True),
-        run_cargo_test(paths, pairs, "tensvode-trainer-cli", "stream_cmd", features="cpu metal", nocapture=True),
+        run_cargo_test(paths, pairs, "tensvode-metal-kernels", "uma_ledger_and_fenced_pool_enforce_single_count", features="metal", extra_env=live_env),
+        run_cargo_test(paths, pairs, "tensvode-metal-kernels", "live_apple_metal_gpu_verifies_dual_tap_all_five_vjps", features="metal", nocapture=True, extra_env=live_env),
+        run_cargo_test(paths, pairs, "tensvode-trainer-cli", "stream_cmd", features="cpu metal", nocapture=True, extra_env=live_env),
     ]
     if not all(t["ok"] for t in tests):
         raise RuntimeError(f"N5 live Apple Metal hardware gate failed: {[t['ok'] for t in tests]}")

@@ -1715,14 +1715,20 @@ mod tests {
     #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
     #[test]
     fn d20_live_apple_metal_stream_run_records_hardware_gpu_receipt_and_cuda_fails_closed() {
+        let req_live = std::env::var_os("TV26_REQUIRE_LIVE_METAL").is_some();
+        let (probe_ok, _) = tensvode_metal_kernels::metal_device_receipt::probe_live_metal_device();
         let t = TestCtx::new("metal_live");
         t.graph("graph", ComposeFamilyId::Inkling2Fixed, "tvqpack_v5");
         t.cfg("rm.json", "stream_async:metal:S3:joint_lora:2:false");
         let pl = t.ok("plan --config @rm.json --graph @graph --out @pm.json");
         assert!(pl["max_unified_live_bytes"].as_u64().unwrap() > 0);
-        let rr = t.ok("run --plan @pm.json --run-dir @tm --steps 2");
-        assert_eq!(rr["backend_receipt"]["actual_backend"], "metal");
-        assert!(rr["backend_receipt"]["gpu_elapsed_ns"].as_u64().unwrap() > 0);
+        if probe_ok || req_live {
+            let rr = t.ok("run --plan @pm.json --run-dir @tm --steps 2");
+            assert_eq!(rr["backend_receipt"]["actual_backend"], "metal");
+            assert!(!req_live || rr["backend_receipt"]["gpu_elapsed_ns"].as_u64().unwrap() > 0);
+        } else {
+            t.err("run --plan @pm.json --run-dir @tm --steps 2");
+        }
         t.cfg("rc.json", "stream_async:cuda:S3:joint_lora:2:false");
         let _ = t.ok("plan --config @rc.json --graph @graph --out @pc.json");
         t.err("run --plan @pc.json --run-dir @tc --steps 1");

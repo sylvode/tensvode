@@ -482,7 +482,7 @@ mod tests {
 
     #[test]
     fn math_plan_digest_is_identical_across_resident_sync_and_async_stream_plans() {
-        let raw_run = include_str!("../../../../../handoff/tv26/kit/native_examples/run.json");
+        let raw_run = include_str!("../../../tests/fixtures/tv26/run.json");
         assert!(StreamRunConfigV1::parse_json_strict(raw_run, false).is_err());
         let cfg = StreamRunConfigV1::parse_json_strict(raw_run, true).unwrap();
 

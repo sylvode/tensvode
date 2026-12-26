@@ -1047,8 +1047,7 @@ mod tests {
     };
 
     fn build_verified_composite(family: ComposeFamilyId, layout: &str) -> VerifiedGraph {
-        let raw_recipe =
-            include_str!("../../../../../handoff/tv26/kit/native_examples/recipe.json");
+        let raw_recipe = include_str!("../../../tests/fixtures/tv26/recipe.json");
         let mut recipe: NativeRecipeV1 = serde_json::from_str(raw_recipe).unwrap();
         recipe.example_only = false;
         recipe.family = family.as_str();
@@ -1187,7 +1186,7 @@ mod tests {
     }
 
     fn base_run_cfg() -> StreamRunConfigV1 {
-        let raw = include_str!("../../../../../handoff/tv26/kit/native_examples/run.json");
+        let raw = include_str!("../../../tests/fixtures/tv26/run.json");
         let mut cfg = StreamRunConfigV1::parse_json_strict(raw, true).unwrap();
         cfg.example_only = false;
         cfg

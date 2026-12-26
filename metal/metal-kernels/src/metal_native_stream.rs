@@ -1467,13 +1467,20 @@ mod tests {
     #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
     #[test]
     fn live_apple_metal_gpu_verifies_dual_tap_all_five_vjps_shared_page_fence_and_uma_ledger() {
+        let req_live = std::env::var_os("TV26_REQUIRE_LIVE_METAL").is_some();
+        let (probe_ok, _) = crate::metal_device_receipt::probe_live_metal_device();
         let sv = |n: usize, f: f32, s: f32| -> Vec<f32> {
             (0..n).map(|i| ((i as f32) * f).sin() * s).collect()
         };
         let cv = |n: usize, f: f32, s: f32| -> Vec<f32> {
             (0..n).map(|i| ((i as f32) * f).cos() * s).collect()
         };
-        let mut sess = MetalNativeStreamSession::new(64 << 20, 2).unwrap();
+        let mut sess = match MetalNativeStreamSession::new(64 << 20, 2) {
+            Ok(s) => s,
+            Err(CoreError::Unsupported(_)) if !req_live && !probe_ok => return,
+            Err(e) => panic!("MetalNativeStreamSession::new failed: {e:?}"),
+        };
+        assert!(!req_live || probe_ok, "live Apple Metal GPU required");
         assert!(!sess.device_name().trim().is_empty());
 
         let (m, h, eps) = (4_usize, 19_usize, 1e-5_f32);
@@ -1508,7 +1515,8 @@ mod tests {
         assert!(zc.hardware_executed && zc.zero_copy && zc.explicit_blit_copy_bytes == 0);
         assert!(
             zc.cpu_staging_copy_bytes == 0
-                && zc.gpu_elapsed_ns > 0
+                && (!zc.gpu_timestamps_valid || zc.gpu_elapsed_ns > 0)
+                && (!req_live || zc.gpu_elapsed_ns > 0)
                 && zc.unique_shared_uma_bytes == exp_uma
         );
 

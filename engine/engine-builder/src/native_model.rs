@@ -1104,10 +1104,8 @@ mod tests {
         use_qwen4: bool,
     ) -> Arc<NativeGeneration> {
         let (h, vocab) = (16_usize, 64_usize);
-        let mut recipe: NativeRecipeV1 = serde_json::from_str(include_str!(
-            "../../../../../handoff/tv26/kit/native_examples/recipe.json"
-        ))
-        .unwrap();
+        let mut recipe: NativeRecipeV1 =
+            serde_json::from_str(include_str!("../../../tests/fixtures/tv26/recipe.json")).unwrap();
         recipe.example_only = false;
         recipe.trunk.physical_layers = 6;
         recipe.trunk.core_start = 2;
